@@ -1,0 +1,503 @@
+diff --git a/src/google/adk/evaluation/agent_evaluator.py b/src/google/adk/evaluation/agent_evaluator.py
+index 9ca8c486..28723e9a 100644
+--- a/src/google/adk/evaluation/agent_evaluator.py
++++ b/src/google/adk/evaluation/agent_evaluator.py
+@@ -38,6 +38,7 @@ from pydantic import ValidationError
+ from ..agents.base_agent import BaseAgent
+ from ..apps.app import App
+ from ..artifacts.base_artifact_service import BaseArtifactService
++from ..utils import _json_utils
+ from ..utils.context_utils import Aclosing
+ from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
+ from .eval_case import get_all_tool_calls
+@@ -439,7 +440,9 @@ class AgentEvaluator:
+     initial_session: dict[str, Any] = {}
+     if initial_session_file:
+       with open(initial_session_file, "r", encoding="utf-8") as f:
+-        initial_session = json.loads(f.read())
++        initial_session = _json_utils.safe_json_loads(
++            f.read(), context=f"initial session file {initial_session_file}"
++        )
+     return initial_session
+ 
+   @staticmethod
+diff --git a/src/google/adk/integrations/vmaas/sandbox_client.py b/src/google/adk/integrations/vmaas/sandbox_client.py
+index 40895c17..f023222a 100644
+--- a/src/google/adk/integrations/vmaas/sandbox_client.py
++++ b/src/google/adk/integrations/vmaas/sandbox_client.py
+@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
+ 
+ from ...features import experimental
+ from ...features import FeatureName
++from ...utils import _json_utils
+ 
+ if TYPE_CHECKING:
+   import vertexai
+@@ -129,10 +130,10 @@ class SandboxClient:
+     Returns:
+       The parsed JSON response as a dict.
+     """
+-    import json
+-
+     if hasattr(response, "body") and response.body:
+-      return json.loads(response.body)
++      return _json_utils.safe_json_loads(
++          response.body, context="sandbox response"
++      )
+     return {}
+ 
+   def update_access_token(self, access_token: str) -> None:
+diff --git a/src/google/adk/models/anthropic_llm.py b/src/google/adk/models/anthropic_llm.py
+index a5459434..9e1118f5 100644
+--- a/src/google/adk/models/anthropic_llm.py
++++ b/src/google/adk/models/anthropic_llm.py
+@@ -48,6 +48,7 @@ from pydantic import Field
+ from pydantic import model_validator
+ from typing_extensions import override
+ 
++from ..utils import _json_utils
+ from ..utils._google_client_headers import get_tracking_headers
+ from .base_llm import BaseLlm
+ from .interactions_utils import extract_system_instruction
+@@ -1099,7 +1100,11 @@ class AnthropicLlm(BaseLlm):
+         all_parts.append(types.Part.from_text(text=text_blocks[idx]))
+       if idx in tool_use_blocks:
+         tool_acc = tool_use_blocks[idx]
+-        args = json.loads(tool_acc.args_json) if tool_acc.args_json else {}
++        args = (
++            _json_utils.safe_json_loads(tool_acc.args_json)
++            if tool_acc.args_json
++            else {}
++        )
+         part = types.Part.from_function_call(name=tool_acc.name, args=args)
+         function_call = part.function_call
+         if function_call is None:
+diff --git a/src/google/adk/models/apigee_llm.py b/src/google/adk/models/apigee_llm.py
+index 169f4c16..867d81e7 100644
+--- a/src/google/adk/models/apigee_llm.py
++++ b/src/google/adk/models/apigee_llm.py
+@@ -35,6 +35,7 @@ import httpx
+ import tenacity
+ from typing_extensions import override
+ 
++from ..utils import _json_utils
+ from ..utils.env_utils import is_enterprise_mode_enabled
+ from .google_llm import Gemini
+ from .llm_response import LlmResponse
+@@ -646,11 +647,12 @@ class CompletionsHTTPClient:
+         if line == '[DONE]':
+           break
+         try:
+-          for res in self._parse_streaming_line(line, accumulator):
+-            yield res
+-        except json.JSONDecodeError:
++          chunk = _json_utils.safe_json_loads(line, context='streaming chunk')
++        except ValueError:
+           logger.warning('Failed to parse JSON chunk: %s', line)
+           continue
++        for res in self._parse_streaming_line(chunk, accumulator):
++          yield res
+ 
+   def _construct_payload(
+       self, llm_request: LlmRequest, stream: bool
+@@ -934,21 +936,19 @@ class CompletionsHTTPClient:
+ 
+   def _parse_streaming_line(
+       self,
+-      line: str,
++      chunk: dict[str, Any],
+       accumulator: ChatCompletionsResponseHandler,
+   ) -> Generator[LlmResponse]:
+     """Parses a single line from the streaming response.
+ 
+     Args:
+-      line: A single line from the streaming response, expected to be a JSON
+-        string.
++      chunk: The parsed JSON chunk.
+       accumulator: An accumulator to manage partial chat completion choices
+         across multiple chunks.
+ 
+     Yields:
+       An LlmResponse object parsed from the streaming line.
+     """
+-    chunk = json.loads(line)
+     for response in accumulator.process_chunk(chunk):
+       yield response
+ 
+@@ -1264,15 +1264,14 @@ class ChatCompletionsResponseHandler:
+     func = tool_call.get('function', {})
+     args_delta = func.get('arguments', '')
+     if args_delta:
+-      try:
+-        args = json.loads(args_delta)
+-        chunk_function_call.args = args
+-        if not function_call.args:
+-          function_call.args = dict(args)
+-        else:
+-          function_call.args.update(args)
+-      except json.JSONDecodeError as e:
+-        raise ValueError(f'Failed to parse arguments: {args_delta}') from e
++      args = _json_utils.safe_json_loads(
++          args_delta, context=f'tool call arguments: {args_delta}'
++      )
++      chunk_function_call.args = args
++      if not function_call.args:
++        function_call.args = dict(args)
++      else:
++        function_call.args.update(args)
+ 
+     func_name = func.get('name')
+     if func_name:
+diff --git a/src/google/adk/sessions/schemas/shared.py b/src/google/adk/sessions/schemas/shared.py
+index 5f4de864..acebb369 100644
+--- a/src/google/adk/sessions/schemas/shared.py
++++ b/src/google/adk/sessions/schemas/shared.py
+@@ -27,6 +27,8 @@ from sqlalchemy.types import DateTime
+ from sqlalchemy.types import TypeDecorator
+ from sqlalchemy.types import TypeEngine
+ 
++from ...utils import _json_utils
++
+ DEFAULT_MAX_KEY_LENGTH = 128
+ DEFAULT_MAX_VARCHAR_LENGTH = 256
+ 
+@@ -77,7 +79,9 @@ class DynamicJSON(TypeDecorator[dict[str, Any]]):  # type: ignore[misc]
+       return None
+     decoded: object = value
+     if dialect.name != "postgresql":
+-      decoded = json.loads(cast("str | bytes | bytearray", value))
++      decoded = _json_utils.safe_json_loads(
++          cast("str | bytes | bytearray", value), context="session state"
++      )
+     return cast("dict[str, Any]", decoded)
+ 
+ 
+diff --git a/src/google/adk/sessions/sqlite_session_service.py b/src/google/adk/sessions/sqlite_session_service.py
+index c810bc63..4b78f025 100644
+--- a/src/google/adk/sessions/sqlite_session_service.py
++++ b/src/google/adk/sessions/sqlite_session_service.py
+@@ -30,6 +30,7 @@ from urllib.parse import urlparse
+ import aiosqlite
+ from google.adk.platform import time as platform_time
+ from google.adk.platform import uuid as platform_uuid
++from google.adk.utils import _json_utils
+ from typing_extensions import override
+ 
+ from . import _session_util
+@@ -134,9 +135,13 @@ def _parse_db_path(db_path: str) -> tuple[str, str, bool]:
+   return normalized_path, normalized_path, False
+ 
+ 
+-def _decode_state(value: object) -> dict[str, Any]:
++def _decode_state(
++    value: object, context: str = "persisted state"
++) -> dict[str, Any]:
+   """Decode a persisted state object and require string JSON keys."""
+-  decoded: object = json.loads(cast("str | bytes | bytearray", value))
++  decoded: object = _json_utils.safe_json_loads(
++      cast("str | bytes | bytearray", value), context=context
++  )
+   if not isinstance(decoded, dict):
+     raise ValueError("Persisted session state must be a JSON object.")
+ 
+@@ -265,7 +270,9 @@ class SqliteSessionService(BaseSessionService):
+         session_row = await cursor.fetchone()
+         if session_row is None:
+           return None
+-        session_state = _decode_state(session_row["state"])
++        session_state = _decode_state(
++            session_row["state"], context="session state"
++        )
+         last_update_time = session_row["update_time"]
+ 
+       # Build events query
+@@ -351,12 +358,14 @@ class SqliteSessionService(BaseSessionService):
+             (app_name,),
+         ) as cursor:
+           async for row in cursor:
+-            user_states_map[row["user_id"]] = _decode_state(row["state"])
++            user_states_map[row["user_id"]] = _decode_state(
++                row["state"], context="user state"
++            )
+ 
+       # Build session list
+       for row in session_rows:
+         session_user_id = row["user_id"]
+-        session_state = json.loads(row["state"])
++        session_state = _decode_state(row["state"], context="session state")
+         user_state = user_states_map.get(session_user_id, {})
+         merged_state = _merge_state(app_state, user_state, session_state)
+         sessions_list.append(
+diff --git a/src/google/adk/utils/_json_utils.py b/src/google/adk/utils/_json_utils.py
+new file mode 100644
+index 00000000..38b821a5
+--- /dev/null
++++ b/src/google/adk/utils/_json_utils.py
+@@ -0,0 +1,48 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from __future__ import annotations
++
++import json
++from typing import Any
++
++
++def safe_json_loads(
++    text: str | bytes | bytearray, context: str | None = None
++) -> Any:
++  """Parses a JSON string or bytes, raising ValueError on malformed input.
++
++  Wraps ``json.loads`` with a consistent error type so callers don't need
++  to handle ``json.JSONDecodeError`` directly. Prefer this helper for callers
++  that want a uniform ``ValueError``. Some callsites (e.g. ``_schema_utils.py``)
++  intentionally keep ``json.loads`` to distinguish decode failure from
++  validation failure.
++
++  Args:
++    text: The JSON string, bytes, or bytearray to parse.
++    context: Optional human-readable label for the source of ``text``
++      (e.g. ``"session state"``), included in the error message to aid
++      debugging.
++
++  Returns:
++    The parsed Python object.
++
++  Raises:
++    ValueError: If ``text`` is not valid JSON.
++  """
++  try:
++    return json.loads(text)
++  except json.JSONDecodeError as exc:
++    suffix = f' in {context}' if context else ''
++    raise ValueError(f'Invalid JSON{suffix}: {exc}') from exc
+diff --git a/src/google/adk/utils/_schema_utils.py b/src/google/adk/utils/_schema_utils.py
+index 39df1d9e..18812761 100644
+--- a/src/google/adk/utils/_schema_utils.py
++++ b/src/google/adk/utils/_schema_utils.py
+@@ -31,6 +31,8 @@ from google.genai import types
+ from pydantic import BaseModel
+ from pydantic import TypeAdapter
+ 
++from . import _json_utils
++
+ # Use SchemaUnion from google.genai.types to support all schema types
+ # that the underlying API supports.
+ SchemaType = types.SchemaUnion
+@@ -145,7 +147,7 @@ def validate_schema(schema: SchemaType, json_text: str) -> Any:
+     return [item.model_dump(exclude_none=True) for item in validated]
+   else:
+     # For other schema types (list[str], dict, Schema, etc.),
+-    return json.loads(json_text)
++    return _json_utils.safe_json_loads(json_text, context="schema value")
+ 
+ 
+ def validate_node_data(
+@@ -191,6 +193,8 @@ def validate_node_data(
+     else:
+       # Try to parse text as JSON first
+       try:
++        # Kept as json.loads: the surrounding except json.JSONDecodeError
++        # distinguishes decode failure from schema validation failure.
+         parsed_json = json.loads(text_str)
+         validated_payload = _validate_python_object(parsed_json)
+       except json.JSONDecodeError:
+diff --git a/tests/unittests/models/test_apigee_llm.py b/tests/unittests/models/test_apigee_llm.py
+index aa906f52..f4af3d1d 100644
+--- a/tests/unittests/models/test_apigee_llm.py
++++ b/tests/unittests/models/test_apigee_llm.py
+@@ -778,6 +778,77 @@ async def test_streaming_chat_completions_without_request_timeout_stays_bounded(
+   assert call_kwargs['timeout'].read == 600.0
+ 
+ 
++@pytest.mark.asyncio
++async def test_streaming_chat_completions_malformed_json_skipped():
++  """Malformed JSON chunks in the stream are skipped, but stream continues."""
++  request = LlmRequest(
++      model='apigee/openai/gpt-4o',
++      contents=[],
++  )
++
++  async def stream_lines():
++    yield 'data: {"choices": [{"delta": {"content": "Hello"}}]}'
++    yield 'data: {invalid json}'
++    yield 'data: {"choices": [{"delta": {"content": " World"}}]}'
++    yield 'data: [DONE]'
++
++  response = mock.MagicMock()
++  response.aiter_lines = stream_lines
++  stream_context = mock.MagicMock()
++  stream_context.__aenter__ = AsyncMock(return_value=response)
++  stream_context.__aexit__ = AsyncMock(return_value=None)
++  http_client = mock.MagicMock()
++  http_client.stream.return_value = stream_context
++
++  with mock.patch(
++      'google.adk.models.apigee_llm.httpx.AsyncClient',
++      return_value=http_client,
++  ):
++    client = CompletionsHTTPClient(base_url=PROXY_URL)
++    responses = [
++        item async for item in client.generate_content_async(request, True)
++    ]
++
++  assert len(responses) == 2
++  assert responses[0].content.parts[0].text == 'Hello'
++  assert responses[1].content.parts[0].text == ' World'
++
++
++@pytest.mark.asyncio
++async def test_streaming_chat_completions_malformed_tool_call_args_raises():
++  """Malformed tool call arguments raise ValueError and abort the stream."""
++  request = LlmRequest(
++      model='apigee/openai/gpt-4o',
++      contents=[],
++  )
++
++  async def stream_lines():
++    yield (
++        'data: {"choices": [{"delta": {"role": "assistant", "tool_calls":'
++        ' [{"index": 0, "id": "call_1", "type": "function", "function":'
++        ' {"name": "test_func", "arguments": "{\\"a\\":"}}]}}]}'
++    )
++    yield 'data: [DONE]'
++
++  response = mock.MagicMock()
++  response.aiter_lines = stream_lines
++  stream_context = mock.MagicMock()
++  stream_context.__aenter__ = AsyncMock(return_value=response)
++  stream_context.__aexit__ = AsyncMock(return_value=None)
++  http_client = mock.MagicMock()
++  http_client.stream.return_value = stream_context
++
++  with mock.patch(
++      'google.adk.models.apigee_llm.httpx.AsyncClient',
++      return_value=http_client,
++  ):
++    client = CompletionsHTTPClient(base_url=PROXY_URL)
++    with pytest.raises(ValueError) as exc_info:
++      _ = [item async for item in client.generate_content_async(request, True)]
++
++  assert 'tool call arguments: {"a":' in str(exc_info.value)
++
++
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize(
+     'model',
+diff --git a/tests/unittests/utils/test_json_utils.py b/tests/unittests/utils/test_json_utils.py
+new file mode 100644
+index 00000000..adb92891
+--- /dev/null
++++ b/tests/unittests/utils/test_json_utils.py
+@@ -0,0 +1,100 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for JSON utility functions."""
++
++from google.adk.utils._json_utils import safe_json_loads
++import pytest
++
++
++def test_parses_object():
++  result = safe_json_loads('{"key": "value"}')
++  assert result == {'key': 'value'}
++
++
++def test_parses_array():
++  result = safe_json_loads('[1, 2, 3]')
++  assert result == [1, 2, 3]
++
++
++def test_parses_nested_structure():
++  result = safe_json_loads('{"a": {"b": [1, null, true]}}')
++  assert result == {'a': {'b': [1, None, True]}}
++
++
++def test_parses_string_value():
++  result = safe_json_loads('"hello"')
++  assert result == 'hello'
++
++
++def test_parses_bytes():
++  result = safe_json_loads(b'{"key": "value"}')
++  assert result == {'key': 'value'}
++
++
++def test_parses_bytearray():
++  result = safe_json_loads(bytearray(b'{"key": "value"}'))
++  assert result == {'key': 'value'}
++
++
++def test_parses_number():
++  result = safe_json_loads('42')
++  assert result == 42
++
++
++def test_parses_null():
++  result = safe_json_loads('null')
++  assert result is None
++
++
++def test_malformed_raises_value_error():
++  with pytest.raises(ValueError):
++    safe_json_loads('{bad json}')
++
++
++def test_empty_string_raises_value_error():
++  with pytest.raises(ValueError):
++    safe_json_loads('')
++
++
++def test_error_message_includes_context():
++  with pytest.raises(ValueError, match='session state'):
++    safe_json_loads('{bad}', context='session state')
++
++
++def test_error_message_without_context():
++  with pytest.raises(ValueError, match='Invalid JSON'):
++    safe_json_loads('{bad}')
++
++
++def test_error_wraps_json_decode_error():
++  with pytest.raises(ValueError) as exc_info:
++    safe_json_loads('{bad}', context='test')
++  assert exc_info.value.__cause__ is not None
++  import json
++
++  assert isinstance(exc_info.value.__cause__, json.JSONDecodeError)
++
++
++def test_context_none_no_suffix():
++  with pytest.raises(ValueError) as exc_info:
++    safe_json_loads('{bad}', context=None)
++  msg = str(exc_info.value)
++  assert msg.startswith('Invalid JSON:'), msg
++  assert not msg.startswith('Invalid JSON in '), msg
++
++
++def test_unicode_content():
++  result = safe_json_loads('{"emoji": "🎉", "chinese": "你好"}')
++  assert result == {'emoji': '🎉', 'chinese': '你好'}

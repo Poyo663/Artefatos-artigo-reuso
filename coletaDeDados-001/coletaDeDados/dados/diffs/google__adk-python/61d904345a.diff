@@ -1,0 +1,946 @@
+diff --git a/src/google/adk/tools/apihub_tool/apihub_toolset.py b/src/google/adk/tools/apihub_tool/apihub_toolset.py
+index 19c6d709..ef01ee6c 100644
+--- a/src/google/adk/tools/apihub_tool/apihub_toolset.py
++++ b/src/google/adk/tools/apihub_tool/apihub_toolset.py
+@@ -14,9 +14,9 @@
+ 
+ from __future__ import annotations
+ 
++from typing import Any
++from typing import cast
+ from typing import List
+-from typing import Optional
+-from typing import Union
+ 
+ from typing_extensions import override
+ import yaml
+@@ -31,6 +31,7 @@ from ..base_toolset import ToolPredicate
+ from ..openapi_tool.openapi_spec_parser.openapi_toolset import OpenAPIToolset
+ from ..openapi_tool.openapi_spec_parser.rest_api_tool import RestApiTool
+ from .clients.apihub_client import APIHubClient
++from .clients.apihub_client import BaseAPIHubClient
+ 
+ 
+ class APIHubToolset(BaseToolset):
+@@ -62,18 +63,18 @@ class APIHubToolset(BaseToolset):
+       *,
+       # Parameters for fetching API Hub resource
+       apihub_resource_name: str,
+-      access_token: Optional[str] = None,
+-      service_account_json: Optional[str] = None,
++      access_token: str | None = None,
++      service_account_json: str | None = None,
+       # Parameters for the toolset itself
+-      name: str = '',
+-      description: str = '',
++      name: str = "",
++      description: str = "",
+       # Parameters for generating tools
+-      lazy_load_spec=False,
+-      auth_scheme: Optional[AuthScheme] = None,
+-      auth_credential: Optional[AuthCredential] = None,
++      lazy_load_spec: bool = False,
++      auth_scheme: AuthScheme | None = None,
++      auth_credential: AuthCredential | None = None,
+       # Optionally, you can provide a custom API Hub client
+-      apihub_client: Optional[APIHubClient] = None,
+-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
++      apihub_client: BaseAPIHubClient | None = None,
++      tool_filter: ToolPredicate | list[str] | None = None,
+   ):
+     """Initializes the APIHubTool with the given parameters.
+ 
+@@ -142,12 +143,12 @@ class APIHubToolset(BaseToolset):
+         service_account_json=service_account_json,
+     )
+ 
+-    self._openapi_toolset = None
++    self._openapi_toolset: OpenAPIToolset | None = None
+     self._auth_scheme = auth_scheme
+     self._auth_credential = auth_credential
+     # Store auth config as instance variable so ADK can populate
+     # exchanged_auth_credential in-place before calling get_tools()
+-    self._auth_config: Optional[AuthConfig] = (
++    self._auth_config: AuthConfig | None = (
+         AuthConfig(
+             auth_scheme=auth_scheme,
+             raw_auth_credential=auth_credential,
+@@ -160,8 +161,11 @@ class APIHubToolset(BaseToolset):
+       self._prepare_toolset()
+ 
+   @override
+-  async def get_tools(
+-      self, readonly_context: Optional[ReadonlyContext] = None
++  # list is invariant, so the narrower element type is not a compatible
++  # override; widening it to BaseTool would change this public signature.
++  # typing.List rather than list, so the released annotation is unchanged.
++  async def get_tools(  # type: ignore[override]
++      self, readonly_context: ReadonlyContext | None = None
+   ) -> List[RestApiTool]:
+     """Retrieves all available tools.
+ 
+@@ -178,16 +182,25 @@ class APIHubToolset(BaseToolset):
+     """Fetches the spec from API Hub and generates the toolset."""
+     # For each API, get the first version and the first spec of that version.
+     spec_str = self._apihub_client.get_spec_content(self._apihub_resource_name)
+-    spec_dict = yaml.safe_load(spec_str)
++    spec_dict: dict[str, Any] | None = yaml.safe_load(spec_str)
+     if not spec_dict:
+       return
+ 
+-    self.name = self.name or _to_snake_case(
+-        spec_dict.get('info', {}).get('title', 'unnamed')
+-    )
+-    self.description = self.description or spec_dict.get('info', {}).get(
+-        'description', ''
++    raw_info = spec_dict.get("info", {})
++    info = (
++        cast(dict[object, object], raw_info)
++        if isinstance(raw_info, dict)
++        else {}
+     )
++    raw_title = info.get("title", "unnamed")
++    # An empty title stays empty, as it did before: only a missing or non-string
++    # title falls back to "unnamed".
++    title = raw_title if isinstance(raw_title, str) else "unnamed"
++    raw_description = info.get("description", "")
++    description = raw_description if isinstance(raw_description, str) else ""
++
++    self.name = self.name or _to_snake_case(title)
++    self.description = self.description or description
+     self._openapi_toolset = OpenAPIToolset(
+         spec_dict=spec_dict,
+         auth_credential=self._auth_credential,
+@@ -196,6 +209,6 @@ class APIHubToolset(BaseToolset):
+     )
+ 
+   @override
+-  async def close(self):
++  async def close(self) -> None:
+     if self._openapi_toolset:
+       await self._openapi_toolset.close()
+diff --git a/src/google/adk/tools/apihub_tool/clients/apihub_client.py b/src/google/adk/tools/apihub_tool/clients/apihub_client.py
+index 50ba4533..b9fb7e55 100644
+--- a/src/google/adk/tools/apihub_tool/clients/apihub_client.py
++++ b/src/google/adk/tools/apihub_tool/clients/apihub_client.py
+@@ -17,16 +17,19 @@ from __future__ import annotations
+ from abc import ABC
+ from abc import abstractmethod
+ import base64
++from collections.abc import Mapping
++from collections.abc import Sequence
+ import json
+ from typing import Any
++from typing import cast
+ from typing import Dict
+ from typing import List
+-from typing import Optional
+-from typing import Tuple
++from typing import Protocol
+ from urllib.parse import parse_qs
+ from urllib.parse import urlparse
+ 
+ from google.auth import default as default_service_credential
++from google.auth.credentials import Credentials
+ from google.auth.exceptions import DefaultCredentialsError
+ from google.auth.transport.requests import Request
+ from google.oauth2 import service_account
+@@ -37,6 +40,51 @@ from ....utils import _mtls_utils
+ _DEFAULT_REQUEST_TIMEOUT_SECONDS = 30
+ 
+ 
++class _ServiceAccountCredentialsFactory(Protocol):
++
++  def __call__(
++      self,
++      info: Mapping[str, object],
++      *,
++      scopes: Sequence[str] | None = None,
++  ) -> Credentials:
++    ...
++
++
++def _response_object(response: requests.Response) -> dict[str, object]:
++  """Validate the JSON object returned by API Hub."""
++  payload: object = response.json()
++  if not isinstance(payload, dict) or not all(
++      isinstance(key, str) for key in payload
++  ):
++    raise ValueError("API Hub returned a non-object JSON response.")
++  return cast(dict[str, object], payload)
++
++
++def _string_list(value: object, *, field: str) -> list[str]:
++  """Validate a JSON array whose members must all be strings."""
++  if not isinstance(value, list) or not all(
++      isinstance(item, str) for item in value
++  ):
++    raise ValueError(f"API Hub field '{field}' must be a list of strings.")
++  return cast(list[str], value)
++
++
++def _object_list(value: object, *, field: str) -> list[dict[str, object]]:
++  """Validate a JSON array whose members must be string-keyed objects."""
++  if not isinstance(value, list):
++    raise ValueError(f"API Hub field '{field}' must be a list of objects.")
++
++  result: list[dict[str, object]] = []
++  for item in value:
++    if not isinstance(item, dict) or not all(
++        isinstance(key, str) for key in item
++    ):
++      raise ValueError(f"API Hub field '{field}' must be a list of objects.")
++    result.append(cast(dict[str, object], item))
++  return result
++
++
+ class BaseAPIHubClient(ABC):
+   """Base class for API Hub clients."""
+ 
+@@ -52,8 +100,8 @@ class APIHubClient(BaseAPIHubClient):
+   def __init__(
+       self,
+       *,
+-      access_token: Optional[str] = None,
+-      service_account_json: Optional[str] = None,
++      access_token: str | None = None,
++      service_account_json: str | None = None,
+   ):
+     """Initializes the APIHubClient.
+ 
+@@ -67,8 +115,9 @@ class APIHubClient(BaseAPIHubClient):
+           Required if not using default service credential.
+     """
+     self.root_url = "https://apihub.googleapis.com/v1"
+-    self.credential_cache = None
+-    self.access_token, self.service_account = None, None
++    self.credential_cache: Credentials | None = None
++    self.access_token: str | None = None
++    self.service_account: str | None = None
+ 
+     if access_token:
+       self.access_token = access_token
+@@ -100,7 +149,7 @@ class APIHubClient(BaseAPIHubClient):
+ 
+     if apihub_resource_name and not api_version_resource_name:
+       api = self.get_api(apihub_resource_name)
+-      versions = api.get("versions", [])
++      versions = _string_list(api.get("versions", []), field="versions")
+       if not versions:
+         raise ValueError(
+             f"No versions found in API Hub resource: {apihub_resource_name}"
+@@ -109,7 +158,9 @@ class APIHubClient(BaseAPIHubClient):
+ 
+     if api_version_resource_name and not api_spec_resource_name:
+       api_version = self.get_api_version(api_version_resource_name)
+-      spec_resource_names = api_version.get("specs", [])
++      spec_resource_names = _string_list(
++          api_version.get("specs", []), field="specs"
++      )
+       if not spec_resource_names:
+         raise ValueError(
+             f"No specs found in API Hub version: {api_version_resource_name}"
+@@ -122,6 +173,9 @@ class APIHubClient(BaseAPIHubClient):
+ 
+     raise ValueError(f"No API Hub resource found in path: {path}")
+ 
++  # The three accessors below keep their released Dict[str, Any] returns. The
++  # bodies now validate the payload, but narrowing Any to object here would
++  # stop callers indexing into the result.
+   def list_apis(self, project: str, location: str) -> List[Dict[str, Any]]:
+     """Lists all APIs in the specified project and location.
+ 
+@@ -134,8 +188,8 @@ class APIHubClient(BaseAPIHubClient):
+     """
+     url = f"{self.root_url}/projects/{project}/locations/{location}/apis"
+     response = self._get(url)
+-    apis = response.json().get("apis", [])
+-    return apis
++    payload = _response_object(response)
++    return _object_list(payload.get("apis", []), field="apis")
+ 
+   def get_api(self, api_resource_name: str) -> Dict[str, Any]:
+     """Get API detail by API name.
+@@ -149,8 +203,7 @@ class APIHubClient(BaseAPIHubClient):
+     """
+     url = f"{self.root_url}/{api_resource_name}"
+     response = self._get(url)
+-    apis = response.json()
+-    return apis
++    return _response_object(response)
+ 
+   def get_api_version(self, api_version_name: str) -> Dict[str, Any]:
+     """Gets details of a specific API version.
+@@ -164,7 +217,7 @@ class APIHubClient(BaseAPIHubClient):
+     """
+     url = f"{self.root_url}/{api_version_name}"
+     response = self._get(url)
+-    return response.json()
++    return _response_object(response)
+ 
+   def _fetch_spec(self, api_spec_resource_name: str) -> str:
+     """Retrieves the content of a specific API specification.
+@@ -178,14 +231,18 @@ class APIHubClient(BaseAPIHubClient):
+     """
+     url = f"{self.root_url}/{api_spec_resource_name}:contents"
+     response = self._get(url)
+-    content_base64 = response.json().get("contents", "")
++    content_base64 = _response_object(response).get("contents", "")
++    if not isinstance(content_base64, str):
++      raise ValueError("API Hub field 'contents' must be a string.")
+     if content_base64:
+       content_decoded = base64.b64decode(content_base64).decode("utf-8")
+       return content_decoded
+     else:
+       return ""
+ 
+-  def _extract_resource_name(self, url_or_path: str) -> Tuple[str, str, str]:
++  def _extract_resource_name(
++      self, url_or_path: str
++  ) -> tuple[str, str | None, str | None]:
+     """Extracts the resource names of an API, API Version, and API Spec from a given URL or path.
+ 
+     Args:
+@@ -207,7 +264,7 @@ class APIHubClient(BaseAPIHubClient):
+         (project, location, api) are missing.
+     """
+ 
+-    query_params = None
++    query_params: dict[str, list[str]] | None = None
+     try:
+       parsed_url = urlparse(url_or_path)
+       path = parsed_url.path
+@@ -328,12 +385,21 @@ class APIHubClient(BaseAPIHubClient):
+       return self.access_token
+ 
+     if self.credential_cache and not self.credential_cache.expired:
+-      return self.credential_cache.token
++      return self._require_token(self.credential_cache)
+ 
+     if self.service_account:
+       try:
+-        credentials = service_account.Credentials.from_service_account_info(
+-            json.loads(self.service_account),
++        service_account_info: object = json.loads(self.service_account)
++        if not isinstance(service_account_info, dict) or not all(
++            isinstance(key, str) for key in service_account_info
++        ):
++          raise ValueError("Service account JSON must contain an object.")
++        factory = cast(
++            _ServiceAccountCredentialsFactory,
++            service_account.Credentials.from_service_account_info,
++        )
++        credentials: Credentials | None = factory(
++            cast(dict[str, object], service_account_info),
+             scopes=["https://www.googleapis.com/auth/cloud-platform"],
+         )
+       except json.JSONDecodeError as e:
+@@ -354,4 +420,12 @@ class APIHubClient(BaseAPIHubClient):
+ 
+     credentials.refresh(Request())
+     self.credential_cache = credentials
+-    return credentials.token
++    return self._require_token(credentials)
++
++  @staticmethod
++  def _require_token(credentials: Credentials) -> str:
++    """Return a usable token from refreshed Google credentials."""
++    token: object = credentials.token
++    if not isinstance(token, str) or not token:
++      raise ValueError("Google credentials did not provide an access token.")
++    return token
+diff --git a/src/google/adk/tools/application_integration_tool/application_integration_toolset.py b/src/google/adk/tools/application_integration_tool/application_integration_toolset.py
+index fa8f02d7..55936a8d 100644
+--- a/src/google/adk/tools/application_integration_tool/application_integration_toolset.py
++++ b/src/google/adk/tools/application_integration_tool/application_integration_toolset.py
+@@ -19,7 +19,6 @@ from typing import Any
+ from typing import cast
+ from typing import List
+ from typing import Optional
+-from typing import Union
+ 
+ from fastapi.openapi.models import HTTPBearer
+ from typing_extensions import override
+@@ -45,8 +44,7 @@ from .integration_connector_tool import IntegrationConnectorTool
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+ 
+-# TODO: Apply a common toolset interface
+-class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
++class ApplicationIntegrationToolset(BaseToolset):
+   """ApplicationIntegrationToolset generates tools from a given Application
+   Integration or Integration Connector resource.
+ 
+@@ -87,23 +85,23 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+       self,
+       project: str,
+       location: str,
+-      connection_template_override: Optional[str] = None,
+-      integration: Optional[str] = None,
+-      triggers: Optional[List[str]] = None,
+-      connection: Optional[str] = None,
+-      entity_operations: Optional[str] = None,
+-      actions: Optional[list[str]] = None,
++      connection_template_override: str | None = None,
++      integration: str | None = None,
++      triggers: list[str] | None = None,
++      connection: str | None = None,
++      entity_operations: dict[str, list[str]] | None = None,
++      actions: list[str] | None = None,
+       # Optional parameter for the toolset. This is prepended to the generated
+       # tool/python function name.
+-      tool_name_prefix: Optional[str] = "",
++      tool_name_prefix: str | None = "",
+       # Optional parameter for the toolset. This is appended to the generated
+       # tool/python function description.
+-      tool_instructions: Optional[str] = "",
+-      service_account_json: Optional[str] = None,
+-      auth_scheme: Optional[AuthScheme] = None,
+-      auth_credential: Optional[AuthCredential] = None,
+-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
+-      credential_key: Optional[str] = None,
++      tool_instructions: str | None = "",
++      service_account_json: str | None = None,
++      auth_scheme: AuthScheme | None = None,
++      auth_credential: AuthCredential | None = None,
++      tool_filter: ToolPredicate | list[str] | None = None,
++      credential_key: str | None = None,
+   ):
+     """Args:
+ 
+@@ -143,14 +141,14 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+     self._connection = connection
+     self._entity_operations = entity_operations
+     self._actions = actions
+-    self._tool_instructions = tool_instructions
++    self._tool_instructions = tool_instructions or ""
+     self._service_account_json = service_account_json
+     self._auth_scheme = auth_scheme
+     self._auth_credential = auth_credential
+     self._credential_key = credential_key
+     # Store auth config as instance variable so ADK can populate
+     # exchanged_auth_credential in-place before calling get_tools()
+-    self._auth_config: Optional[AuthConfig] = (
++    self._auth_config: AuthConfig | None = (
+         AuthConfig(
+             auth_scheme=auth_scheme,
+             raw_auth_credential=auth_credential,
+@@ -171,7 +169,7 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+         actions,
+         service_account_json,
+     )
+-    connection_details = {}
++    connection_details: dict[str, Any] = {}
+     if integration:
+       spec = integration_client.get_openapi_spec_for_integration()
+     elif connection and (entity_operations or actions):
+@@ -180,15 +178,15 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+       )
+       connection_details = connections_client.get_connection_details()
+       spec = integration_client.get_openapi_spec_for_connection(
+-          tool_name_prefix,
+-          tool_instructions,
++          tool_name_prefix or "",
++          self._tool_instructions,
+       )
+     else:
+       raise ValueError(
+           "Invalid request, Either integration or (connection and"
+           " (entity_operations or actions)) should be provided."
+       )
+-    self._openapi_toolset: Optional[OpenAPIToolset] = None
++    self._openapi_toolset: OpenAPIToolset | None = None
+     self._tools: list[IntegrationConnectorTool] = []
+     self._parse_spec_to_toolset(spec, connection_details)
+ 
+@@ -232,13 +230,18 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+     operations = OpenApiSpecParser().parse(spec_dict)
+ 
+     for open_api_operation in operations:
+-      operation = getattr(open_api_operation.operation, "x-operation")
+-      entity = None
+-      action = None
++      # These three come from a spec this package generates itself, where
++      # x-operation is always set to a string, so they are cast rather than
++      # checked. A check here could only ever reject a hand-built spec.
++      operation = cast(
++          str, getattr(open_api_operation.operation, "x-operation")
++      )
++      entity: Optional[str] = None
++      action: Optional[str] = None
+       if hasattr(open_api_operation.operation, "x-entity"):
+-        entity = getattr(open_api_operation.operation, "x-entity")
++        entity = cast(str, getattr(open_api_operation.operation, "x-entity"))
+       elif hasattr(open_api_operation.operation, "x-action"):
+-        action = getattr(open_api_operation.operation, "x-action")
++        action = cast(str, getattr(open_api_operation.operation, "x-action"))
+       rest_api_tool = RestApiTool.from_parsed_operation(open_api_operation)
+       if auth_scheme:
+         rest_api_tool.configure_auth_scheme(auth_scheme)
+@@ -303,15 +306,15 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+     )
+ 
+   @override
++  # typing.List rather than list, so the released annotation is unchanged.
+   async def get_tools(
+       self,
+-      readonly_context: Optional[ReadonlyContext] = None,
++      readonly_context: ReadonlyContext | None = None,
+   ) -> List[BaseTool]:
+     if self._openapi_toolset is not None:
+-      return cast(
+-          List[BaseTool],
+-          await self._openapi_toolset.get_tools(readonly_context),
+-      )
++      # A new list, because list is invariant and the toolset hands back the
++      # narrower list[RestApiTool].
++      return list(await self._openapi_toolset.get_tools(readonly_context))
+ 
+     exchanged_auth_credential = (
+         self._auth_config.exchanged_auth_credential
+@@ -319,7 +322,7 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+         else None
+     )
+ 
+-    selected_tools = [
++    selected_tools: list[BaseTool] = [
+         tool
+         for tool in self._tools
+         if self._is_tool_selected(tool, readonly_context)
+@@ -328,7 +331,7 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+     if not exchanged_auth_credential:
+       return selected_tools
+ 
+-    resolved_tools: List[BaseTool] = []
++    resolved_tools: list[BaseTool] = []
+     for tool in selected_tools:
+       if isinstance(tool, IntegrationConnectorTool) and tool._auth_scheme:
+         resolved_tools.append(
+diff --git a/src/google/adk/tools/application_integration_tool/clients/connections_client.py b/src/google/adk/tools/application_integration_tool/clients/connections_client.py
+index 6f226987..0a1b6dbc 100644
+--- a/src/google/adk/tools/application_integration_tool/clients/connections_client.py
++++ b/src/google/adk/tools/application_integration_tool/clients/connections_client.py
+@@ -14,16 +14,20 @@
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Mapping
++from collections.abc import Sequence
+ import json
+ import time
+ from typing import Any
++from typing import cast
+ from typing import Dict
+ from typing import List
+-from typing import Optional
++from typing import Protocol
+ from typing import Tuple
+ 
+ import google.auth
+ from google.auth import default as default_service_credential
++from google.auth.credentials import Credentials
+ from google.auth.transport.requests import Request
+ from google.oauth2 import service_account
+ import requests
+@@ -39,6 +43,17 @@ _DEFAULT_MTLS_INTEGRATIONS_ENDPOINT_TEMPLATE = (
+ _DEFAULT_REQUEST_TIMEOUT_SECONDS = 30
+ 
+ 
++class _ServiceAccountCredentialsFactory(Protocol):
++
++  def __call__(
++      self,
++      info: Mapping[str, object],
++      *,
++      scopes: Sequence[str],
++  ) -> Credentials:
++    ...
++
++
+ class ConnectionsClient:
+   """Utility class for interacting with Google Cloud Connectors API."""
+ 
+@@ -47,7 +62,7 @@ class ConnectionsClient:
+       project: str,
+       location: str,
+       connection: str,
+-      service_account_json: Optional[str] = None,
++      service_account_json: str | None = None,
+   ):
+     """Initializes the ConnectionsClient.
+ 
+@@ -68,7 +83,7 @@ class ConnectionsClient:
+         _DEFAULT_MTLS_CONNECTORS_ENDPOINT_TEMPLATE,
+     )
+     self.service_account_json = service_account_json
+-    self.credential_cache = None
++    self.credential_cache: Credentials | None = None
+ 
+   def get_connection_details(self) -> Dict[str, Any]:
+     """Retrieves service details (service name and host) for a given connection.
+@@ -87,7 +102,7 @@ class ConnectionsClient:
+ 
+     response = self._execute_api_call(url)
+ 
+-    connection_data = response.json()
++    connection_data = self._response_json(response)
+     connection_name = connection_data.get("name", "")
+     service_name = connection_data.get("serviceDirectory", "")
+     host = connection_data.get("host", "")
+@@ -120,9 +135,9 @@ class ConnectionsClient:
+     url = f"{self.connector_url}/v1/projects/{self.project}/locations/{self.location}/connections/{self.connection}/connectionSchemaMetadata:getEntityType?entityId={entity}"
+ 
+     response = self._execute_api_call(url)
+-    operation_id = response.json().get("name")
++    operation_id = self._response_json(response).get("name")
+ 
+-    if not operation_id:
++    if not isinstance(operation_id, str) or not operation_id:
+       raise ValueError(
+           f"Failed to get entity schema and operations for entity: {entity}"
+       )
+@@ -151,9 +166,9 @@ class ConnectionsClient:
+ 
+     response = self._execute_api_call(url)
+ 
+-    operation_id = response.json().get("name")
++    operation_id = self._response_json(response).get("name")
+ 
+-    if not operation_id:
++    if not isinstance(operation_id, str) or not operation_id:
+       raise ValueError(f"Failed to get action schema for action: {action}")
+ 
+     operation_response = self._poll_operation(operation_id)
+@@ -786,10 +801,12 @@ class ConnectionsClient:
+         },
+     }
+ 
+-  def connector_payload(self, json_schema: Dict[str, Any]) -> Dict[str, Any]:
++  def connector_payload(self, json_schema: dict[str, Any]) -> dict[str, Any]:
+     return self._convert_json_schema_to_openapi_schema(json_schema)
+ 
+-  def _convert_json_schema_to_openapi_schema(self, json_schema):
++  def _convert_json_schema_to_openapi_schema(
++      self, json_schema: dict[str, Any]
++  ) -> dict[str, Any]:
+     """Converts a JSON schema dictionary to an OpenAPI schema dictionary, handling variable types, properties, items, nullable, and description.
+ 
+     Args:
+@@ -798,7 +815,7 @@ class ConnectionsClient:
+     Returns:
+         dict: The converted OpenAPI schema dictionary.
+     """
+-    openapi_schema = {}
++    openapi_schema: dict[str, Any] = {}
+ 
+     if "description" in json_schema:
+       openapi_schema["description"] = json_schema["description"]
+@@ -842,11 +859,20 @@ class ConnectionsClient:
+         The access token.
+     """
+     if self.credential_cache and not self.credential_cache.expired:
+-      return self.credential_cache.token
++      cached_token: object = self.credential_cache.token
++      if isinstance(cached_token, str) and cached_token:
++        return cached_token
+ 
+     if self.service_account_json:
+-      credentials = service_account.Credentials.from_service_account_info(
+-          json.loads(self.service_account_json),
++      service_account_info: object = json.loads(self.service_account_json)
++      if not isinstance(service_account_info, Mapping):
++        raise ValueError("Service account JSON must contain an object.")
++      credential_factory = cast(
++          _ServiceAccountCredentialsFactory,
++          service_account.Credentials.from_service_account_info,
++      )
++      credentials: Credentials | None = credential_factory(
++          cast(Mapping[str, object], service_account_info),
+           scopes=["https://www.googleapis.com/auth/cloud-platform"],
+       )
+     else:
+@@ -865,9 +891,12 @@ class ConnectionsClient:
+ 
+     credentials.refresh(Request())
+     self.credential_cache = credentials
+-    return credentials.token
++    refreshed_token: object = credentials.token
++    if not isinstance(refreshed_token, str) or not refreshed_token:
++      raise ValueError("Credential refresh did not return an access token.")
++    return refreshed_token
+ 
+-  def _execute_api_call(self, url):
++  def _execute_api_call(self, url: str) -> requests.Response:
+     """Executes an API call to the given URL.
+ 
+     Args:
+@@ -913,6 +942,15 @@ class ConnectionsClient:
+     except Exception as e:
+       raise Exception(f"An unexpected error occurred: {e}") from e
+ 
++  @staticmethod
++  def _response_json(response: requests.Response) -> dict[str, Any]:
++    payload: object = response.json()
++    if not isinstance(payload, dict) or not all(
++        isinstance(key, str) for key in payload
++    ):
++      raise ValueError("Connections API response must be a JSON object.")
++    return cast(dict[str, Any], payload)
++
+   def _poll_operation(self, operation_id: str) -> Dict[str, Any]:
+     """Polls an operation until it is done.
+ 
+@@ -932,7 +970,7 @@ class ConnectionsClient:
+     while not operation_done:
+       get_operation_url = f"{self.connector_url}/v1/{operation_id}"
+       response = self._execute_api_call(get_operation_url)
+-      operation_response = response.json()
+-      operation_done = operation_response.get("done", False)
++      operation_response = self._response_json(response)
++      operation_done = bool(operation_response.get("done", False))
+       time.sleep(1)
+     return operation_response
+diff --git a/src/google/adk/tools/application_integration_tool/clients/integration_client.py b/src/google/adk/tools/application_integration_tool/clients/integration_client.py
+index cd97cde7..ae148858 100644
+--- a/src/google/adk/tools/application_integration_tool/clients/integration_client.py
++++ b/src/google/adk/tools/application_integration_tool/clients/integration_client.py
+@@ -14,14 +14,17 @@
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Mapping
++from collections.abc import Sequence
+ import json
+-from typing import List
+-from typing import Optional
++from typing import Any
++from typing import cast
++from typing import Protocol
+ 
+ from google.adk.tools.application_integration_tool.clients.connections_client import ConnectionsClient
+ import google.auth
+ from google.auth import default as default_service_credential
+-import google.auth.transport.requests
++from google.auth.credentials import Credentials
+ from google.auth.transport.requests import Request
+ from google.oauth2 import service_account
+ import requests
+@@ -37,6 +40,17 @@ _DEFAULT_MTLS_INTEGRATIONS_REGIONAL_ENDPOINT_TEMPLATE = (
+ _DEFAULT_REQUEST_TIMEOUT_SECONDS = 30
+ 
+ 
++class _ServiceAccountCredentialsFactory(Protocol):
++
++  def __call__(
++      self,
++      info: Mapping[str, object],
++      *,
++      scopes: Sequence[str],
++  ) -> Credentials:
++    ...
++
++
+ class IntegrationClient:
+   """A client for interacting with Google Cloud Application Integration.
+ 
+@@ -48,13 +62,13 @@ class IntegrationClient:
+       self,
+       project: str,
+       location: str,
+-      connection_template_override: Optional[str] = None,
+-      integration: Optional[str] = None,
+-      triggers: Optional[List[str]] = None,
+-      connection: Optional[str] = None,
+-      entity_operations: Optional[dict[str, list[str]]] = None,
+-      actions: Optional[list[str]] = None,
+-      service_account_json: Optional[str] = None,
++      connection_template_override: str | None = None,
++      integration: str | None = None,
++      triggers: list[str] | None = None,
++      connection: str | None = None,
++      entity_operations: dict[str, list[str]] | None = None,
++      actions: list[str] | None = None,
++      service_account_json: str | None = None,
+   ):
+     """Initializes the ApplicationIntegrationClient.
+ 
+@@ -84,10 +98,10 @@ class IntegrationClient:
+     )
+     self.actions = actions if actions is not None else []
+     self.service_account_json = service_account_json
+-    self.credential_cache = None
+-    self._quota_project_id = None
++    self.credential_cache: Credentials | None = None
++    self._quota_project_id: str | None = None
+ 
+-  def get_openapi_spec_for_integration(self):
++  def get_openapi_spec_for_integration(self) -> dict[str, Any]:
+     """Gets the OpenAPI spec for the integration.
+ 
+     Returns:
+@@ -98,6 +112,11 @@ class IntegrationClient:
+         Exception: For any other unexpected errors.
+     """
+     try:
++      if not self.integration or self.triggers is None:
++        raise ValueError(
++            "Integration name and triggers are required to generate an"
++            " integration OpenAPI spec."
++        )
+       endpoint = _mtls_utils.get_api_endpoint(
+           self.location,
+           _DEFAULT_INTEGRATIONS_REGIONAL_ENDPOINT_TEMPLATE,
+@@ -110,7 +129,7 @@ class IntegrationClient:
+       }
+       if not self.service_account_json:
+         headers["x-goog-user-project"] = self._quota_project_id or self.project
+-      data = {
++      data: dict[str, Any] = {
+           "apiTriggerResources": [
+               {
+                   "integrationResource": self.integration,
+@@ -126,8 +145,20 @@ class IntegrationClient:
+           timeout=_DEFAULT_REQUEST_TIMEOUT_SECONDS,
+       )
+       response.raise_for_status()
+-      spec = response.json().get("openApiSpec", {})
+-      return json.loads(spec)
++      response_payload: object = response.json()
++      if not isinstance(response_payload, Mapping):
++        raise ValueError("Integration API response must be a JSON object.")
++      spec = response_payload.get("openApiSpec")
++      if not isinstance(spec, str):
++        raise ValueError(
++            "Integration API response did not include an OpenAPI spec."
++        )
++      parsed_spec: object = json.loads(spec)
++      if not isinstance(parsed_spec, dict) or not all(
++          isinstance(key, str) for key in parsed_spec
++      ):
++        raise ValueError("Generated OpenAPI spec must be a JSON object.")
++      return cast(dict[str, Any], parsed_spec)
+     except google.auth.exceptions.DefaultCredentialsError as e:
+       raise PermissionError(f"Credentials error: {e}") from e
+     except requests.exceptions.RequestException as e:
+@@ -146,7 +177,9 @@ class IntegrationClient:
+     except Exception as e:
+       raise Exception(f"An unexpected error occurred: {e}") from e
+ 
+-  def get_openapi_spec_for_connection(self, tool_name="", tool_instructions=""):
++  def get_openapi_spec_for_connection(
++      self, tool_name: str = "", tool_instructions: str = ""
++  ) -> dict[str, Any]:
+     """Gets the OpenAPI spec for the connection.
+ 
+     Returns:
+@@ -157,6 +190,10 @@ class IntegrationClient:
+         Exception: For any other unexpected errors.
+     """
+     # Application Integration needs to be provisioned in the same region as connection and an integration with name "ExecuteConnection" and trigger "api_trigger/ExecuteConnection" should be created as per the documentation.
++    if not self.connection:
++      raise ValueError(
++          "Connection name is required to generate a connection OpenAPI spec."
++      )
+     integration_name = self.connection_template_override or "ExecuteConnection"
+     connections_client = ConnectionsClient(
+         self.project,
+@@ -261,11 +298,20 @@ class IntegrationClient:
+         The access token.
+     """
+     if self.credential_cache and not self.credential_cache.expired:
+-      return self.credential_cache.token
++      cached_token: object = self.credential_cache.token
++      if isinstance(cached_token, str) and cached_token:
++        return cached_token
+ 
+     if self.service_account_json:
+-      credentials = service_account.Credentials.from_service_account_info(
+-          json.loads(self.service_account_json),
++      service_account_info: object = json.loads(self.service_account_json)
++      if not isinstance(service_account_info, Mapping):
++        raise ValueError("Service account JSON must contain an object.")
++      credential_factory = cast(
++          _ServiceAccountCredentialsFactory,
++          service_account.Credentials.from_service_account_info,
++      )
++      credentials: Credentials | None = credential_factory(
++          cast(Mapping[str, object], service_account_info),
+           scopes=["https://www.googleapis.com/auth/cloud-platform"],
+       )
+     else:
+@@ -276,8 +322,14 @@ class IntegrationClient:
+       except google.auth.exceptions.DefaultCredentialsError:
+         credentials = None
+       if credentials:
+-        quota_project_id = getattr(credentials, "quota_project_id", None)
+-        self._quota_project_id = quota_project_id or project_id
++        quota_project_id: object = getattr(
++            credentials, "quota_project_id", None
++        )
++        self._quota_project_id = (
++            quota_project_id
++            if isinstance(quota_project_id, str) and quota_project_id
++            else project_id
++        )
+ 
+     if not credentials:
+       raise ValueError(
+@@ -287,4 +339,7 @@ class IntegrationClient:
+ 
+     credentials.refresh(Request())
+     self.credential_cache = credentials
+-    return credentials.token
++    refreshed_token: object = credentials.token
++    if not isinstance(refreshed_token, str) or not refreshed_token:
++      raise ValueError("Credential refresh did not return an access token.")
++    return refreshed_token
+diff --git a/src/google/adk/tools/application_integration_tool/integration_connector_tool.py b/src/google/adk/tools/application_integration_tool/integration_connector_tool.py
+index fdafa746..b4c60714 100644
+--- a/src/google/adk/tools/application_integration_tool/integration_connector_tool.py
++++ b/src/google/adk/tools/application_integration_tool/integration_connector_tool.py
+@@ -74,9 +74,9 @@ class IntegrationConnectorTool(BaseTool):
+       connection_name: str,
+       connection_host: str,
+       connection_service_name: str,
+-      entity: str,
++      entity: Optional[str],
+       operation: str,
+-      action: str,
++      action: Optional[str],
+       rest_api_tool: RestApiTool,
+       auth_scheme: Optional[Union[AuthScheme, str]] = None,
+       auth_credential: Optional[Union[AuthCredential, str]] = None,
+@@ -93,9 +93,11 @@ class IntegrationConnectorTool(BaseTool):
+         connection_name: The name of the Integration Connector connection.
+         connection_host: The hostname or IP address for the connection.
+         connection_service_name: The specific service name within the host.
+-        entity: The Integration Connector entity being targeted.
++        entity: The Integration Connector entity being targeted. None when the
++          operation names an action instead.
+         operation: The specific operation being performed on the entity.
+-        action: The action associated with the operation (e.g., 'execute').
++        action: The action associated with the operation (e.g., 'execute'). None
++          when the operation names an entity instead.
+         rest_api_tool: An initialized RestApiTool instance that handles the
+           underlying REST API communication based on an OpenAPI specification
+           operation. This tool will be called by ApplicationIntegrationTool with
+diff --git a/tests/unittests/tools/application_integration_tool/test_application_integration_toolset.py b/tests/unittests/tools/application_integration_tool/test_application_integration_toolset.py
+index 062531ed..3e07d0eb 100644
+--- a/tests/unittests/tools/application_integration_tool/test_application_integration_toolset.py
++++ b/tests/unittests/tools/application_integration_tool/test_application_integration_toolset.py
+@@ -496,13 +496,14 @@ def test_initialization_with_connection_details(
+     location,
+     mock_integration_client,
+     mock_connections_client,
+-    mock_openapi_toolset,
++    mock_openapi_entity_spec_parser,
+ ):
+   connection_name = "test-connection"
+   entity_operations_list = ["list"]
+   tool_name = "My Connection Tool"
+   tool_instructions = "Use this tool."
+   mock_connections_client.return_value.get_connection_details.return_value = {
++      "name": connection_name,
+       "serviceName": "custom-service",
+       "host": "custom.host",
+   }

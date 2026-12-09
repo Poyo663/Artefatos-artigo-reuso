@@ -1,0 +1,243 @@
+diff --git a/frappe/app.py b/frappe/app.py
+index e159375252..72f98cc2eb 100644
+--- a/frappe/app.py
++++ b/frappe/app.py
+@@ -373,7 +373,12 @@ def handle_exception(e):
+ 		# usually.
+ 		frappe.session.user = "Guest"
+ 
+-	if respond_as_json:
++	if getattr(frappe.local, "mcp_request", None):
++		from frappe.mcp.transport import error_response
++
++		response = error_response(e)
++
++	elif respond_as_json:
+ 		# handle ajax responses first
+ 		# if the request is ajax, send back the trace or error message
+ 		response = frappe.utils.response.report_error(http_status_code)
+diff --git a/frappe/mcp/protocol.py b/frappe/mcp/protocol.py
+index c03b02c2dc..99efb37d8e 100644
+--- a/frappe/mcp/protocol.py
++++ b/frappe/mcp/protocol.py
+@@ -21,6 +21,7 @@ PARSE_ERROR = -32700
+ INVALID_REQUEST = -32600
+ METHOD_NOT_FOUND = -32601
+ INVALID_PARAMS = -32602
++INTERNAL_ERROR = -32603
+ HEADER_MISMATCH = -32020
+ UNSUPPORTED_VERSION = -32022
+ 
+@@ -31,7 +32,7 @@ class McpError(Exception):
+ 	def __init__(self, code: int, message: str, status: int = 400, data: dict | None = None):
+ 		super().__init__(message)
+ 		self.code = code
+-		self.status = status
++		self.http_status_code = status
+ 		self.data = data
+ 
+ 
+diff --git a/frappe/mcp/test_callbacks.py b/frappe/mcp/test_callbacks.py
+index 078240bc21..09bd8068e7 100644
+--- a/frappe/mcp/test_callbacks.py
++++ b/frappe/mcp/test_callbacks.py
+@@ -40,27 +40,19 @@ class TestToolCallbacks(McpTestCase):
+ 
+ 	def test_failed_tool_rolls_back_request_callbacks(self):
+ 		events = []
+-		original = {}
+ 		previous = {name: Mock() for name in CALLBACK_QUEUES}
+ 		current = {name: Mock(side_effect=lambda name=name: events.append(name)) for name in CALLBACK_QUEUES}
+ 
+ 		def prepare():
+ 			for name in CALLBACK_QUEUES:
+-				queue = getattr(frappe.db, name)
+-				queue.add(previous[name])
+-				original[name] = queue
++				getattr(frappe.db, name).add(previous[name])
+ 
+ 		def handler():
+ 			for name in CALLBACK_QUEUES:
+ 				getattr(frappe.db, name).add(current[name])
+ 			frappe.throw(_("Callback rollback test"))
+ 
+-		def inspect():
+-			for name, queue in original.items():
+-				self.assertIs(getattr(frappe.db, name), queue)
+-				self.assertEqual(len(queue), 0)
+-
+-		response = self.invoke(handler, prepare, inspect)
++		response = self.invoke(handler, prepare)
+ 		self.assertTrue(response.json["result"]["isError"])
+ 		self.assertEqual(events, ["before_rollback", "after_rollback"])
+ 		for name in ("before_commit", "after_commit"):
+diff --git a/frappe/mcp/test_transport.py b/frappe/mcp/test_transport.py
+index 2c998b77f6..aed4af50ed 100644
+--- a/frappe/mcp/test_transport.py
++++ b/frappe/mcp/test_transport.py
+@@ -112,6 +112,30 @@ class TestMcpTransport(McpTestCase):
+ 			],
+ 		)
+ 
++	def test_unexpected_error_uses_json_rpc_envelope(self):
++		with patch("frappe.mcp.server.server_configuration", side_effect=ZeroDivisionError("secret")):
++			response = self.request(
++				{
++					"jsonrpc": "2.0",
++					"id": 7,
++					"method": "initialize",
++					"params": {
++						"protocolVersion": protocol.LEGACY_VERSION,
++						"capabilities": {},
++						"clientInfo": {"name": "test", "version": "1"},
++					},
++				}
++			)
++		self.assertEqual(response.status_code, 500)
++		self.assertEqual(
++			response.json,
++			{
++				"jsonrpc": "2.0",
++				"id": 7,
++				"error": {"code": protocol.INTERNAL_ERROR, "message": "Internal error"},
++			},
++		)
++
+ 	def test_origin(self):
+ 		self.assertEqual(self.ping(headers={"Origin": "https://untrusted.example.com"}).status_code, 403)
+ 		self.assertEqual(self.ping(headers={"Origin": "http://localhost"}).status_code, 200)
+diff --git a/frappe/mcp/tools/__init__.py b/frappe/mcp/tools/__init__.py
+index 0ed8d89a10..e46fe5c5ed 100644
+--- a/frappe/mcp/tools/__init__.py
++++ b/frappe/mcp/tools/__init__.py
+@@ -137,14 +137,8 @@ def call(params: dict) -> dict:
+ 	except ValidationError as error:
+ 		return error_result(validation_message(error))
+ 
+-	try:
+-		with form_dict(arguments.model_dump()):
+-			result = success_result(tool.handler(**frappe.form_dict))
+-	except Exception as error:
+-		# Tool errors are returned as results; roll back before the POST request can commit.
+-		frappe.db.rollback()
+-		result = error_result(str(error) or type(error).__name__)
+-	return result
++	with form_dict(arguments.model_dump()):
++		return success_result(tool.handler(**frappe.form_dict))
+ 
+ 
+ @contextmanager
+diff --git a/frappe/mcp/transport.py b/frappe/mcp/transport.py
+index 448fb95af5..65cc4cc736 100644
+--- a/frappe/mcp/transport.py
++++ b/frappe/mcp/transport.py
+@@ -5,6 +5,7 @@
+ import base64
+ import binascii
+ import json
++from dataclasses import dataclass
+ from typing import Any
+ 
+ import orjson
+@@ -17,41 +18,67 @@ from frappe.mcp.protocol import McpError
+ from frappe.permissions import SYSTEM_USER_ROLE
+ 
+ 
++@dataclass
++class RequestContext:
++	"""What `error_response` needs to answer in the same JSON-RPC envelope as the request."""
++
++	id: str | int | None = None
++	version: str = protocol.LEGACY_VERSION
++	method: str | None = None
++
++
+ def handle_request(request: Request) -> Response:
+-	request_id = None
+-	version = protocol.LEGACY_VERSION
+-	try:
+-		if request.method != "POST":
+-			raise McpError(protocol.INVALID_REQUEST, _("Only POST is supported"), status=405)
+-		check_origin(request)
+-		if frappe.session.user == "Guest":
+-			raise McpError(protocol.INVALID_REQUEST, _("Authentication required"), status=401)
+-		if SYSTEM_USER_ROLE not in frappe.get_roles():
+-			raise McpError(protocol.INVALID_REQUEST, _("MCP is only available to desk users"), status=403)
+-		if not request.is_json:
+-			raise McpError(protocol.INVALID_REQUEST, _("Content-Type must be application/json"), status=415)
+-		if not request.accept_mimetypes["application/json"]:
+-			raise McpError(protocol.INVALID_REQUEST, _("Accept must allow application/json"), status=406)
+-
+-		payload = parse_body(request)
+-		request_id = payload.get("id")
+-		params = payload.get("params", {})
+-		version = request_version(request, params)
+-		if version == protocol.LATEST_VERSION:
+-			check_headers(request, payload, params)
+-			check_metadata(params)
+-
+-		if "id" not in payload:
+-			# Notifications never execute a tool and never receive a JSON-RPC response.
+-			return Response(status=202)
+-
+-		result = server.dispatch(payload["method"], params, version)
+-		return json_response(protocol.result_envelope(request_id, result, version))
+-	except McpError as error:
+-		response = json_response(protocol.error_envelope(request_id, error, version), error.status)
+-		if error.status == 405:
+-			response.headers["Allow"] = "POST"
+-		return response
++	"""Errors propagate to `frappe.app`, which rolls back and responds with `error_response`."""
++	context = frappe.local.mcp_request = RequestContext()
++	if request.method != "POST":
++		raise McpError(protocol.INVALID_REQUEST, _("Only POST is supported"), status=405)
++	check_origin(request)
++	if frappe.session.user == "Guest":
++		raise McpError(protocol.INVALID_REQUEST, _("Authentication required"), status=401)
++	if SYSTEM_USER_ROLE not in frappe.get_roles():
++		raise McpError(protocol.INVALID_REQUEST, _("MCP is only available to desk users"), status=403)
++	if not request.is_json:
++		raise McpError(protocol.INVALID_REQUEST, _("Content-Type must be application/json"), status=415)
++	if not request.accept_mimetypes["application/json"]:
++		raise McpError(protocol.INVALID_REQUEST, _("Accept must allow application/json"), status=406)
++
++	payload = parse_body(request)
++	context.id = payload.get("id")
++	params = payload.get("params", {})
++	context.version = request_version(request, params)
++	if context.version == protocol.LATEST_VERSION:
++		check_headers(request, payload, params)
++		check_metadata(params)
++
++	if "id" not in payload:
++		# Notifications never execute a tool and never receive a JSON-RPC response.
++		return Response(status=202)
++
++	context.method = payload["method"]
++	result = server.dispatch(context.method, params, context.version)
++	return json_response(protocol.result_envelope(context.id, result, context.version))
++
++
++def error_response(error: Exception) -> Response:
++	context: RequestContext = frappe.local.mcp_request
++	if not isinstance(error, McpError):
++		if context.method == "tools/call":
++			# A failed tool is a tool result, so the model can read the error and recover.
++			from frappe.mcp.tools import error_result
++
++			result = error_result(str(error) or type(error).__name__)
++			return json_response(protocol.result_envelope(context.id, result, context.version))
++
++		status = getattr(error, "http_status_code", 500)
++		message = str(error) if status < 500 and str(error) else _("Internal error")
++		error = McpError(protocol.INTERNAL_ERROR, message, status=status)
++
++	response = json_response(
++		protocol.error_envelope(context.id, error, context.version), error.http_status_code
++	)
++	if error.http_status_code == 405:
++		response.headers["Allow"] = "POST"
++	return response
+ 
+ 
+ def parse_body(request: Request) -> dict[str, Any]:

@@ -1,0 +1,258 @@
+diff --git a/frappe/studio/ai/agent/tools/scripts.py b/frappe/studio/ai/agent/tools/scripts.py
+index 8d945f9ca4..f154da60b5 100644
+--- a/frappe/studio/ai/agent/tools/scripts.py
++++ b/frappe/studio/ai/agent/tools/scripts.py
+@@ -20,20 +20,18 @@ import os
+ import frappe
+ from frappe.studio.ai.agent.registry import Tool
+ from frappe.studio.ai.agent.tools.page import load_page, save_page
+-from frappe.studio.export import can_export
+-from frappe.studio.utils import find_script_file
+ 
+ 
+ def run_get_page_script(ctx, args: dict) -> str:
+ 	page = load_page(ctx)
+ 	if page is None:
+ 		return "No page in context."
+-	source = _read_script(page)
++	source = page.get_script_source()
+ 	if not source.strip():
+ 		return "This page has no script yet."
+ 	where = (
+ 		f"code file ({os.path.basename(page.get_script_file_path())})"
+-		if can_export(page)
++		if page.has_script_file()
+ 		else "the page's `script` field (DB)"
+ 	)
+ 	return f"Current page script (stored in {where}):\n{source}"
+@@ -49,8 +47,8 @@ def run_set_page_script(ctx, args: dict) -> str:
+ 	if "export default" not in source:
+ 		return (
+ 			"FAILED: a page script is an ES module — its default export must be "
+-			"`export default function setup(context) { … return { … } }`. Only what you return becomes "
+-			"a binding."
++			"`export default function setup(context) { … return { … } }`. Return every script-defined "
++			"value or helper that bindings or events use."
+ 		)
+ 	if page.is_standard:
+ 		return _write_file_script(ctx, page, source)
+@@ -90,13 +88,6 @@ def _write_file_script(ctx, page, source: str) -> str:
+ 	)
+ 
+ 
+-def _read_script(page) -> str:
+-	if can_export(page):
+-		path = find_script_file(page.get_folder_path(), page.get_export_docname())
+-		return frappe.read_file(path) or "" if os.path.exists(path) else ""
+-	return page.script or ""
+-
+-
+ get_page_script = Tool(
+ 	name="get_page_script",
+ 	side="server",
+@@ -119,7 +110,7 @@ set_page_script = Tool(
+ 		"app's own files via '@app/*'). `ref`/`computed` are NOT on `context` — never write `context.ref` "
+ 		"or `const { ref } = context`; import them from 'vue'. The `context` param carries the PAGE's own "
+ 		"things — its data sources/resources, variables, `route` and `router` (e.g. `context.notes`, "
+-		"`context.route`). Only what you RETURN becomes bindings usable in {{ }} and handlers. Pass the "
++		"`context.route`). Return every script-defined value or helper that bindings or events use. Pass the "
+ 		"ENTIRE module (it replaces the current one; read it first with get_page_script)."
+ 	),
+ 	parameters={
+diff --git a/frappe/studio/api.py b/frappe/studio/api.py
+index ca0603227a..e53d602909 100644
+--- a/frappe/studio/api.py
++++ b/frappe/studio/api.py
+@@ -397,7 +397,7 @@ def get_app_files(app_name: str) -> list[dict]:
+ 	"""
+ 	if not isinstance(app_name, str):
+ 		frappe.throw(_("Invalid app name."))
+-	validate_app_viewer_access(app_name, allow_guest_pages=True)
++	validate_app_viewer_access(app_name)
+ 	if not files.is_db_app(app_name):
+ 		return []
+ 	return files.get_store_files(app_name)
+diff --git a/frappe/studio/build.py b/frappe/studio/build.py
+index e0e63d633b..d9283f32db 100644
+--- a/frappe/studio/build.py
++++ b/frappe/studio/build.py
+@@ -90,7 +90,9 @@ class StudioAppBuilder:
+ 			self._run_vite_build()
+ 		else:
+ 			with tempfile.TemporaryDirectory() as temp_root:
+-				self.app_folder = temp_export_folder(temp_root, self.app_name)
++				# The same `studio/<app>/` layout as an export: the `@app/` resolver finds this
++				# path segment in the importing file's path.
++				self.app_folder = os.path.join(temp_root, "studio", frappe.scrub(self.app_name))
+ 				self.page_scripts = write_db_files_to_folder(self.app_name, self.app_folder)
+ 				self.get_app_components()
+ 				self.router_file = find_router_file(self.app_folder)
+@@ -423,14 +425,6 @@ def find_router_file(app_folder: str) -> str | None:
+ 	return path if os.path.exists(path) else None
+ 
+ 
+-def temp_export_folder(root: str, app_name: str) -> str:
+-	"""Return a temporary source root with the same `studio/<app>/` layout as an export.
+-
+-	The `@app/` resolver finds this path segment in the importing file's path.
+-	"""
+-	return os.path.join(root, "studio", frappe.scrub(app_name))
+-
+-
+ def write_db_files_to_folder(studio_app: str, app_folder: str) -> list[dict]:
+ 	"""Write database source files to the export layout for Vite to build.
+ 
+diff --git a/frappe/studio/sync.py b/frappe/studio/sync.py
+index 7850777491..2759c6e7fd 100644
+--- a/frappe/studio/sync.py
++++ b/frappe/studio/sync.py
+@@ -76,7 +76,7 @@ def get_exported_docnames() -> tuple[set[str], set[str]]:
+ 
+ 
+ def sync_pages(app_folder):
+-	# each page is a folder holding <stem>.json + <stem>.js; the script lives in the .js (the runtime
++	# each page is a folder holding <stem>.json + a script file; the script lives in that file (the runtime
+ 	# loads it directly), so the DB `script` field stays empty for exported pages
+ 	for page_path in get_page_file_paths(app_folder):
+ 		import_file_by_path(page_path)
+diff --git a/frappe/studio/utils.py b/frappe/studio/utils.py
+index e29e69451f..ef80c9c131 100644
+--- a/frappe/studio/utils.py
++++ b/frappe/studio/utils.py
+@@ -56,19 +56,16 @@ def has_page_write_perm(message: str | None = None):
+ 	return decorator
+ 
+ 
+-def validate_app_viewer_access(app_name: str, allow_guest_pages: bool = False) -> None:
++def validate_app_viewer_access(app_name: str) -> None:
+ 	"""Check whether the current session may read an app's source files.
+ 
+ 	Studio Page readers can preview unpublished apps. Other logged-in users need a
+-	published page. Guests also need `allow_guest_pages` and a published guest page.
++	published page. Guests need a published page that allows guests.
+ 	"""
+ 	if frappe.has_permission("Studio Page", ptype="read"):
+ 		return
+-	is_guest = frappe.session.user == "Guest"
+-	if is_guest and not allow_guest_pages:
+-		frappe.throw(frappe._("Not permitted"), frappe.PermissionError)
+ 	page_filters = {"studio_app": app_name, "published": 1}
+-	if is_guest:
++	if frappe.session.user == "Guest":
+ 		page_filters["allow_guest"] = 1
+ 	if not frappe.db.exists("Studio Page", page_filters):
+ 		frappe.throw(frappe._("Not permitted"), frappe.PermissionError)
+diff --git a/frappe/studio/watch.py b/frappe/studio/watch.py
+index 1d545407be..1ee4c60f07 100644
+--- a/frappe/studio/watch.py
++++ b/frappe/studio/watch.py
+@@ -3,7 +3,7 @@
+ Lets apps, pages and components generated on disk (by the CLI or an AI agent) show up without a
+ `bench migrate`. Run explicitly with `bench --site <site> watch-studio`.
+ 
+-Only `.json` is watched: an exported page's script lives in a sibling `.js` that the runtime loads
++Only `.json` is watched: an exported page's script lives in a sibling `.ts` or `.js` that the runtime loads
+ straight off disk, and the vite dev server already hot-reloads those.
+ """
+ 
+diff --git a/studio/frontend/cypress/component/module-parity.cy.ts b/studio/frontend/cypress/component/module-parity.cy.ts
+index c7a31b4a20..61a86692ba 100644
+--- a/studio/frontend/cypress/component/module-parity.cy.ts
++++ b/studio/frontend/cypress/component/module-parity.cy.ts
+@@ -1,5 +1,6 @@
+ import { AppModuleRegistry, clearAppStyles } from "@/browserRuntime/moduleRegistry"
+-import { IMPORTABLE_MODULES, loadImportableModule } from "@/browserRuntime/importableModules"
++import { loadImportableModule } from "@/browserRuntime/importableModules"
++import { IMPORTABLE_MODULES } from "@/browserRuntime/importableLibraries.js"
+ import { moduleFixtures } from "../fixtures/module-fixtures.mjs"
+ import { STUDIO_SHARED_DEPS } from "../../vite/sharedDependencyResolver"
+ 
+diff --git a/studio/frontend/docs/migrate-custom-db-apps-to-modules.md b/studio/frontend/docs/migrate-custom-db-apps-to-modules.md
+index b7899ac666..95c60d578a 100644
+--- a/studio/frontend/docs/migrate-custom-db-apps-to-modules.md
++++ b/studio/frontend/docs/migrate-custom-db-apps-to-modules.md
+@@ -44,8 +44,9 @@ returned handler.
+   which database apps cannot load. Replace it with a Vue watcher and debounce
+   logic with cleanup, or export to a repository with that dependency installed.
+ - Page titles must produce different script filenames within an app. Existing
+-  conflicting titles are preserved, but source listing, builds, and exports report
+-  the conflict. Rename one page and update navigation that uses its title.
++  conflicting titles are preserved, and nothing reports them: the pages share one
++  script path, so one page's script can replace the other's in builds and exports.
++  Rename one page and update navigation that uses its title.
+ - Legacy scripts ran in sloppy mode, so assigning an undeclared name, such as
+   `total = 0`, created a global. A module is strict, so the same line now throws
+   `ReferenceError: total is not defined`. Declare those names with `const` or `let`.
+diff --git a/studio/frontend/src/browserRuntime/importableModules.ts b/studio/frontend/src/browserRuntime/importableModules.ts
+index b50755a92d..2f592ab034 100644
+--- a/studio/frontend/src/browserRuntime/importableModules.ts
++++ b/studio/frontend/src/browserRuntime/importableModules.ts
+@@ -17,8 +17,6 @@ import * as frappeUI from "frappe-ui"
+ import * as frappeUIList from "frappe-ui/list"
+ import { IMPORTABLE_MODULES } from "./importableLibraries.js"
+ 
+-export { IMPORTABLE_MODULES }
+-
+ const modules: Record<string, Record<string, any>> = {
+ 	vue,
+ 	"vue-router": vueRouter,
+diff --git a/studio/frontend/src/browserRuntime/moduleRegistry.ts b/studio/frontend/src/browserRuntime/moduleRegistry.ts
+index 040ffd672b..0376e4ed0e 100644
+--- a/studio/frontend/src/browserRuntime/moduleRegistry.ts
++++ b/studio/frontend/src/browserRuntime/moduleRegistry.ts
+@@ -226,7 +226,7 @@ export class AppModuleRegistry {
+ 		const resolved = this.resolve(from, specifier)
+ 		if (!resolved) throw new Error(`Cannot resolve "${specifier}" from ${from}`)
+ 		if (resolved.endsWith(".css")) return this.injectCSS(resolved)
+-		if (resolved.endsWith(".json") && !this.factories[resolved]) return parseJSONModule(this.files[resolved])
++		if (resolved.endsWith(".json")) return parseJSONModule(this.files[resolved])
+ 		this.throwIfFailed(resolved)
+ 		if (!this.factories[resolved]) throw new Error(`Cannot import "${specifier}" from ${from}: not a module`)
+ 		return this.load(resolved)
+@@ -309,9 +309,7 @@ function joinRelative(from: string, specifier: string): string | null {
+ 
+ function jsonExports(source: string): Set<string> | null {
+ 	try {
+-		const parsed = JSON.parse(source)
+-		const keys = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? Object.keys(parsed) : []
+-		return new Set([...keys, "default"])
++		return new Set(Object.keys(parseJSONModule(source)))
+ 	} catch {
+ 		return null
+ 	}
+diff --git a/studio/frontend/src/components/PageScriptHelp.vue b/studio/frontend/src/components/PageScriptHelp.vue
+index d1aa89cc9c..7ae28fb66e 100644
+--- a/studio/frontend/src/components/PageScriptHelp.vue
++++ b/studio/frontend/src/components/PageScriptHelp.vue
+@@ -1,8 +1,8 @@
+ <template>
+ 	<div class="text-sm leading-relaxed text-ink-gray-5">
+ 		<p>
+-			A page script is a TypeScript module. Import what you use, and return the values and handlers
+-			this page's bindings and events need.
++			A page script is a module. Import what you use, and return the values and handlers this page's bindings
++			and events need.
+ 		</p>
+ 		<ul class="my-2 list-disc space-y-0.5 pl-4">
+ 			<li>
+@@ -27,7 +27,6 @@
+ 				<code class="rounded-4 bg-surface-gray-2 px-1 text-xs">router</code>
+ 				.
+ 			</li>
+-			<li>Only what you return is available to props and events.</li>
+ 		</ul>
+ 		<pre class="overflow-x-auto rounded-4 bg-surface-gray-2 p-2 text-xs leading-snug text-ink-gray-7">
+ import { ref, computed } from "vue"
+diff --git a/studio/frontend/src/stores/studioStore.ts b/studio/frontend/src/stores/studioStore.ts
+index 45e7317925..2e1d9692e3 100644
+--- a/studio/frontend/src/stores/studioStore.ts
++++ b/studio/frontend/src/stores/studioStore.ts
+@@ -634,7 +634,7 @@ const useStudioStore = defineStore("store", () => {
+ 		if (activePage.value) await pageScope.loadPageScript(activePage.value)
+ 	}, 300)
+ 
+-	// Register per-page code scripts (<page>.js) for exported apps so the editor can load them.
++	// Register per-page script files for exported apps so the editor can load them.
+ 	async function setupPageScripts() {
+ 		unregisterStudioPageScripts()
+ 		if (activeApp.value?.is_standard) {

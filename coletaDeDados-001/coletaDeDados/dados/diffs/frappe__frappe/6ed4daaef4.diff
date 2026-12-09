@@ -1,0 +1,910 @@
+diff --git a/flow/harness/src/flow/agent/compaction.py b/flow/harness/src/flow/agent/compaction.py
+index 8c0752f75c..0832cccb3e 100644
+--- a/flow/harness/src/flow/agent/compaction.py
++++ b/flow/harness/src/flow/agent/compaction.py
+@@ -23,7 +23,8 @@ from flow.events import (
+ 	TranscriptMessage,
+ 	UserMessage,
+ )
+-from flow.model.base import Model, ModelCancelled, ModelRequest, iterate_with_cancellation
++from flow.model.base import Model, ModelRequest
++from flow.model.cancellation import ModelCancelled, iterate_with_cancellation
+ from flow.model.content import attachment_summary
+ from flow.session.transcript import COMPACTION_SUMMARY_PREFIX
+ 
+diff --git a/flow/harness/src/flow/agent/loop.py b/flow/harness/src/flow/agent/loop.py
+index 5580c70b645..6fc0e828b46 100644
+--- a/flow/harness/src/flow/agent/loop.py
++++ b/flow/harness/src/flow/agent/loop.py
+@@ -61,7 +61,7 @@ from flow.events import (
+ from flow.extensions.hooks import PreToolUseDecision
+ from flow.model import Model, ModelRequest, ProviderError, get_model
+ from flow.model.auth import resolve_model_auth
+-from flow.model.base import ModelCancelled, await_with_cancellation, iterate_with_cancellation
++from flow.model.cancellation import ModelCancelled, await_with_cancellation, iterate_with_cancellation
+ from flow.model.credentials import CredentialStore
+ from flow.model.reasoning import reasoning_params
+ from flow.session.config import SessionConfig
+diff --git a/flow/harness/src/flow/model/__init__.py b/flow/harness/src/flow/model/__init__.py
+index e60b41378ba..97712eb2ef0 100644
+--- a/flow/harness/src/flow/model/__init__.py
++++ b/flow/harness/src/flow/model/__init__.py
+@@ -12,12 +12,14 @@ from collections.abc import Callable
+ from typing import Any
+ 
+ from flow.model.auth import RefreshAuth, register_auth_provider
+-from flow.model.base import Model, ModelCancelled, ModelRequest, run_with_retries
++from flow.model.base import Model, ModelRequest
++from flow.model.cancellation import ModelCancelled
+ from flow.model.errors import ProviderError
+ from flow.model.litellm import LiteLLMModel
+ from flow.model.mock import MockModel
+ from flow.model.providers.codex import CodexAuthProvider, CodexModel
+ from flow.model.providers.opencode import opencode_go_model
++from flow.model.retry import run_with_retries
+ 
+ BuildModel = Callable[..., Model]
+ 
+diff --git a/flow/harness/src/flow/model/base.py b/flow/harness/src/flow/model/base.py
+index 12affca3e30..0951f35c393 100644
+--- a/flow/harness/src/flow/model/base.py
++++ b/flow/harness/src/flow/model/base.py
+@@ -2,11 +2,11 @@
+ 
+ An adapter yields `TextDelta` / `ThinkingDelta` / `ToolCallStarted` / `ToolCallDisplayReady`
+ while streaming, then always terminates with an `AssistantMessage` followed by a `Usage`.
+-Everything that can go wrong with a provider is owned here too, so the agent loop never
+-has to care:
++Everything that can go wrong with a provider is owned by this package too, so the agent
++loop never has to care:
+ 
+   - failures are raised as a typed `ProviderError` (see `errors.py`);
+-  - transient failures are retried inside the stream by `run_with_retries`, which
++  - transient failures are retried inside the stream by `retry.run_with_retries`, which
+     emits `Retry` progress events between attempts — a retry may only happen before the terminal
+     `AssistantMessage` is out, since that is the moment the turn becomes durable;
+   - cancellation ends the turn gracefully with an `AssistantMessage(stop_reason=
+@@ -17,139 +17,11 @@ from __future__ import annotations
+ 
+ import abc
+ import asyncio
+-import random
+-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+-from contextlib import suppress
++from collections.abc import AsyncIterator, Callable, Mapping
+ from dataclasses import dataclass, field
+ from typing import Any
+ 
+-from pydantic_core import from_json
+-
+-from flow.events import (
+-	AnyEvent,
+-	AssistantMessage,
+-	DisplaySegment,
+-	Retry,
+-	ToolCall,
+-	ToolCallDisplayReady,
+-	TranscriptMessage,
+-)
+-from flow.model.errors import ProviderError, credential_refresh_error
+-from flow.tools.tool import _DISPLAY_VALUE_CHARS, display_template_variables, render_tool_display
+-
+-_RETRY_BASE_DELAY_SECONDS = 0.5
+-_RETRY_MAX_BACKOFF_SECONDS = 8.0
+-# A provider hint asking us to wait longer than this means the call is not worth
+-# retrying at all.
+-_RETRY_MAX_PROVIDER_DELAY_SECONDS = 60.0
+-_MAX_TRANSIENT_RETRIES = 2
+-_TOOL_METADATA_PREFIX_CHARS = 4096
+-
+-
+-def _tool_call_arguments(
+-	arguments: str | Mapping[str, Any], *, complete: bool = False
+-) -> Mapping[str, Any] | None:
+-	if not isinstance(arguments, str):
+-		return arguments
+-	if not arguments:
+-		return {}
+-	try:
+-		parsed = from_json(
+-			arguments if complete else arguments[:_TOOL_METADATA_PREFIX_CHARS],
+-			allow_partial=not complete,
+-		)
+-	except ValueError:
+-		return None
+-	return parsed if isinstance(parsed, Mapping) else None
+-
+-
+-def extract_tool_call_display_metadata(
+-	arguments: str | Mapping[str, Any], *, allow_empty: bool = False
+-) -> dict[str, str] | None:
+-	"""Extract complete top-level strings from a bounded prefix of streamed JSON.
+-
+-	Labels need small fields such as ``path`` or ``command``, not a second copy of a
+-	potentially large edit payload. Partial parsing exposes those fields as soon as
+-	their string closes while the prefix bound keeps repeated chunk handling cheap.
+-	"""
+-	parsed = _tool_call_arguments(arguments)
+-	if parsed is None:
+-		return None
+-	metadata = {
+-		str(key): value[:_DISPLAY_VALUE_CHARS]
+-		for key, value in parsed.items()
+-		if isinstance(value, str) and value
+-	}
+-	return metadata if metadata or allow_empty else None
+-
+-
+-def _render_parsed_tool_display(
+-	template: str, arguments: Mapping[str, Any], *, partial: bool
+-) -> list[DisplaySegment] | None:
+-	# Partial JSON parsing reliably tells us when a string closes. Numbers and
+-	# containers can still grow in a later chunk, so render those only from a
+-	# complete payload (or an already-materialized mapping, as used by MockModel).
+-	if partial:
+-		for name in display_template_variables(template):
+-			if name in arguments and not isinstance(arguments[name], str):
+-				return None
+-	return render_tool_display(template, dict(arguments))
+-
+-
+-def tool_call_display_ready_event(
+-	call_id: str,
+-	name: str,
+-	arguments: str | Mapping[str, Any],
+-	*,
+-	display_template: str | None = None,
+-	complete: bool = False,
+-) -> ToolCallDisplayReady | None:
+-	"""Build the first useful live event for a streamed tool call."""
+-	if not call_id or not name:
+-		return None
+-	complete = complete or not isinstance(arguments, str)
+-	parsed = _tool_call_arguments(arguments, complete=complete)
+-	if parsed is None:
+-		if not complete:
+-			return None
+-		# Preserve any safe string metadata from a malformed final payload. The
+-		# durable ToolCall will carry the provider parse error.
+-		metadata = extract_tool_call_display_metadata(arguments, allow_empty=True)
+-		if metadata is None:
+-			return None
+-		return ToolCallDisplayReady(id=call_id, name=name, arguments=metadata)
+-
+-	display = None
+-	if display_template is not None:
+-		display = _render_parsed_tool_display(
+-			display_template,
+-			parsed,
+-			partial=isinstance(arguments, str) and not complete,
+-		)
+-		if display is None and not complete:
+-			return None
+-	metadata = extract_tool_call_display_metadata(parsed, allow_empty=complete or display is not None)
+-	if metadata is None:
+-		return None
+-	return ToolCallDisplayReady(id=call_id, name=name, arguments=metadata, display=display)
+-
+-
+-def with_tool_call_displays(message: AssistantMessage, templates: Mapping[str, str]) -> AssistantMessage:
+-	"""Render configured display text onto the durable tool calls in a message."""
+-	content = None
+-	for index, block in enumerate(message.content):
+-		if not isinstance(block, ToolCall) or block.error is not None:
+-			continue
+-		template = templates.get(block.name)
+-		if template is None:
+-			continue
+-		display = render_tool_display(template, block.arguments)
+-		if display == block.display:
+-			continue
+-		if content is None:
+-			content = list(message.content)
+-		content[index] = block.model_copy(update={"display": display})
+-	return message if content is None else message.model_copy(update={"content": content})
++from flow.events import AnyEvent, AssistantMessage, TranscriptMessage
+ 
+ 
+ @dataclass(slots=True)
+@@ -170,10 +42,6 @@ class ModelRequest:
+ 	tool_display_templates: Mapping[str, str] = field(default_factory=dict)
+ 
+ 
+-class ModelCancelled(Exception):
+-	"""Internal control flow raised when a request's cancellation signal is set."""
+-
+-
+ class Model(abc.ABC):
+ 	name: str
+ 	api: str = "unknown"
+@@ -211,159 +79,3 @@ class Model(abc.ABC):
+ 	def aborted_message(self) -> AssistantMessage:
+ 		"""The graceful terminal for a cancelled turn."""
+ 		return AssistantMessage(api=self.api, provider=self.provider, model=self.model, stop_reason="aborted")
+-
+-
+-# --- cancellation ----------------------------------------------------------
+-
+-
+-async def await_with_cancellation(awaitable: Awaitable[Any], cancellation: asyncio.Event | None) -> Any:
+-	"""Await one provider operation while making cancellation win any completion race."""
+-	if cancellation is None:
+-		return await awaitable
+-
+-	task = asyncio.ensure_future(awaitable)
+-	if cancellation.is_set():
+-		task.cancel()
+-		with suppress(asyncio.CancelledError):
+-			await task
+-		raise ModelCancelled
+-	cancel_wait = asyncio.create_task(cancellation.wait())
+-	try:
+-		done, _ = await asyncio.wait({task, cancel_wait}, return_when=asyncio.FIRST_COMPLETED)
+-		if cancel_wait in done:
+-			task.cancel()
+-			with suppress(asyncio.CancelledError):
+-				await task
+-			raise ModelCancelled
+-		return await task
+-	except asyncio.CancelledError:
+-		task.cancel()
+-		with suppress(asyncio.CancelledError):
+-			await task
+-		raise
+-	finally:
+-		cancel_wait.cancel()
+-		with suppress(asyncio.CancelledError):
+-			await cancel_wait
+-
+-
+-async def iterate_with_cancellation(
+-	iterator: AsyncIterator[Any], cancellation: asyncio.Event | None
+-) -> AsyncIterator[Any]:
+-	"""Consume and close an async iterator, stopping the moment cancellation is requested."""
+-	try:
+-		while True:
+-			try:
+-				item = await await_with_cancellation(anext(iterator), cancellation)
+-			except StopAsyncIteration:
+-				return
+-			yield item
+-	finally:
+-		await aclose(iterator)
+-
+-
+-async def aclose(iterator: AsyncIterator[Any]) -> None:
+-	"""Release an iterator we are done with.
+-
+-	`async for` does not close what it iterates, so an abandoned provider stream would
+-	otherwise stay suspended — holding its connection — until the event loop shuts down.
+-	"""
+-	close = getattr(iterator, "aclose", None)
+-	if close is not None:
+-		with suppress(Exception):
+-			await close()
+-
+-
+-# --- the shared retry envelope --------------------------------------------
+-
+-
+-async def run_with_retries(
+-	start_attempt: Callable[[], AsyncIterator[AnyEvent]],
+-	*,
+-	cancellation: asyncio.Event | None = None,
+-	refresh_auth: Callable[[], Awaitable[None]] | None = None,
+-	provider: str = "unknown",
+-) -> AsyncIterator[AnyEvent]:
+-	"""Run one model turn with bounded retries, emitting `Retry` progress in-stream.
+-
+-	``start_attempt`` begins one fresh provider attempt. An attempt may be retried
+-	only while nothing durable is out: once it has yielded its `AssistantMessage`, a
+-	failure propagates instead. A failed attempt's live deltas have already escaped —
+-	`Retry(status="started")` is the boundary at which a client discards them.
+-
+-	``refresh_auth`` is the one-shot auth recovery: on a retryable auth failure it is awaited
+-	once (re-resolving credentials in place) and the turn is attempted again. Transient
+-	failures never consume the refresh slot, and auth failures never consume the
+-	transient budget.
+-	"""
+-	attempt = 1
+-	max_attempts = 1 + _MAX_TRANSIENT_RETRIES + (1 if refresh_auth is not None else 0)
+-	transient_used = 0
+-	refresh_used = False
+-
+-	while True:
+-		committed = False
+-		attempt_events = start_attempt()
+-		try:
+-			async for event in attempt_events:
+-				committed = committed or isinstance(event, AssistantMessage)
+-				yield event
+-			return
+-		except ProviderError as error:
+-			if committed:
+-				raise
+-			delay = _retry_delay_seconds(error, transient_used)
+-			can_refresh = (
+-				error.kind == "auth" and error.retryable and refresh_auth is not None and not refresh_used
+-			)
+-			can_retry = (
+-				error.retryable
+-				and error.kind != "auth"
+-				and transient_used < _MAX_TRANSIENT_RETRIES
+-				and delay <= _RETRY_MAX_PROVIDER_DELAY_SECONDS
+-			)
+-			if not can_refresh and not can_retry:
+-				if attempt > 1:  # close a retry lifecycle this turn actually opened
+-					yield Retry(status="exhausted", attempt=attempt, kind=error.kind)
+-				raise
+-
+-			next_attempt = attempt + 1
+-			if can_refresh:
+-				delay = 0.0
+-			yield Retry(
+-				status="scheduled",
+-				attempt=next_attempt,
+-				max_attempts=max_attempts,
+-				delay_seconds=delay,
+-				kind=error.kind,
+-			)
+-			await await_with_cancellation(asyncio.sleep(delay), cancellation)
+-			if can_refresh:
+-				assert refresh_auth is not None
+-				try:
+-					await await_with_cancellation(refresh_auth(), cancellation)
+-				except (ModelCancelled, ProviderError) as refresh_error:
+-					if isinstance(refresh_error, ProviderError):
+-						yield Retry(status="exhausted", attempt=attempt, kind=refresh_error.kind)
+-					raise
+-				except Exception as exc:
+-					# The token endpoint is a second provider call; its faults must
+-					# not escape untyped.
+-					refreshed_error = credential_refresh_error(exc, provider=error.provider or provider)
+-					yield Retry(status="exhausted", attempt=attempt, kind=refreshed_error.kind)
+-					raise refreshed_error from exc
+-				refresh_used = True
+-			else:
+-				transient_used += 1
+-			yield Retry(status="started", attempt=next_attempt)
+-			attempt = next_attempt
+-		finally:
+-			await aclose(attempt_events)
+-
+-
+-def _retry_delay_seconds(error: ProviderError, retry_index: int) -> float:
+-	"""Honour the provider's own retry hint, else jittered exponential backoff."""
+-	if error.retry_after_seconds is not None:
+-		return error.retry_after_seconds
+-	base = min(_RETRY_BASE_DELAY_SECONDS * (2**retry_index), _RETRY_MAX_BACKOFF_SECONDS)
+-	return random.uniform(base * 0.75, base)
+diff --git a/flow/harness/src/flow/model/cancellation.py b/flow/harness/src/flow/model/cancellation.py
+new file mode 100644
+index 00000000000..e99622212b2
+--- /dev/null
++++ b/flow/harness/src/flow/model/cancellation.py
+@@ -0,0 +1,74 @@
++"""Cancellation-aware awaiting for streamed provider work.
++
++`ModelCancelled` is the internal control flow these helpers raise the moment a
++request's cancellation signal is set; callers turn it into a graceful terminal.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from collections.abc import AsyncIterator, Awaitable
++from contextlib import suppress
++from typing import Any
++
++
++class ModelCancelled(Exception):
++	"""Internal control flow raised when a request's cancellation signal is set."""
++
++
++async def await_with_cancellation(awaitable: Awaitable[Any], cancellation: asyncio.Event | None) -> Any:
++	"""Await one provider operation while making cancellation win any completion race."""
++	if cancellation is None:
++		return await awaitable
++
++	task = asyncio.ensure_future(awaitable)
++	if cancellation.is_set():
++		task.cancel()
++		with suppress(asyncio.CancelledError):
++			await task
++		raise ModelCancelled
++	cancel_wait = asyncio.create_task(cancellation.wait())
++	try:
++		done, _ = await asyncio.wait({task, cancel_wait}, return_when=asyncio.FIRST_COMPLETED)
++		if cancel_wait in done:
++			task.cancel()
++			with suppress(asyncio.CancelledError):
++				await task
++			raise ModelCancelled
++		return await task
++	except asyncio.CancelledError:
++		task.cancel()
++		with suppress(asyncio.CancelledError):
++			await task
++		raise
++	finally:
++		cancel_wait.cancel()
++		with suppress(asyncio.CancelledError):
++			await cancel_wait
++
++
++async def iterate_with_cancellation(
++	iterator: AsyncIterator[Any], cancellation: asyncio.Event | None
++) -> AsyncIterator[Any]:
++	"""Consume and close an async iterator, stopping the moment cancellation is requested."""
++	try:
++		while True:
++			try:
++				item = await await_with_cancellation(anext(iterator), cancellation)
++			except StopAsyncIteration:
++				return
++			yield item
++	finally:
++		await aclose(iterator)
++
++
++async def aclose(iterator: AsyncIterator[Any]) -> None:
++	"""Release an iterator we are done with.
++
++	`async for` does not close what it iterates, so an abandoned provider stream would
++	otherwise stay suspended — holding its connection — until the event loop shuts down.
++	"""
++	close = getattr(iterator, "aclose", None)
++	if close is not None:
++		with suppress(Exception):
++			await close()
+diff --git a/flow/harness/src/flow/model/litellm.py b/flow/harness/src/flow/model/litellm.py
+index 98659c31cd0..894acafa9ec 100644
+--- a/flow/harness/src/flow/model/litellm.py
++++ b/flow/harness/src/flow/model/litellm.py
+@@ -29,18 +29,12 @@ from flow.events import (
+ 	Usage,
+ 	UserMessage,
+ )
+-from flow.model.base import (
+-	Model,
+-	ModelCancelled,
+-	ModelRequest,
+-	await_with_cancellation,
+-	iterate_with_cancellation,
+-	run_with_retries,
+-	tool_call_display_ready_event,
+-	with_tool_call_displays,
+-)
++from flow.model.base import Model, ModelRequest
++from flow.model.cancellation import ModelCancelled, await_with_cancellation, iterate_with_cancellation
+ from flow.model.content import resolve_user_content
+ from flow.model.errors import normalize_litellm_error
++from flow.model.retry import run_with_retries
++from flow.model.tool_display import tool_call_display_ready_event, with_tool_call_displays
+ 
+ 
+ class LiteLLMModel(Model):
+diff --git a/flow/harness/src/flow/model/mock.py b/flow/harness/src/flow/model/mock.py
+index c1b6fc4c15f..5544a995285 100644
+--- a/flow/harness/src/flow/model/mock.py
++++ b/flow/harness/src/flow/model/mock.py
+@@ -19,12 +19,8 @@ from flow.events import (
+ 	Usage,
+ 	UserMessage,
+ )
+-from flow.model.base import (
+-	Model,
+-	ModelRequest,
+-	tool_call_display_ready_event,
+-	with_tool_call_displays,
+-)
++from flow.model.base import Model, ModelRequest
++from flow.model.tool_display import tool_call_display_ready_event, with_tool_call_displays
+ 
+ 
+ class MockModel(Model):
+diff --git a/flow/harness/src/flow/model/providers/codex.py b/flow/harness/src/flow/model/providers/codex.py
+index a4a634fbc70..1b14fa1eb18 100644
+--- a/flow/harness/src/flow/model/providers/codex.py
++++ b/flow/harness/src/flow/model/providers/codex.py
+@@ -44,16 +44,8 @@ from flow.model.auth import (
+ 	decode_jwt_claims,
+ 	post_token,
+ )
+-from flow.model.base import (
+-	Model,
+-	ModelCancelled,
+-	ModelRequest,
+-	await_with_cancellation,
+-	iterate_with_cancellation,
+-	run_with_retries,
+-	tool_call_display_ready_event,
+-	with_tool_call_displays,
+-)
++from flow.model.base import Model, ModelRequest
++from flow.model.cancellation import ModelCancelled, await_with_cancellation, iterate_with_cancellation
+ from flow.model.content import resolve_user_content
+ from flow.model.credentials import OAuthCredential
+ from flow.model.errors import (
+@@ -61,6 +53,8 @@ from flow.model.errors import (
+ 	provider_error_detail,
+ 	provider_error_from_http,
+ )
++from flow.model.retry import run_with_retries
++from flow.model.tool_display import tool_call_display_ready_event, with_tool_call_displays
+ 
+ CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+ ISSUER = "https://auth.openai.com"
+diff --git a/flow/harness/src/flow/model/retry.py b/flow/harness/src/flow/model/retry.py
+new file mode 100644
+index 00000000000..98bd10779b8
+--- /dev/null
++++ b/flow/harness/src/flow/model/retry.py
+@@ -0,0 +1,110 @@
++"""The shared retry envelope around one streamed model turn."""
++
++from __future__ import annotations
++
++import asyncio
++import random
++from collections.abc import AsyncIterator, Awaitable, Callable
++
++from flow.events import AnyEvent, AssistantMessage, Retry
++from flow.model.cancellation import ModelCancelled, aclose, await_with_cancellation
++from flow.model.errors import ProviderError, credential_refresh_error
++
++_RETRY_BASE_DELAY_SECONDS = 0.5
++_RETRY_MAX_BACKOFF_SECONDS = 8.0
++# A provider hint asking us to wait longer than this means the call is not worth
++# retrying at all.
++_RETRY_MAX_PROVIDER_DELAY_SECONDS = 60.0
++_MAX_TRANSIENT_RETRIES = 2
++
++
++async def run_with_retries(
++	start_attempt: Callable[[], AsyncIterator[AnyEvent]],
++	*,
++	cancellation: asyncio.Event | None = None,
++	refresh_auth: Callable[[], Awaitable[None]] | None = None,
++	provider: str = "unknown",
++) -> AsyncIterator[AnyEvent]:
++	"""Run one model turn with bounded retries, emitting `Retry` progress in-stream.
++
++	``start_attempt`` begins one fresh provider attempt. An attempt may be retried
++	only while nothing durable is out: once it has yielded its `AssistantMessage`, a
++	failure propagates instead. A failed attempt's live deltas have already escaped —
++	`Retry(status="started")` is the boundary at which a client discards them.
++
++	``refresh_auth`` is the one-shot auth recovery: on a retryable auth failure it is awaited
++	once (re-resolving credentials in place) and the turn is attempted again. Transient
++	failures never consume the refresh slot, and auth failures never consume the
++	transient budget.
++	"""
++	attempt = 1
++	max_attempts = 1 + _MAX_TRANSIENT_RETRIES + (1 if refresh_auth is not None else 0)
++	transient_used = 0
++	refresh_used = False
++
++	while True:
++		committed = False
++		attempt_events = start_attempt()
++		try:
++			async for event in attempt_events:
++				committed = committed or isinstance(event, AssistantMessage)
++				yield event
++			return
++		except ProviderError as error:
++			if committed:
++				raise
++			delay = _retry_delay_seconds(error, transient_used)
++			can_refresh = (
++				error.kind == "auth" and error.retryable and refresh_auth is not None and not refresh_used
++			)
++			can_retry = (
++				error.retryable
++				and error.kind != "auth"
++				and transient_used < _MAX_TRANSIENT_RETRIES
++				and delay <= _RETRY_MAX_PROVIDER_DELAY_SECONDS
++			)
++			if not can_refresh and not can_retry:
++				if attempt > 1:  # close a retry lifecycle this turn actually opened
++					yield Retry(status="exhausted", attempt=attempt, kind=error.kind)
++				raise
++
++			next_attempt = attempt + 1
++			if can_refresh:
++				delay = 0.0
++			yield Retry(
++				status="scheduled",
++				attempt=next_attempt,
++				max_attempts=max_attempts,
++				delay_seconds=delay,
++				kind=error.kind,
++			)
++			await await_with_cancellation(asyncio.sleep(delay), cancellation)
++			if can_refresh:
++				assert refresh_auth is not None
++				try:
++					await await_with_cancellation(refresh_auth(), cancellation)
++				except (ModelCancelled, ProviderError) as refresh_error:
++					if isinstance(refresh_error, ProviderError):
++						yield Retry(status="exhausted", attempt=attempt, kind=refresh_error.kind)
++					raise
++				except Exception as exc:
++					# The token endpoint is a second provider call; its faults must
++					# not escape untyped.
++					refreshed_error = credential_refresh_error(exc, provider=error.provider or provider)
++					yield Retry(status="exhausted", attempt=attempt, kind=refreshed_error.kind)
++					raise refreshed_error from exc
++				refresh_used = True
++			else:
++				transient_used += 1
++			yield Retry(status="started", attempt=next_attempt)
++			attempt = next_attempt
++		finally:
++			await aclose(attempt_events)
++
++
++def _retry_delay_seconds(error: ProviderError, retry_index: int) -> float:
++	"""Honour the provider's own retry hint, else jittered exponential backoff."""
++	if error.retry_after_seconds is not None:
++		return error.retry_after_seconds
++	base = min(_RETRY_BASE_DELAY_SECONDS * (2**retry_index), _RETRY_MAX_BACKOFF_SECONDS)
++	return random.uniform(base * 0.75, base)
+diff --git a/flow/harness/src/flow/model/tool_display.py b/flow/harness/src/flow/model/tool_display.py
+new file mode 100644
+index 00000000000..ce993443749
+--- /dev/null
++++ b/flow/harness/src/flow/model/tool_display.py
+@@ -0,0 +1,120 @@
++"""Tool-call display rendering shared by the streaming adapters: safe string
++metadata and templated display segments, from partial or complete arguments."""
++
++from __future__ import annotations
++
++from collections.abc import Mapping
++from typing import Any
++
++from pydantic_core import from_json
++
++from flow.events import AssistantMessage, DisplaySegment, ToolCall, ToolCallDisplayReady
++from flow.tools.tool import DISPLAY_VALUE_CHARS, display_template_variables, render_tool_display
++
++_TOOL_METADATA_PREFIX_CHARS = 4096
++
++
++def _tool_call_arguments(
++	arguments: str | Mapping[str, Any], *, complete: bool = False
++) -> Mapping[str, Any] | None:
++	if not isinstance(arguments, str):
++		return arguments
++	if not arguments:
++		return {}
++	try:
++		parsed = from_json(
++			arguments if complete else arguments[:_TOOL_METADATA_PREFIX_CHARS],
++			allow_partial=not complete,
++		)
++	except ValueError:
++		return None
++	return parsed if isinstance(parsed, Mapping) else None
++
++
++def extract_tool_call_display_metadata(
++	arguments: str | Mapping[str, Any], *, allow_empty: bool = False
++) -> dict[str, str] | None:
++	"""Extract complete top-level strings from a bounded prefix of streamed JSON.
++
++	Labels need small fields such as ``path`` or ``command``, not a second copy of a
++	potentially large edit payload. Partial parsing exposes those fields as soon as
++	their string closes while the prefix bound keeps repeated chunk handling cheap.
++	"""
++	parsed = _tool_call_arguments(arguments)
++	if parsed is None:
++		return None
++	metadata = {
++		str(key): value[:DISPLAY_VALUE_CHARS]
++		for key, value in parsed.items()
++		if isinstance(value, str) and value
++	}
++	return metadata if metadata or allow_empty else None
++
++
++def _render_parsed_tool_display(
++	template: str, arguments: Mapping[str, Any], *, partial: bool
++) -> list[DisplaySegment] | None:
++	# Partial JSON parsing reliably tells us when a string closes. Numbers and
++	# containers can still grow in a later chunk, so render those only from a
++	# complete payload (or an already-materialized mapping, as used by MockModel).
++	if partial:
++		for name in display_template_variables(template):
++			if name in arguments and not isinstance(arguments[name], str):
++				return None
++	return render_tool_display(template, dict(arguments))
++
++
++def tool_call_display_ready_event(
++	call_id: str,
++	name: str,
++	arguments: str | Mapping[str, Any],
++	*,
++	display_template: str | None = None,
++	complete: bool = False,
++) -> ToolCallDisplayReady | None:
++	"""Build the first useful live event for a streamed tool call."""
++	if not call_id or not name:
++		return None
++	complete = complete or not isinstance(arguments, str)
++	parsed = _tool_call_arguments(arguments, complete=complete)
++	if parsed is None:
++		if not complete:
++			return None
++		# Preserve any safe string metadata from a malformed final payload. The
++		# durable ToolCall will carry the provider parse error.
++		metadata = extract_tool_call_display_metadata(arguments, allow_empty=True)
++		if metadata is None:
++			return None
++		return ToolCallDisplayReady(id=call_id, name=name, arguments=metadata)
++
++	display = None
++	if display_template is not None:
++		display = _render_parsed_tool_display(
++			display_template,
++			parsed,
++			partial=isinstance(arguments, str) and not complete,
++		)
++		if display is None and not complete:
++			return None
++	metadata = extract_tool_call_display_metadata(parsed, allow_empty=complete or display is not None)
++	if metadata is None:
++		return None
++	return ToolCallDisplayReady(id=call_id, name=name, arguments=metadata, display=display)
++
++
++def with_tool_call_displays(message: AssistantMessage, templates: Mapping[str, str]) -> AssistantMessage:
++	"""Render configured display text onto the durable tool calls in a message."""
++	content = None
++	for index, block in enumerate(message.content):
++		if not isinstance(block, ToolCall) or block.error is not None:
++			continue
++		template = templates.get(block.name)
++		if template is None:
++			continue
++		display = render_tool_display(template, block.arguments)
++		if display == block.display:
++			continue
++		if content is None:
++			content = list(message.content)
++		content[index] = block.model_copy(update={"display": display})
++	return message if content is None else message.model_copy(update={"content": content})
+diff --git a/flow/harness/src/flow/session/session.py b/flow/harness/src/flow/session/session.py
+index a31d347865d..f28e3f366eb 100644
+--- a/flow/harness/src/flow/session/session.py
++++ b/flow/harness/src/flow/session/session.py
+@@ -48,7 +48,7 @@ from flow.events import (
+ )
+ from flow.model import Model, ProviderError, get_model
+ from flow.model.auth import resolve_model_auth
+-from flow.model.base import ModelCancelled
++from flow.model.cancellation import ModelCancelled
+ from flow.model.credentials import CredentialStore
+ from flow.model.reasoning import reasoning_params
+ from flow.session import titling
+diff --git a/flow/harness/src/flow/tools/tool.py b/flow/harness/src/flow/tools/tool.py
+index e9c76ca75f5..de05e4e142a 100644
+--- a/flow/harness/src/flow/tools/tool.py
++++ b/flow/harness/src/flow/tools/tool.py
+@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, validate_call
+ from flow.events import DisplaySegment
+ 
+ _DISPLAY_VARIABLE = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
+-_DISPLAY_VALUE_CHARS = 512
++DISPLAY_VALUE_CHARS = 512
+ 
+ 
+ def display_template_variables(template: str) -> tuple[str, ...]:
+@@ -60,8 +60,8 @@ def _display_value(value: Any) -> str:
+ 	if value is None:
+ 		return ""
+ 	if isinstance(value, (dict, list)):
+-		return json.dumps(value, ensure_ascii=False, separators=(",", ":"))[:_DISPLAY_VALUE_CHARS]
+-	return str(value)[:_DISPLAY_VALUE_CHARS]
++		return json.dumps(value, ensure_ascii=False, separators=(",", ":"))[:DISPLAY_VALUE_CHARS]
++	return str(value)[:DISPLAY_VALUE_CHARS]
+ 
+ 
+ @dataclass
+diff --git a/flow/harness/tests/test_agent_loop.py b/flow/harness/tests/test_agent_loop.py
+index 44eefe36fb0..666767dc4dd 100644
+--- a/flow/harness/tests/test_agent_loop.py
++++ b/flow/harness/tests/test_agent_loop.py
+@@ -1008,7 +1008,7 @@ async def test_model_retries_inside_the_adapter_never_rerun_completed_tools(tmp_
+ 				yield Usage()
+ 
+ 	monkeypatch.setitem(BUILTIN_TOOLS, "count_once", count_once)
+-	monkeypatch.setattr("flow.model.base._retry_delay_seconds", lambda error, retry_index: 0)
++	monkeypatch.setattr("flow.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
+ 	session, events = _session(tmp_path, tools=["count_once"], auto_approve=True)
+ 
+ 	await _run(session, "go", model=ToolThenFlakyModel())
+diff --git a/flow/harness/tests/test_codex.py b/flow/harness/tests/test_codex.py
+index 6e1a0982781..18da44384a5 100644
+--- a/flow/harness/tests/test_codex.py
++++ b/flow/harness/tests/test_codex.py
+@@ -602,7 +602,7 @@ async def test_http_transient_failure_retries_in_stream(status):
+ 
+ 
+ async def test_timeout_retries_in_stream(monkeypatch):
+-	monkeypatch.setattr("flow.model.base._retry_delay_seconds", lambda error, retry_index: 0)
++	monkeypatch.setattr("flow.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
+ 	attempts = 0
+ 
+ 	def handler(request):
+diff --git a/flow/harness/tests/test_model.py b/flow/harness/tests/test_model.py
+index 929840c479e..bb4d52c11d7 100644
+--- a/flow/harness/tests/test_model.py
++++ b/flow/harness/tests/test_model.py
+@@ -21,10 +21,6 @@ from flow.model import (
+ 	get_model,
+ 	register_provider,
+ )
+-from flow.model.base import (
+-	extract_tool_call_display_metadata,
+-	tool_call_display_ready_event,
+-)
+ from flow.model.litellm import (
+ 	_build_tool_call,
+ 	_openai_messages,
+@@ -34,6 +30,10 @@ from flow.model.litellm import (
+ 	_usage_event,
+ )
+ from flow.model.providers.codex import CodexModel
++from flow.model.tool_display import (
++	extract_tool_call_display_metadata,
++	tool_call_display_ready_event,
++)
+ 
+ 
+ def _chunk(delta: dict, finish_reason: str | None = None) -> dict:
+@@ -194,7 +194,7 @@ async def test_litellm_cancellation_closes_active_stream(monkeypatch):
+ 
+ async def test_litellm_disables_sdk_retries_and_owns_the_attempts(monkeypatch):
+ 	"""One acompletion call is one provider attempt; the retry budget lives in Flow."""
+-	monkeypatch.setattr("flow.model.base._retry_delay_seconds", lambda error, retry_index: 0)
++	monkeypatch.setattr("flow.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
+ 	seen_kwargs = {}
+ 	attempts = 0
+ 
+diff --git a/flow/harness/tests/test_model_retry.py b/flow/harness/tests/test_model_retry.py
+index fc98d97d658..593e9f09e5e 100644
+--- a/flow/harness/tests/test_model_retry.py
++++ b/flow/harness/tests/test_model_retry.py
+@@ -7,8 +7,9 @@ import httpx
+ import pytest
+ 
+ from flow.events import AssistantMessage, TextDelta, Usage
+-from flow.model.base import ModelCancelled, run_with_retries
++from flow.model.cancellation import ModelCancelled
+ from flow.model.errors import ProviderError
++from flow.model.retry import run_with_retries
+ 
+ 
+ def provider_error(kind="overloaded", *, retryable=True, detail="provider busy", retry_after=None):
+@@ -48,7 +49,7 @@ async def _collect(gen):
+ 
+ 
+ def _no_delay(monkeypatch):
+-	monkeypatch.setattr("flow.model.base._retry_delay_seconds", lambda error, retry_index: 0)
++	monkeypatch.setattr("flow.model.retry._retry_delay_seconds", lambda error, retry_index: 0)
+ 
+ 
+ async def test_transient_failure_retries_before_the_terminal_commits(monkeypatch):
+@@ -155,7 +156,7 @@ async def test_no_retry_after_the_assistant_message_is_out():
+ 
+ 
+ async def test_cancellation_interrupts_retry_backoff(monkeypatch):
+-	monkeypatch.setattr("flow.model.base._retry_delay_seconds", lambda error, retry_index: 60)
++	monkeypatch.setattr("flow.model.retry._retry_delay_seconds", lambda error, retry_index: 60)
+ 	cancellation = asyncio.Event()
+ 	flaky = Flaky([provider_error()])
+ 

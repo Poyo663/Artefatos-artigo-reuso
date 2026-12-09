@@ -1,0 +1,233 @@
+diff --git a/frappe/website/doctype/web_page/web_page.py b/frappe/website/doctype/web_page/web_page.py
+index d3c7d19b9a..cc41e4e339 100644
+--- a/frappe/website/doctype/web_page/web_page.py
++++ b/frappe/website/doctype/web_page/web_page.py
+@@ -1,23 +1,19 @@
+ # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
+ # MIT License. See license.txt
+ 
+-from __future__ import print_function, unicode_literals
+-
+ import re
+ 
+-import requests
+-import requests.exceptions
+ from jinja2.exceptions import TemplateSyntaxError
+ 
+ import frappe
+-from frappe.utils import get_datetime, now, strip_html, quoted
++from frappe import _
++from frappe.utils import get_datetime, now, quoted, strip_html
+ from frappe.utils.jinja import render_template
++from frappe.utils.safe_exec import safe_exec
+ from frappe.website.doctype.website_slideshow.website_slideshow import get_slideshow
+-from frappe.website.router import resolve_route
+-from frappe.website.utils import (extract_title, find_first_image, get_comment_list,
+-	get_html_content_based_on_type)
++from frappe.website.utils import (extract_title, find_first_image,
++	get_comment_list, get_html_content_based_on_type)
+ from frappe.website.website_generator import WebsiteGenerator
+-from frappe.utils.safe_exec import safe_exec
+ 
+ 
+ class WebPage(WebsiteGenerator):
+@@ -184,32 +180,6 @@ def check_publish_status():
+ 					frappe.db.set_value("Web Page", page.name, "published", 1)
+ 
+ 
+-
+-def check_broken_links():
+-	cnt = 0
+-	for p in frappe.db.sql("select name, main_section from `tabWeb Page`", as_dict=True):
+-		for link in re.findall('href=["\']([^"\']*)["\']', p.main_section):
+-			if link.startswith("http"):
+-				try:
+-					res = requests.get(link)
+-				except requests.exceptions.SSLError:
+-					res = frappe._dict({"status_code": "SSL Error"})
+-				except requests.exceptions.ConnectionError:
+-					res = frappe._dict({"status_code": "Connection Error"})
+-
+-				if res.status_code!=200:
+-					print("[{0}] {1}: {2}".format(res.status_code, p.name, link))
+-					cnt += 1
+-			else:
+-				link = link[1:] # remove leading /
+-				link = link.split("#")[0]
+-
+-				if not resolve_route(link):
+-					print(p.name + ":" + link)
+-					cnt += 1
+-
+-	print("{0} links broken".format(cnt))
+-
+ def get_web_blocks_html(blocks):
+ 	'''Converts a list of blocks into Raw HTML and extracts out their scripts for deduplication'''
+ 
+diff --git a/frappe/website/doctype/website_settings/website_settings.py b/frappe/website/doctype/website_settings/website_settings.py
+index f7f22aa2df..ae8e6bd7e1 100644
+--- a/frappe/website/doctype/website_settings/website_settings.py
++++ b/frappe/website/doctype/website_settings/website_settings.py
+@@ -1,15 +1,13 @@
+ # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
+ # MIT License. See license.txt
++from six.moves.urllib.parse import quote
+ 
+-from __future__ import unicode_literals
+ import frappe
+ from frappe import _
+-from frappe.utils import get_request_site_address, encode
++from frappe.integrations.doctype.google_settings.google_settings import get_auth_url
+ from frappe.model.document import Document
+-from six.moves.urllib.parse import quote
+-from frappe.website.router import resolve_route
++from frappe.utils import encode, get_request_site_address
+ from frappe.website.doctype.website_theme.website_theme import add_website_theme
+-from frappe.integrations.doctype.google_settings.google_settings import get_auth_url
+ 
+ INDEXING_SCOPES = "https://www.googleapis.com/auth/indexing"
+ 
+@@ -23,7 +21,8 @@ class WebsiteSettings(Document):
+ 	def validate_home_page(self):
+ 		if frappe.flags.in_install:
+ 			return
+-		if self.home_page and not resolve_route(self.home_page):
++		from frappe.website.path_resolver import PathResolver
++		if self.home_page and not PathResolver(self.home_page).is_valid_path():
+ 			frappe.msgprint(_("Invalid Home Page") + " (Standard pages - index, login, products, blog, about, contact)")
+ 			self.home_page = ''
+ 
+diff --git a/frappe/website/utils.py b/frappe/website/utils.py
+index be18466714..9e98b9da9c 100644
+--- a/frappe/website/utils.py
++++ b/frappe/website/utils.py
+@@ -1,8 +1,5 @@
+ # Copyright (c) 2015, Frappe Technologies Pvt. Ltd. and Contributors
+ # MIT License. See license.txt
+-
+-from __future__ import unicode_literals
+-
+ import functools
+ import json
+ import os
+@@ -156,91 +153,15 @@ def cleanup_page_name(title):
+ 	name = title.lower()
+ 	name = re.sub(r'[~!@#$%^&*+()<>,."\'\?]', '', name)
+ 	name = re.sub('[:/]', '-', name)
+-
+ 	name = '-'.join(name.split())
+-
+ 	# replace repeating hyphens
+ 	name = re.sub(r"(-)\1+", r"\1", name)
+-
+ 	return name[:140]
+ 
+ 
+-def get_shade(color, percent):
+-	color, color_format = detect_color_format(color)
+-	r, g, b, a = color
+-
+-	avg = (float(int(r) + int(g) + int(b)) / 3)
+-	# switch dark and light shades
+-	if avg > 128:
+-		percent = -percent
+-
+-	# stronger diff for darker shades
+-	if percent < 25 and avg < 64:
+-		percent = percent * 2
+-
+-	new_color = []
+-	for channel_value in (r, g, b):
+-		new_color.append(get_shade_for_channel(channel_value, percent))
+-
+-	r, g, b = new_color
+-
+-	return format_color(r, g, b, a, color_format)
+-
+-
+-def detect_color_format(color):
+-	if color.startswith("rgba"):
+-		color_format = "rgba"
+-		color = [c.strip() for c in color[5:-1].split(",")]
+-
+-	elif color.startswith("rgb"):
+-		color_format = "rgb"
+-		color = [c.strip() for c in color[4:-1].split(",")] + [1]
+-
+-	else:
+-		# assume hex
+-		color_format = "hex"
+-
+-		if color.startswith("#"):
+-			color = color[1:]
+-
+-		if len(color) == 3:
+-			# hex in short form like #fff
+-			color = "{0}{0}{1}{1}{2}{2}".format(*tuple(color))
+-
+-		color = [int(color[0:2], 16), int(color[2:4], 16), int(color[4:6], 16), 1]
+-
+-	return color, color_format
+-
+-
+-def get_shade_for_channel(channel_value, percent):
+-	v = int(channel_value) + int(int('ff', 16) * (float(percent)/100))
+-	if v < 0:
+-		v=0
+-	if v > 255:
+-		v=255
+-
+-	return v
+-
+-
+-def format_color(r, g, b, a, color_format):
+-	if color_format == "rgba":
+-		return "rgba({0}, {1}, {2}, {3})".format(r, g, b, a)
+-
+-	elif color_format == "rgb":
+-		return "rgb({0}, {1}, {2})".format(r, g, b)
+-
+-	else:
+-		# assume hex
+-		return "#{0}{1}{2}".format(convert_to_hex(r), convert_to_hex(g), convert_to_hex(b))
+-
+-
+-def convert_to_hex(channel_value):
+-	h = hex(channel_value)[2:]
+-
+-	if len(h) < 2:
+-		h = "0" + h
+-
+-	return h
++def get_shade(color, percent=None):
++	frappe.msgprint('get_shade method has been deprecated!')
++	return color
+ 
+ def abs_url(path):
+ 	"""Deconstructs and Reconstructs a URL into an absolute URL or a URL relative from root '/'"""
+@@ -371,25 +292,6 @@ def extract_comment_tag(source, tag):
+ 		return None
+ 
+ 
+-def add_missing_headers():
+-	'''Walk and add missing headers in docs (to be called from bench execute)'''
+-	path = frappe.get_app_path('erpnext', 'docs')
+-	for basepath, folders, files in os.walk(path):
+-		for fname in files:
+-			if fname.endswith('.md'):
+-				with open(os.path.join(basepath, fname), 'r') as f:
+-					content = frappe.as_unicode(f.read())
+-
+-				if not content.startswith('# ') and not '<h1>' in content:
+-					with open(os.path.join(basepath, fname), 'w') as f:
+-						if fname=='index.md':
+-							fname = os.path.basename(basepath)
+-						else:
+-							fname = fname[:-3]
+-						h = fname.replace('_', ' ').replace('-', ' ').title()
+-						content = '# {0}\n\n'.format(h) + content
+-						f.write(content.encode('utf-8'))
+-
+ def get_html_content_based_on_type(doc, fieldname, content_type):
+ 		'''
+ 		Set content based on content_type

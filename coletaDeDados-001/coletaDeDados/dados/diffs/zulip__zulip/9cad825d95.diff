@@ -1,0 +1,1401 @@
+diff --git a/web/src/server_events_dispatch.js b/web/src/server_events_dispatch.js
+index 8f821d2463..89a4943216 100644
+--- a/web/src/server_events_dispatch.js
++++ b/web/src/server_events_dispatch.js
+@@ -62,8 +62,8 @@ import * as starred_messages from "./starred_messages";
+ import * as stream_data from "./stream_data";
+ import * as stream_events from "./stream_events";
+ import * as stream_list from "./stream_list";
++import * as stream_list_sort from "./stream_list_sort";
+ import * as stream_settings_ui from "./stream_settings_ui";
+-import * as stream_sort from "./stream_sort";
+ import * as stream_topic_history from "./stream_topic_history";
+ import * as stream_ui_updates from "./stream_ui_updates";
+ import * as sub_store from "./sub_store";
+@@ -669,7 +669,7 @@ export function dispatch_normal_event(event) {
+             }
+             if (event.property === "demote_inactive_streams") {
+                 stream_list.update_streams_sidebar();
+-                stream_sort.set_filter_out_inactives();
++                stream_list_sort.set_filter_out_inactives();
+             }
+             if (event.property === "user_list_style") {
+                 settings_display.report_user_list_style_change(
+diff --git a/web/src/stream_list.js b/web/src/stream_list.js
+index fe196e34b1..1893302d60 100644
+--- a/web/src/stream_list.js
++++ b/web/src/stream_list.js
+@@ -20,8 +20,8 @@ import * as resize from "./resize";
+ import * as scroll_util from "./scroll_util";
+ import * as settings_data from "./settings_data";
+ import * as stream_data from "./stream_data";
++import * as stream_list_sort from "./stream_list_sort";
+ import * as stream_popover from "./stream_popover";
+-import * as stream_sort from "./stream_sort";
+ import * as sub_store from "./sub_store";
+ import * as topic_list from "./topic_list";
+ import * as topic_zoom from "./topic_zoom";
+@@ -160,9 +160,9 @@ export function build_stream_list(force_rerender) {
+         return;
+     }
+ 
+-    // The main logic to build the list is in stream_sort.js, and
++    // The main logic to build the list is in stream_list_sort.js, and
+     // we get five lists of streams (pinned/normal/muted_pinned/muted_normal/dormant).
+-    const stream_groups = stream_sort.sort_groups(streams, get_search_term());
++    const stream_groups = stream_list_sort.sort_groups(streams, get_search_term());
+ 
+     if (stream_groups.same_as_before && !force_rerender) {
+         return;
+@@ -374,7 +374,7 @@ class StreamSidebarRow {
+     }
+ 
+     update_whether_active() {
+-        if (stream_sort.has_recent_activity(this.sub) || this.sub.pin_to_top === true) {
++        if (stream_list_sort.has_recent_activity(this.sub) || this.sub.pin_to_top === true) {
+             this.$list_item.removeClass("inactive_stream");
+         } else {
+             this.$list_item.addClass("inactive_stream");
+@@ -718,9 +718,9 @@ export function set_event_handlers() {
+                 const li = get_stream_li(stream_id);
+                 return li;
+             },
+-            first_key: stream_sort.first_stream_id,
+-            prev_key: stream_sort.prev_stream_id,
+-            next_key: stream_sort.next_stream_id,
++            first_key: stream_list_sort.first_stream_id,
++            prev_key: stream_list_sort.prev_stream_id,
++            next_key: stream_list_sort.next_stream_id,
+         },
+         highlight_class: "highlighted_stream",
+     });
+diff --git a/web/src/stream_list_sort.js b/web/src/stream_list_sort.js
+new file mode 100644
+index 0000000000..6e99209ef0
+--- /dev/null
++++ b/web/src/stream_list_sort.js
+@@ -0,0 +1,193 @@
++import * as settings_config from "./settings_config";
++import * as stream_data from "./stream_data";
++import * as stream_topic_history from "./stream_topic_history";
++import * as sub_store from "./sub_store";
++import {user_settings} from "./user_settings";
++import * as util from "./util";
++
++let previous_pinned;
++let previous_normal;
++let previous_dormant;
++let previous_muted_active;
++let previous_muted_pinned;
++let all_streams = [];
++
++// Because we need to check whether we are filtering inactive streams
++// in a loop over all streams to render the left sidebar, and the
++// definition of demote_inactive_streams involves how many streams
++// there are, we maintain this variable as a cache of the calculation
++// to avoid making left sidebar rendering a quadratic operation.
++let filter_out_inactives = false;
++
++export function get_streams() {
++    const sorted_streams = all_streams.map((stream_id) =>
++        stream_data.maybe_get_stream_name(stream_id),
++    );
++    return sorted_streams;
++}
++
++function compare_function(a, b) {
++    const stream_a = sub_store.get(a);
++    const stream_b = sub_store.get(b);
++
++    const stream_name_a = stream_a ? stream_a.name : "";
++    const stream_name_b = stream_b ? stream_b.name : "";
++
++    return util.strcmp(stream_name_a, stream_name_b);
++}
++
++export function set_filter_out_inactives() {
++    if (
++        user_settings.demote_inactive_streams ===
++        settings_config.demote_inactive_streams_values.automatic.code
++    ) {
++        filter_out_inactives = stream_data.num_subscribed_subs() >= 30;
++    } else if (
++        user_settings.demote_inactive_streams ===
++        settings_config.demote_inactive_streams_values.always.code
++    ) {
++        filter_out_inactives = true;
++    } else {
++        filter_out_inactives = false;
++    }
++}
++
++// Exported for access by unit tests.
++export function is_filtering_inactives() {
++    return filter_out_inactives;
++}
++
++export function has_recent_activity(sub) {
++    if (!filter_out_inactives || sub.pin_to_top) {
++        // If users don't want to filter inactive streams
++        // to the bottom, we respect that setting and don't
++        // treat any streams as dormant.
++        //
++        // Currently this setting is automatically determined
++        // by the number of streams.  See the callers
++        // to set_filter_out_inactives.
++        return true;
++    }
++    return stream_topic_history.stream_has_topics(sub.stream_id) || sub.newly_subscribed;
++}
++
++export function has_recent_activity_but_muted(sub) {
++    return has_recent_activity(sub) && sub.is_muted;
++}
++
++export function sort_groups(streams, search_term) {
++    const stream_id_to_name = (stream) => sub_store.get(stream).name;
++    // Use -, _ and / as word separators apart from the default space character
++    const word_separator_regex = /[\s/_-]/;
++    streams = util.filter_by_word_prefix_match(
++        streams,
++        search_term,
++        stream_id_to_name,
++        word_separator_regex,
++    );
++
++    function is_normal(sub) {
++        return has_recent_activity(sub);
++    }
++
++    const pinned_streams = [];
++    const normal_streams = [];
++    const muted_pinned_streams = [];
++    const muted_active_streams = [];
++    const dormant_streams = [];
++
++    for (const stream of streams) {
++        const sub = sub_store.get(stream);
++        const pinned = sub.pin_to_top;
++        if (pinned) {
++            if (!sub.is_muted) {
++                pinned_streams.push(stream);
++            } else {
++                muted_pinned_streams.push(stream);
++            }
++        } else if (is_normal(sub)) {
++            if (!sub.is_muted) {
++                normal_streams.push(stream);
++            } else {
++                muted_active_streams.push(stream);
++            }
++        } else {
++            dormant_streams.push(stream);
++        }
++    }
++
++    pinned_streams.sort(compare_function);
++    normal_streams.sort(compare_function);
++    muted_pinned_streams.sort(compare_function);
++    muted_active_streams.sort(compare_function);
++    dormant_streams.sort(compare_function);
++
++    const same_as_before =
++        previous_pinned !== undefined &&
++        util.array_compare(previous_pinned, pinned_streams) &&
++        util.array_compare(previous_normal, normal_streams) &&
++        util.array_compare(previous_muted_pinned, muted_pinned_streams) &&
++        util.array_compare(previous_muted_active, muted_active_streams) &&
++        util.array_compare(previous_dormant, dormant_streams);
++
++    if (!same_as_before) {
++        previous_pinned = pinned_streams;
++        previous_normal = normal_streams;
++        previous_muted_pinned = muted_pinned_streams;
++        previous_muted_active = muted_active_streams;
++        previous_dormant = dormant_streams;
++
++        all_streams = [
++            ...pinned_streams,
++            ...muted_pinned_streams,
++            ...normal_streams,
++            ...muted_active_streams,
++            ...dormant_streams,
++        ];
++    }
++
++    return {
++        same_as_before,
++        pinned_streams,
++        normal_streams,
++        dormant_streams,
++        muted_pinned_streams,
++        muted_active_streams,
++    };
++}
++
++function maybe_get_stream_id(i) {
++    if (i < 0 || i >= all_streams.length) {
++        return undefined;
++    }
++
++    return all_streams[i];
++}
++
++export function first_stream_id() {
++    return maybe_get_stream_id(0);
++}
++
++export function prev_stream_id(stream_id) {
++    const i = all_streams.indexOf(stream_id);
++
++    if (i < 0) {
++        return undefined;
++    }
++
++    return maybe_get_stream_id(i - 1);
++}
++
++export function next_stream_id(stream_id) {
++    const i = all_streams.indexOf(stream_id);
++
++    if (i < 0) {
++        return undefined;
++    }
++
++    return maybe_get_stream_id(i + 1);
++}
++
++export function initialize() {
++    set_filter_out_inactives();
++}
+diff --git a/web/src/stream_sort.js b/web/src/stream_sort.js
+deleted file mode 100644
+index 6e99209ef0..0000000000
+--- a/web/src/stream_sort.js
++++ /dev/null
+@@ -1,193 +0,0 @@
+-import * as settings_config from "./settings_config";
+-import * as stream_data from "./stream_data";
+-import * as stream_topic_history from "./stream_topic_history";
+-import * as sub_store from "./sub_store";
+-import {user_settings} from "./user_settings";
+-import * as util from "./util";
+-
+-let previous_pinned;
+-let previous_normal;
+-let previous_dormant;
+-let previous_muted_active;
+-let previous_muted_pinned;
+-let all_streams = [];
+-
+-// Because we need to check whether we are filtering inactive streams
+-// in a loop over all streams to render the left sidebar, and the
+-// definition of demote_inactive_streams involves how many streams
+-// there are, we maintain this variable as a cache of the calculation
+-// to avoid making left sidebar rendering a quadratic operation.
+-let filter_out_inactives = false;
+-
+-export function get_streams() {
+-    const sorted_streams = all_streams.map((stream_id) =>
+-        stream_data.maybe_get_stream_name(stream_id),
+-    );
+-    return sorted_streams;
+-}
+-
+-function compare_function(a, b) {
+-    const stream_a = sub_store.get(a);
+-    const stream_b = sub_store.get(b);
+-
+-    const stream_name_a = stream_a ? stream_a.name : "";
+-    const stream_name_b = stream_b ? stream_b.name : "";
+-
+-    return util.strcmp(stream_name_a, stream_name_b);
+-}
+-
+-export function set_filter_out_inactives() {
+-    if (
+-        user_settings.demote_inactive_streams ===
+-        settings_config.demote_inactive_streams_values.automatic.code
+-    ) {
+-        filter_out_inactives = stream_data.num_subscribed_subs() >= 30;
+-    } else if (
+-        user_settings.demote_inactive_streams ===
+-        settings_config.demote_inactive_streams_values.always.code
+-    ) {
+-        filter_out_inactives = true;
+-    } else {
+-        filter_out_inactives = false;
+-    }
+-}
+-
+-// Exported for access by unit tests.
+-export function is_filtering_inactives() {
+-    return filter_out_inactives;
+-}
+-
+-export function has_recent_activity(sub) {
+-    if (!filter_out_inactives || sub.pin_to_top) {
+-        // If users don't want to filter inactive streams
+-        // to the bottom, we respect that setting and don't
+-        // treat any streams as dormant.
+-        //
+-        // Currently this setting is automatically determined
+-        // by the number of streams.  See the callers
+-        // to set_filter_out_inactives.
+-        return true;
+-    }
+-    return stream_topic_history.stream_has_topics(sub.stream_id) || sub.newly_subscribed;
+-}
+-
+-export function has_recent_activity_but_muted(sub) {
+-    return has_recent_activity(sub) && sub.is_muted;
+-}
+-
+-export function sort_groups(streams, search_term) {
+-    const stream_id_to_name = (stream) => sub_store.get(stream).name;
+-    // Use -, _ and / as word separators apart from the default space character
+-    const word_separator_regex = /[\s/_-]/;
+-    streams = util.filter_by_word_prefix_match(
+-        streams,
+-        search_term,
+-        stream_id_to_name,
+-        word_separator_regex,
+-    );
+-
+-    function is_normal(sub) {
+-        return has_recent_activity(sub);
+-    }
+-
+-    const pinned_streams = [];
+-    const normal_streams = [];
+-    const muted_pinned_streams = [];
+-    const muted_active_streams = [];
+-    const dormant_streams = [];
+-
+-    for (const stream of streams) {
+-        const sub = sub_store.get(stream);
+-        const pinned = sub.pin_to_top;
+-        if (pinned) {
+-            if (!sub.is_muted) {
+-                pinned_streams.push(stream);
+-            } else {
+-                muted_pinned_streams.push(stream);
+-            }
+-        } else if (is_normal(sub)) {
+-            if (!sub.is_muted) {
+-                normal_streams.push(stream);
+-            } else {
+-                muted_active_streams.push(stream);
+-            }
+-        } else {
+-            dormant_streams.push(stream);
+-        }
+-    }
+-
+-    pinned_streams.sort(compare_function);
+-    normal_streams.sort(compare_function);
+-    muted_pinned_streams.sort(compare_function);
+-    muted_active_streams.sort(compare_function);
+-    dormant_streams.sort(compare_function);
+-
+-    const same_as_before =
+-        previous_pinned !== undefined &&
+-        util.array_compare(previous_pinned, pinned_streams) &&
+-        util.array_compare(previous_normal, normal_streams) &&
+-        util.array_compare(previous_muted_pinned, muted_pinned_streams) &&
+-        util.array_compare(previous_muted_active, muted_active_streams) &&
+-        util.array_compare(previous_dormant, dormant_streams);
+-
+-    if (!same_as_before) {
+-        previous_pinned = pinned_streams;
+-        previous_normal = normal_streams;
+-        previous_muted_pinned = muted_pinned_streams;
+-        previous_muted_active = muted_active_streams;
+-        previous_dormant = dormant_streams;
+-
+-        all_streams = [
+-            ...pinned_streams,
+-            ...muted_pinned_streams,
+-            ...normal_streams,
+-            ...muted_active_streams,
+-            ...dormant_streams,
+-        ];
+-    }
+-
+-    return {
+-        same_as_before,
+-        pinned_streams,
+-        normal_streams,
+-        dormant_streams,
+-        muted_pinned_streams,
+-        muted_active_streams,
+-    };
+-}
+-
+-function maybe_get_stream_id(i) {
+-    if (i < 0 || i >= all_streams.length) {
+-        return undefined;
+-    }
+-
+-    return all_streams[i];
+-}
+-
+-export function first_stream_id() {
+-    return maybe_get_stream_id(0);
+-}
+-
+-export function prev_stream_id(stream_id) {
+-    const i = all_streams.indexOf(stream_id);
+-
+-    if (i < 0) {
+-        return undefined;
+-    }
+-
+-    return maybe_get_stream_id(i - 1);
+-}
+-
+-export function next_stream_id(stream_id) {
+-    const i = all_streams.indexOf(stream_id);
+-
+-    if (i < 0) {
+-        return undefined;
+-    }
+-
+-    return maybe_get_stream_id(i + 1);
+-}
+-
+-export function initialize() {
+-    set_filter_out_inactives();
+-}
+diff --git a/web/src/topic_generator.js b/web/src/topic_generator.js
+index d62ac94596..6d4acc5dd2 100644
+--- a/web/src/topic_generator.js
++++ b/web/src/topic_generator.js
+@@ -1,6 +1,6 @@
+ import * as pm_conversations from "./pm_conversations";
+ import * as stream_data from "./stream_data";
+-import * as stream_sort from "./stream_sort";
++import * as stream_list_sort from "./stream_list_sort";
+ import * as stream_topic_history from "./stream_topic_history";
+ import * as unread from "./unread";
+ import * as user_topics from "./user_topics";
+@@ -50,7 +50,7 @@ export function next_topic(streams, get_topics, has_unread_messages, curr_stream
+ }
+ 
+ export function get_next_topic(curr_stream, curr_topic) {
+-    let my_streams = stream_sort.get_streams();
++    let my_streams = stream_list_sort.get_streams();
+ 
+     my_streams = my_streams.filter((stream_name) => {
+         if (!stream_data.is_stream_muted_by_name(stream_name)) {
+@@ -99,7 +99,7 @@ export function get_next_unread_pm_string(curr_pm) {
+ }
+ 
+ export function get_next_stream(curr_stream) {
+-    const my_streams = stream_sort.get_streams();
++    const my_streams = stream_list_sort.get_streams();
+     const curr_stream_index = my_streams.indexOf(curr_stream);
+     return my_streams[
+         curr_stream_index < 0 || curr_stream_index === my_streams.length - 1
+@@ -109,7 +109,7 @@ export function get_next_stream(curr_stream) {
+ }
+ 
+ export function get_prev_stream(curr_stream) {
+-    const my_streams = stream_sort.get_streams();
++    const my_streams = stream_list_sort.get_streams();
+     const curr_stream_index = my_streams.indexOf(curr_stream);
+     return my_streams[curr_stream_index <= 0 ? my_streams.length - 1 : curr_stream_index - 1];
+ }
+diff --git a/web/src/typeahead_helper.js b/web/src/typeahead_helper.js
+index b9b8c1cc96..4cd5a35696 100644
+--- a/web/src/typeahead_helper.js
++++ b/web/src/typeahead_helper.js
+@@ -11,7 +11,7 @@ import * as people from "./people";
+ import * as pm_conversations from "./pm_conversations";
+ import * as recent_senders from "./recent_senders";
+ import * as stream_data from "./stream_data";
+-import * as stream_sort from "./stream_sort";
++import * as stream_list_sort from "./stream_list_sort";
+ import * as user_groups from "./user_groups";
+ import * as user_status from "./user_status";
+ import * as util from "./util";
+@@ -432,7 +432,7 @@ function activity_score(sub) {
+             stream_score += 2;
+         }
+         // Note: A pinned stream may accumulate a 3rd point if it has recent activity.
+-        if (stream_sort.has_recent_activity(sub)) {
++        if (stream_list_sort.has_recent_activity(sub)) {
+             stream_score += 1;
+         }
+     }
+diff --git a/web/src/ui_init.js b/web/src/ui_init.js
+index 61531f831b..954dc8edfa 100644
+--- a/web/src/ui_init.js
++++ b/web/src/ui_init.js
+@@ -93,8 +93,8 @@ import * as stream_data from "./stream_data";
+ import * as stream_edit from "./stream_edit";
+ import * as stream_edit_subscribers from "./stream_edit_subscribers";
+ import * as stream_list from "./stream_list";
++import * as stream_list_sort from "./stream_list_sort";
+ import * as stream_settings_ui from "./stream_settings_ui";
+-import * as stream_sort from "./stream_sort";
+ import * as timerender from "./timerender";
+ import * as tippyjs from "./tippyjs";
+ import * as topic_list from "./topic_list";
+@@ -640,7 +640,7 @@ export function initialize_everything() {
+     stream_settings_ui.initialize();
+     user_group_settings_ui.initialize();
+     stream_list.initialize();
+-    stream_sort.initialize();
++    stream_list_sort.initialize();
+     condense.initialize();
+     spoilers.initialize();
+     lightbox.initialize();
+diff --git a/web/tests/composebox_typeahead.test.js b/web/tests/composebox_typeahead.test.js
+index cfe02863c6..9b8583b66a 100644
+--- a/web/tests/composebox_typeahead.test.js
++++ b/web/tests/composebox_typeahead.test.js
+@@ -40,7 +40,7 @@ const people = zrequire("people");
+ const user_groups = zrequire("user_groups");
+ const stream_bar = zrequire("stream_bar");
+ const stream_data = zrequire("stream_data");
+-const stream_sort = zrequire("stream_sort");
++const stream_list_sort = zrequire("stream_list_sort");
+ const compose = zrequire("compose");
+ const compose_pm_pill = zrequire("compose_pm_pill");
+ const compose_ui = zrequire("compose_ui");
+@@ -1064,7 +1064,7 @@ test("initialize", ({override, override_rewire, mock_template}) => {
+             settings_config.demote_inactive_streams_values.never.code,
+         );
+ 
+-        stream_sort.set_filter_out_inactives();
++        stream_list_sort.set_filter_out_inactives();
+         fake_this = {completing: "stream", token: "s"};
+         actual_value = sort_items(fake_this, [sweden_stream, serbia_stream]);
+         expected_value = [sweden_stream, serbia_stream];
+@@ -1076,7 +1076,7 @@ test("initialize", ({override, override_rewire, mock_template}) => {
+             settings_config.demote_inactive_streams_values.always.code,
+         );
+ 
+-        stream_sort.set_filter_out_inactives();
++        stream_list_sort.set_filter_out_inactives();
+         actual_value = sort_items(fake_this, [sweden_stream, serbia_stream]);
+         expected_value = [sweden_stream, serbia_stream];
+         assert.deepEqual(actual_value, expected_value);
+diff --git a/web/tests/dispatch.test.js b/web/tests/dispatch.test.js
+index b74d9d5e81..9c98a7760a 100644
+--- a/web/tests/dispatch.test.js
++++ b/web/tests/dispatch.test.js
+@@ -63,7 +63,7 @@ const stream_data = mock_esm("../src/stream_data");
+ const stream_events = mock_esm("../src/stream_events");
+ const stream_list = mock_esm("../src/stream_list");
+ const stream_settings_ui = mock_esm("../src/stream_settings_ui");
+-const stream_sort = mock_esm("../src/stream_sort");
++const stream_list_sort = mock_esm("../src/stream_list_sort");
+ const stream_topic_history = mock_esm("../src/stream_topic_history");
+ const submessage = mock_esm("../src/submessage");
+ mock_esm("../src/top_left_corner", {
+@@ -918,7 +918,7 @@ run_test("user_settings", ({override}) => {
+     {
+         const stub = make_stub();
+         event = event_fixtures.user_settings__demote_inactive_streams;
+-        override(stream_sort, "set_filter_out_inactives", noop);
++        override(stream_list_sort, "set_filter_out_inactives", noop);
+         override(stream_list, "update_streams_sidebar", stub.f);
+         user_settings.demote_inactive_streams = 1;
+         dispatch(event);
+diff --git a/web/tests/stream_list.test.js b/web/tests/stream_list.test.js
+index d7b04a00ae..97215bed94 100644
+--- a/web/tests/stream_list.test.js
++++ b/web/tests/stream_list.test.js
+@@ -40,9 +40,9 @@ mock_esm("../src/unread", {
+ });
+ 
+ const {Filter} = zrequire("../src/filter");
+-const stream_sort = zrequire("stream_sort");
+ const stream_data = zrequire("stream_data");
+ const stream_list = zrequire("stream_list");
++const stream_list_sort = zrequire("stream_list_sort");
+ 
+ const devel = {
+     name: "devel",
+@@ -200,11 +200,11 @@ test_ui("create_sidebar_row", ({override_rewire, mock_template}) => {
+     assert.ok(!$social_li.hasClass("out_of_home_view"));
+ 
+     const row = stream_list.stream_sidebar.get_row(stream_id);
+-    override_rewire(stream_sort, "has_recent_activity", () => true);
++    override_rewire(stream_list_sort, "has_recent_activity", () => true);
+     row.update_whether_active();
+     assert.ok(!$social_li.hasClass("inactive_stream"));
+ 
+-    override_rewire(stream_sort, "has_recent_activity", () => false);
++    override_rewire(stream_list_sort, "has_recent_activity", () => false);
+     row.update_whether_active();
+     assert.ok($social_li.hasClass("inactive_stream"));
+ 
+@@ -229,16 +229,16 @@ test_ui("pinned_streams_never_inactive", ({override_rewire, mock_template}) => {
+     const $social_sidebar = $("<social-sidebar-row-stub>");
+     let stream_id = social.stream_id;
+     let row = stream_list.stream_sidebar.get_row(stream_id);
+-    override_rewire(stream_sort, "has_recent_activity", () => false);
++    override_rewire(stream_list_sort, "has_recent_activity", () => false);
+ 
+     stream_list.build_stream_list();
+     assert.ok($social_sidebar.hasClass("inactive_stream"));
+ 
+-    override_rewire(stream_sort, "has_recent_activity", () => true);
++    override_rewire(stream_list_sort, "has_recent_activity", () => true);
+     row.update_whether_active();
+     assert.ok(!$social_sidebar.hasClass("inactive_stream"));
+ 
+-    override_rewire(stream_sort, "has_recent_activity", () => false);
++    override_rewire(stream_list_sort, "has_recent_activity", () => false);
+     row.update_whether_active();
+     assert.ok($social_sidebar.hasClass("inactive_stream"));
+ 
+@@ -246,7 +246,7 @@ test_ui("pinned_streams_never_inactive", ({override_rewire, mock_template}) => {
+     const $devel_sidebar = $("<devel-sidebar-row-stub>");
+     stream_id = devel.stream_id;
+     row = stream_list.stream_sidebar.get_row(stream_id);
+-    override_rewire(stream_sort, "has_recent_activity", () => false);
++    override_rewire(stream_list_sort, "has_recent_activity", () => false);
+ 
+     stream_list.build_stream_list();
+     assert.ok(!$devel_sidebar.hasClass("inactive_stream"));
+@@ -499,7 +499,7 @@ test_ui("sort_streams", ({override_rewire, mock_template}) => {
+ 
+     initialize_stream_data();
+ 
+-    override_rewire(stream_sort, "has_recent_activity", (sub) => sub.name !== "cars");
++    override_rewire(stream_list_sort, "has_recent_activity", (sub) => sub.name !== "cars");
+ 
+     let appended_elems;
+     $("#stream_filters").append = (elems) => {
+@@ -528,7 +528,7 @@ test_ui("sort_streams", ({override_rewire, mock_template}) => {
+     assert.ok(active_subheader_flag);
+     assert.ok(inactive_subheader_flag);
+ 
+-    const streams = stream_sort.get_streams();
++    const streams = stream_list_sort.get_streams();
+ 
+     assert.deepEqual(streams, [
+         // three groups: pinned, normal, dormant
+@@ -587,7 +587,7 @@ test_ui("separators_only_pinned_and_dormant", ({override_rewire, mock_template})
+     };
+     add_row(DenmarkSub);
+ 
+-    override_rewire(stream_sort, "has_recent_activity", (sub) => sub.name !== "Denmark");
++    override_rewire(stream_list_sort, "has_recent_activity", (sub) => sub.name !== "Denmark");
+ 
+     let appended_elems;
+     $("#stream_filters").append = (elems) => {
+diff --git a/web/tests/stream_list_sort.test.js b/web/tests/stream_list_sort.test.js
+new file mode 100644
+index 0000000000..ce2bfcf6d8
+--- /dev/null
++++ b/web/tests/stream_list_sort.test.js
+@@ -0,0 +1,321 @@
++"use strict";
++
++const {strict: assert} = require("assert");
++
++const _ = require("lodash");
++
++const {zrequire} = require("./lib/namespace");
++const {run_test} = require("./lib/test");
++const {user_settings} = require("./lib/zpage_params");
++
++const people = zrequire("people");
++const stream_data = zrequire("stream_data");
++const stream_topic_history = zrequire("stream_topic_history");
++const stream_list_sort = zrequire("stream_list_sort");
++const settings_config = zrequire("settings_config");
++
++function contains_sub(subs, sub) {
++    return subs.some((s) => s.name === sub.name);
++}
++
++const me = {
++    email: "me@zulip.com",
++    full_name: "Current User",
++    user_id: 100,
++};
++
++const scalene = {
++    subscribed: true,
++    name: "scalene",
++    stream_id: 1,
++    pin_to_top: true,
++};
++const fast_tortoise = {
++    subscribed: true,
++    name: "fast tortoise",
++    stream_id: 2,
++    pin_to_top: false,
++};
++const pneumonia = {
++    subscribed: true,
++    name: "pneumonia",
++    stream_id: 3,
++    pin_to_top: false,
++};
++const clarinet = {
++    subscribed: true,
++    name: "clarinet",
++    stream_id: 4,
++    pin_to_top: false,
++};
++const weaving = {
++    subscribed: false,
++    name: "weaving",
++    stream_id: 5,
++    pin_to_top: false,
++};
++const stream_hyphen_underscore_slash = {
++    subscribed: true,
++    name: "stream-hyphen_underscore/slash",
++    stream_id: 6,
++    pin_to_top: false,
++};
++const muted_active = {
++    subscribed: true,
++    name: "muted active",
++    stream_id: 7,
++    pin_to_top: false,
++    is_muted: true,
++};
++const muted_pinned = {
++    subscribed: true,
++    name: "muted pinned",
++    stream_id: 8,
++    pin_to_top: true,
++    is_muted: true,
++};
++
++function sort_groups(query) {
++    const streams = stream_data.subscribed_stream_ids();
++    return stream_list_sort.sort_groups(streams, query);
++}
++
++function test(label, f) {
++    run_test(label, (helpers) => {
++        stream_data.clear_subscriptions();
++        f(helpers);
++    });
++}
++
++test("no_subscribed_streams", () => {
++    const sorted = sort_groups("");
++    assert.deepEqual(sorted, {
++        dormant_streams: [],
++        muted_active_streams: [],
++        muted_pinned_streams: [],
++        normal_streams: [],
++        pinned_streams: [],
++        same_as_before: sorted.same_as_before,
++    });
++    assert.equal(stream_list_sort.first_stream_id(), undefined);
++});
++
++test("basics", ({override_rewire}) => {
++    stream_data.add_sub(scalene);
++    stream_data.add_sub(fast_tortoise);
++    stream_data.add_sub(pneumonia);
++    stream_data.add_sub(clarinet);
++    stream_data.add_sub(weaving);
++    stream_data.add_sub(stream_hyphen_underscore_slash);
++    stream_data.add_sub(muted_active);
++    stream_data.add_sub(muted_pinned);
++
++    override_rewire(stream_list_sort, "has_recent_activity", (sub) => sub.name !== "pneumonia");
++
++    // Test sorting into categories/alphabetized
++    let sorted = sort_groups("");
++    assert.deepEqual(sorted.pinned_streams, [scalene.stream_id]);
++    assert.deepEqual(sorted.normal_streams, [
++        clarinet.stream_id,
++        fast_tortoise.stream_id,
++        stream_hyphen_underscore_slash.stream_id,
++    ]);
++    assert.deepEqual(sorted.muted_pinned_streams, [muted_pinned.stream_id]);
++    assert.deepEqual(sorted.muted_active_streams, [muted_active.stream_id]);
++    assert.deepEqual(sorted.dormant_streams, [pneumonia.stream_id]);
++
++    // Test cursor helpers.
++    assert.equal(stream_list_sort.first_stream_id(), scalene.stream_id);
++
++    assert.equal(stream_list_sort.prev_stream_id(scalene.stream_id), undefined);
++    assert.equal(stream_list_sort.prev_stream_id(muted_pinned.stream_id), scalene.stream_id);
++    assert.equal(stream_list_sort.prev_stream_id(clarinet.stream_id), muted_pinned.stream_id);
++
++    assert.equal(
++        stream_list_sort.next_stream_id(fast_tortoise.stream_id),
++        stream_hyphen_underscore_slash.stream_id,
++    );
++    assert.equal(
++        stream_list_sort.next_stream_id(stream_hyphen_underscore_slash.stream_id),
++        muted_active.stream_id,
++    );
++    assert.equal(
++        stream_list_sort.next_stream_id(fast_tortoise.stream_id),
++        stream_hyphen_underscore_slash.stream_id,
++    );
++    assert.equal(stream_list_sort.next_stream_id(muted_active.stream_id), pneumonia.stream_id);
++    assert.equal(stream_list_sort.next_stream_id(pneumonia.stream_id), undefined);
++
++    // Test filtering
++    sorted = sort_groups("s");
++    assert.deepEqual(sorted.pinned_streams, [scalene.stream_id]);
++    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
++    assert.deepEqual(sorted.dormant_streams, []);
++
++    assert.equal(stream_list_sort.prev_stream_id(clarinet.stream_id), undefined);
++
++    assert.equal(stream_list_sort.next_stream_id(clarinet.stream_id), undefined);
++
++    // Test searching entire word, case-insensitive
++    sorted = sort_groups("PnEuMoNiA");
++    assert.deepEqual(sorted.pinned_streams, []);
++    assert.deepEqual(sorted.normal_streams, []);
++    assert.deepEqual(sorted.dormant_streams, [pneumonia.stream_id]);
++
++    // Test searching part of word
++    sorted = sort_groups("tortoise");
++    assert.deepEqual(sorted.pinned_streams, []);
++    assert.deepEqual(sorted.normal_streams, [fast_tortoise.stream_id]);
++    assert.deepEqual(sorted.dormant_streams, []);
++
++    // Test searching stream with spaces
++    sorted = sort_groups("fast t");
++    assert.deepEqual(sorted.pinned_streams, []);
++    assert.deepEqual(sorted.normal_streams, [fast_tortoise.stream_id]);
++    assert.deepEqual(sorted.dormant_streams, []);
++
++    // Test searching part of stream name with non space word separators
++    sorted = sort_groups("hyphen");
++    assert.deepEqual(sorted.pinned_streams, []);
++    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
++    assert.deepEqual(sorted.dormant_streams, []);
++
++    sorted = sort_groups("hyphen_underscore");
++    assert.deepEqual(sorted.pinned_streams, []);
++    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
++    assert.deepEqual(sorted.dormant_streams, []);
++
++    // Test searching part of stream name with non space word separators
++    sorted = sort_groups("underscore");
++    assert.deepEqual(sorted.pinned_streams, []);
++    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
++    assert.deepEqual(sorted.dormant_streams, []);
++});
++
++test("has_recent_activity", () => {
++    people.init();
++    people.add_active_user(me);
++    people.initialize_current_user(me.user_id);
++
++    let sub;
++
++    user_settings.demote_inactive_streams =
++        settings_config.demote_inactive_streams_values.automatic.code;
++
++    stream_list_sort.set_filter_out_inactives();
++
++    sub = {name: "pets", subscribed: false, stream_id: 111};
++    stream_data.add_sub(sub);
++
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    stream_data.subscribe_myself(sub);
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    assert.ok(contains_sub(stream_data.subscribed_subs(), sub));
++    assert.ok(!contains_sub(stream_data.unsubscribed_subs(), sub));
++
++    stream_data.unsubscribe_myself(sub);
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    sub.pin_to_top = true;
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++    sub.pin_to_top = false;
++
++    const opts = {
++        stream_id: 222,
++        message_id: 108,
++        topic_name: "topic2",
++    };
++    stream_topic_history.add_message(opts);
++
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    user_settings.demote_inactive_streams =
++        settings_config.demote_inactive_streams_values.always.code;
++
++    stream_list_sort.set_filter_out_inactives();
++
++    sub = {name: "pets", subscribed: false, stream_id: 111};
++    stream_data.add_sub(sub);
++
++    assert.ok(!stream_list_sort.has_recent_activity(sub));
++
++    sub.pin_to_top = true;
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++    sub.pin_to_top = false;
++
++    stream_data.subscribe_myself(sub);
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    stream_data.unsubscribe_myself(sub);
++    assert.ok(!stream_list_sort.has_recent_activity(sub));
++
++    sub = {name: "lunch", subscribed: false, stream_id: 222};
++    stream_data.add_sub(sub);
++
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    stream_topic_history.add_message(opts);
++
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    user_settings.demote_inactive_streams =
++        settings_config.demote_inactive_streams_values.never.code;
++
++    stream_list_sort.set_filter_out_inactives();
++
++    sub = {name: "pets", subscribed: false, stream_id: 111};
++    stream_data.add_sub(sub);
++
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    stream_data.subscribe_myself(sub);
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    stream_data.unsubscribe_myself(sub);
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    sub.pin_to_top = true;
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++
++    stream_topic_history.add_message(opts);
++
++    assert.ok(stream_list_sort.has_recent_activity(sub));
++});
++
++test("has_recent_activity_but_muted", () => {
++    const sub = {name: "cats", subscribed: true, stream_id: 111, is_muted: true};
++    stream_data.add_sub(sub);
++    assert.ok(stream_list_sort.has_recent_activity_but_muted(sub));
++});
++
++test("filter inactives", () => {
++    user_settings.demote_inactive_streams =
++        settings_config.demote_inactive_streams_values.automatic.code;
++
++    assert.ok(!stream_list_sort.is_filtering_inactives());
++
++    _.times(30, (i) => {
++        const name = "random" + i.toString();
++        const stream_id = 100 + i;
++
++        const sub = {
++            name,
++            subscribed: true,
++            newly_subscribed: false,
++            stream_id,
++        };
++        stream_data.add_sub(sub);
++    });
++    stream_list_sort.set_filter_out_inactives();
++
++    assert.ok(stream_list_sort.is_filtering_inactives());
++});
++
++test("initialize", () => {
++    user_settings.demote_inactive_streams = 1;
++    stream_list_sort.initialize();
++
++    assert.ok(!stream_list_sort.is_filtering_inactives());
++});
+diff --git a/web/tests/stream_sort.test.js b/web/tests/stream_sort.test.js
+deleted file mode 100644
+index a7482b319d..0000000000
+--- a/web/tests/stream_sort.test.js
++++ /dev/null
+@@ -1,321 +0,0 @@
+-"use strict";
+-
+-const {strict: assert} = require("assert");
+-
+-const _ = require("lodash");
+-
+-const {zrequire} = require("./lib/namespace");
+-const {run_test} = require("./lib/test");
+-const {user_settings} = require("./lib/zpage_params");
+-
+-const people = zrequire("people");
+-const stream_data = zrequire("stream_data");
+-const stream_topic_history = zrequire("stream_topic_history");
+-const stream_sort = zrequire("stream_sort");
+-const settings_config = zrequire("settings_config");
+-
+-function contains_sub(subs, sub) {
+-    return subs.some((s) => s.name === sub.name);
+-}
+-
+-const me = {
+-    email: "me@zulip.com",
+-    full_name: "Current User",
+-    user_id: 100,
+-};
+-
+-const scalene = {
+-    subscribed: true,
+-    name: "scalene",
+-    stream_id: 1,
+-    pin_to_top: true,
+-};
+-const fast_tortoise = {
+-    subscribed: true,
+-    name: "fast tortoise",
+-    stream_id: 2,
+-    pin_to_top: false,
+-};
+-const pneumonia = {
+-    subscribed: true,
+-    name: "pneumonia",
+-    stream_id: 3,
+-    pin_to_top: false,
+-};
+-const clarinet = {
+-    subscribed: true,
+-    name: "clarinet",
+-    stream_id: 4,
+-    pin_to_top: false,
+-};
+-const weaving = {
+-    subscribed: false,
+-    name: "weaving",
+-    stream_id: 5,
+-    pin_to_top: false,
+-};
+-const stream_hyphen_underscore_slash = {
+-    subscribed: true,
+-    name: "stream-hyphen_underscore/slash",
+-    stream_id: 6,
+-    pin_to_top: false,
+-};
+-const muted_active = {
+-    subscribed: true,
+-    name: "muted active",
+-    stream_id: 7,
+-    pin_to_top: false,
+-    is_muted: true,
+-};
+-const muted_pinned = {
+-    subscribed: true,
+-    name: "muted pinned",
+-    stream_id: 8,
+-    pin_to_top: true,
+-    is_muted: true,
+-};
+-
+-function sort_groups(query) {
+-    const streams = stream_data.subscribed_stream_ids();
+-    return stream_sort.sort_groups(streams, query);
+-}
+-
+-function test(label, f) {
+-    run_test(label, (helpers) => {
+-        stream_data.clear_subscriptions();
+-        f(helpers);
+-    });
+-}
+-
+-test("no_subscribed_streams", () => {
+-    const sorted = sort_groups("");
+-    assert.deepEqual(sorted, {
+-        dormant_streams: [],
+-        muted_active_streams: [],
+-        muted_pinned_streams: [],
+-        normal_streams: [],
+-        pinned_streams: [],
+-        same_as_before: sorted.same_as_before,
+-    });
+-    assert.equal(stream_sort.first_stream_id(), undefined);
+-});
+-
+-test("basics", ({override_rewire}) => {
+-    stream_data.add_sub(scalene);
+-    stream_data.add_sub(fast_tortoise);
+-    stream_data.add_sub(pneumonia);
+-    stream_data.add_sub(clarinet);
+-    stream_data.add_sub(weaving);
+-    stream_data.add_sub(stream_hyphen_underscore_slash);
+-    stream_data.add_sub(muted_active);
+-    stream_data.add_sub(muted_pinned);
+-
+-    override_rewire(stream_sort, "has_recent_activity", (sub) => sub.name !== "pneumonia");
+-
+-    // Test sorting into categories/alphabetized
+-    let sorted = sort_groups("");
+-    assert.deepEqual(sorted.pinned_streams, [scalene.stream_id]);
+-    assert.deepEqual(sorted.normal_streams, [
+-        clarinet.stream_id,
+-        fast_tortoise.stream_id,
+-        stream_hyphen_underscore_slash.stream_id,
+-    ]);
+-    assert.deepEqual(sorted.muted_pinned_streams, [muted_pinned.stream_id]);
+-    assert.deepEqual(sorted.muted_active_streams, [muted_active.stream_id]);
+-    assert.deepEqual(sorted.dormant_streams, [pneumonia.stream_id]);
+-
+-    // Test cursor helpers.
+-    assert.equal(stream_sort.first_stream_id(), scalene.stream_id);
+-
+-    assert.equal(stream_sort.prev_stream_id(scalene.stream_id), undefined);
+-    assert.equal(stream_sort.prev_stream_id(muted_pinned.stream_id), scalene.stream_id);
+-    assert.equal(stream_sort.prev_stream_id(clarinet.stream_id), muted_pinned.stream_id);
+-
+-    assert.equal(
+-        stream_sort.next_stream_id(fast_tortoise.stream_id),
+-        stream_hyphen_underscore_slash.stream_id,
+-    );
+-    assert.equal(
+-        stream_sort.next_stream_id(stream_hyphen_underscore_slash.stream_id),
+-        muted_active.stream_id,
+-    );
+-    assert.equal(
+-        stream_sort.next_stream_id(fast_tortoise.stream_id),
+-        stream_hyphen_underscore_slash.stream_id,
+-    );
+-    assert.equal(stream_sort.next_stream_id(muted_active.stream_id), pneumonia.stream_id);
+-    assert.equal(stream_sort.next_stream_id(pneumonia.stream_id), undefined);
+-
+-    // Test filtering
+-    sorted = sort_groups("s");
+-    assert.deepEqual(sorted.pinned_streams, [scalene.stream_id]);
+-    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
+-    assert.deepEqual(sorted.dormant_streams, []);
+-
+-    assert.equal(stream_sort.prev_stream_id(clarinet.stream_id), undefined);
+-
+-    assert.equal(stream_sort.next_stream_id(clarinet.stream_id), undefined);
+-
+-    // Test searching entire word, case-insensitive
+-    sorted = sort_groups("PnEuMoNiA");
+-    assert.deepEqual(sorted.pinned_streams, []);
+-    assert.deepEqual(sorted.normal_streams, []);
+-    assert.deepEqual(sorted.dormant_streams, [pneumonia.stream_id]);
+-
+-    // Test searching part of word
+-    sorted = sort_groups("tortoise");
+-    assert.deepEqual(sorted.pinned_streams, []);
+-    assert.deepEqual(sorted.normal_streams, [fast_tortoise.stream_id]);
+-    assert.deepEqual(sorted.dormant_streams, []);
+-
+-    // Test searching stream with spaces
+-    sorted = sort_groups("fast t");
+-    assert.deepEqual(sorted.pinned_streams, []);
+-    assert.deepEqual(sorted.normal_streams, [fast_tortoise.stream_id]);
+-    assert.deepEqual(sorted.dormant_streams, []);
+-
+-    // Test searching part of stream name with non space word separators
+-    sorted = sort_groups("hyphen");
+-    assert.deepEqual(sorted.pinned_streams, []);
+-    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
+-    assert.deepEqual(sorted.dormant_streams, []);
+-
+-    sorted = sort_groups("hyphen_underscore");
+-    assert.deepEqual(sorted.pinned_streams, []);
+-    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
+-    assert.deepEqual(sorted.dormant_streams, []);
+-
+-    // Test searching part of stream name with non space word separators
+-    sorted = sort_groups("underscore");
+-    assert.deepEqual(sorted.pinned_streams, []);
+-    assert.deepEqual(sorted.normal_streams, [stream_hyphen_underscore_slash.stream_id]);
+-    assert.deepEqual(sorted.dormant_streams, []);
+-});
+-
+-test("has_recent_activity", () => {
+-    people.init();
+-    people.add_active_user(me);
+-    people.initialize_current_user(me.user_id);
+-
+-    let sub;
+-
+-    user_settings.demote_inactive_streams =
+-        settings_config.demote_inactive_streams_values.automatic.code;
+-
+-    stream_sort.set_filter_out_inactives();
+-
+-    sub = {name: "pets", subscribed: false, stream_id: 111};
+-    stream_data.add_sub(sub);
+-
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    stream_data.subscribe_myself(sub);
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    assert.ok(contains_sub(stream_data.subscribed_subs(), sub));
+-    assert.ok(!contains_sub(stream_data.unsubscribed_subs(), sub));
+-
+-    stream_data.unsubscribe_myself(sub);
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    sub.pin_to_top = true;
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-    sub.pin_to_top = false;
+-
+-    const opts = {
+-        stream_id: 222,
+-        message_id: 108,
+-        topic_name: "topic2",
+-    };
+-    stream_topic_history.add_message(opts);
+-
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    user_settings.demote_inactive_streams =
+-        settings_config.demote_inactive_streams_values.always.code;
+-
+-    stream_sort.set_filter_out_inactives();
+-
+-    sub = {name: "pets", subscribed: false, stream_id: 111};
+-    stream_data.add_sub(sub);
+-
+-    assert.ok(!stream_sort.has_recent_activity(sub));
+-
+-    sub.pin_to_top = true;
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-    sub.pin_to_top = false;
+-
+-    stream_data.subscribe_myself(sub);
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    stream_data.unsubscribe_myself(sub);
+-    assert.ok(!stream_sort.has_recent_activity(sub));
+-
+-    sub = {name: "lunch", subscribed: false, stream_id: 222};
+-    stream_data.add_sub(sub);
+-
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    stream_topic_history.add_message(opts);
+-
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    user_settings.demote_inactive_streams =
+-        settings_config.demote_inactive_streams_values.never.code;
+-
+-    stream_sort.set_filter_out_inactives();
+-
+-    sub = {name: "pets", subscribed: false, stream_id: 111};
+-    stream_data.add_sub(sub);
+-
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    stream_data.subscribe_myself(sub);
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    stream_data.unsubscribe_myself(sub);
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    sub.pin_to_top = true;
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-
+-    stream_topic_history.add_message(opts);
+-
+-    assert.ok(stream_sort.has_recent_activity(sub));
+-});
+-
+-test("has_recent_activity_but_muted", () => {
+-    const sub = {name: "cats", subscribed: true, stream_id: 111, is_muted: true};
+-    stream_data.add_sub(sub);
+-    assert.ok(stream_sort.has_recent_activity_but_muted(sub));
+-});
+-
+-test("filter inactives", () => {
+-    user_settings.demote_inactive_streams =
+-        settings_config.demote_inactive_streams_values.automatic.code;
+-
+-    assert.ok(!stream_sort.is_filtering_inactives());
+-
+-    _.times(30, (i) => {
+-        const name = "random" + i.toString();
+-        const stream_id = 100 + i;
+-
+-        const sub = {
+-            name,
+-            subscribed: true,
+-            newly_subscribed: false,
+-            stream_id,
+-        };
+-        stream_data.add_sub(sub);
+-    });
+-    stream_sort.set_filter_out_inactives();
+-
+-    assert.ok(stream_sort.is_filtering_inactives());
+-});
+-
+-test("initialize", () => {
+-    user_settings.demote_inactive_streams = 1;
+-    stream_sort.initialize();
+-
+-    assert.ok(!stream_sort.is_filtering_inactives());
+-});
+diff --git a/web/tests/topic_generator.test.js b/web/tests/topic_generator.test.js
+index 8396634d98..ee5eb060ee 100644
+--- a/web/tests/topic_generator.test.js
++++ b/web/tests/topic_generator.test.js
+@@ -13,7 +13,7 @@ const unread = mock_esm("../src/unread");
+ const pm_conversations = zrequire("pm_conversations");
+ pm_conversations.recent = {};
+ 
+-const stream_sort = zrequire("stream_sort");
++const stream_list_sort = zrequire("stream_list_sort");
+ const tg = zrequire("topic_generator");
+ 
+ run_test("streams", () => {
+@@ -22,7 +22,7 @@ run_test("streams", () => {
+         assert.equal(actual, expected);
+     }
+ 
+-    stream_sort.get_streams = () => ["announce", "muted", "devel", "test here"];
++    stream_list_sort.get_streams = () => ["announce", "muted", "devel", "test here"];
+ 
+     assert_next_stream(undefined, "announce");
+     assert_next_stream("NOT THERE", "announce");
+@@ -74,9 +74,9 @@ run_test("topics", ({override}) => {
+     );
+ 
+     // Now test the deeper function that is wired up to
+-    // real functions stream_data/stream_sort/unread.
++    // real functions stream_data/stream_list_sort/unread.
+ 
+-    stream_sort.get_streams = () => ["announce", "muted", "devel", "test here"];
++    stream_list_sort.get_streams = () => ["announce", "muted", "devel", "test here"];
+ 
+     const muted_stream_id = 400;
+     const devel_stream_id = 401;
+diff --git a/web/tests/typeahead_helper.test.js b/web/tests/typeahead_helper.test.js
+index dad71494aa..9bf6e2772f 100644
+--- a/web/tests/typeahead_helper.test.js
++++ b/web/tests/typeahead_helper.test.js
+@@ -15,7 +15,7 @@ const recent_senders = zrequire("recent_senders");
+ const peer_data = zrequire("peer_data");
+ const people = zrequire("people");
+ const stream_data = zrequire("stream_data");
+-const stream_sort = zrequire("stream_sort");
++const stream_list_sort = zrequire("stream_list_sort");
+ const compose_state = zrequire("compose_state");
+ const emoji = zrequire("emoji");
+ const pygments_data = zrequire("../generated/pygments_data.json");
+@@ -158,7 +158,7 @@ test("sort_streams", ({override}) => {
+         settings_config.demote_inactive_streams_values.always.code,
+     );
+ 
+-    stream_sort.set_filter_out_inactives();
++    stream_list_sort.set_filter_out_inactives();
+     override(
+         stream_topic_history,
+         "stream_has_topics",

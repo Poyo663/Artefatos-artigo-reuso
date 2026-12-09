@@ -1,0 +1,343 @@
+diff --git a/frappe/__init__.py b/frappe/__init__.py
+index 39e21efb9e..24faf840bd 100644
+--- a/frappe/__init__.py
++++ b/frappe/__init__.py
+@@ -28,7 +28,7 @@ from .exceptions import *
+ from .utils.jinja import (get_jenv, get_template, render_template, get_email_from_template, get_jloader)
+ from .utils.lazy_loader import lazy_import
+ 
+-from frappe.query_builder import query_builder
++from frappe.query_builder import get_query_builder
+ 
+ # Lazy imports
+ faker = lazy_import('faker')
+@@ -205,7 +205,7 @@ def init(site, sites_path=None, new_site=False):
+ 	local.form_dict = _dict()
+ 	local.session = _dict()
+ 	local.dev_server = _dev_server
+-	local.qb = query_builder(local.conf.db_type)
++	local.qb = get_query_builder(local.conf.db_type)
+ 
+ 	setup_module_map()
+ 
+diff --git a/frappe/query_builder/__init__.py b/frappe/query_builder/__init__.py
+index da1748beec..00356ab679 100644
+--- a/frappe/query_builder/__init__.py
++++ b/frappe/query_builder/__init__.py
+@@ -1 +1 @@
+-from frappe.query_builder.qb import qb as query_builder
++from frappe.query_builder.builder import get_query_builder
+diff --git a/frappe/query_builder/builder.py b/frappe/query_builder/builder.py
+new file mode 100644
+index 0000000000..db16047ce9
+--- /dev/null
++++ b/frappe/query_builder/builder.py
+@@ -0,0 +1,100 @@
++from pypika import MySQLQuery, Order, PostgreSQLQuery, Query
++from pypika import functions as fn
++from pypika import terms
++from pypika.queries import Schema, Table
++import frappe.query_builder.functions as SpecialFuncs
++
++
++def get_query_builder(db_type: str) -> Query:
++	"""[return the query builder object]
++
++	Args:
++		db_type (str): [string value of the db used]
++
++	Returns:
++		Query: [Query object]
++	"""
++	if not db_type:
++		db_type = "mariadb"
++	selecter = {"mariadb": MariaDB, "postgres": Postgres}
++	return selecter[db_type]
++
++
++class common:
++	fn = fn
++	terms = terms
++	desc = Order.desc
++	Schema = Schema
++
++	@staticmethod
++	def Table(classname: str, *args, **kwargs) -> Table:
++		if not classname.startswith("__"):
++			classname = f"tab{classname}"
++		return Table(classname, *args, **kwargs)
++
++
++class MariaDB(common, MySQLQuery):
++	Field = terms.Field
++	GROUP_CONCAT = SpecialFuncs.GROUP_CONCAT
++	Match = SpecialFuncs.Match
++
++	def __init__(self) -> None:
++		super().__init__()
++
++	@classmethod
++	def from_(cls, class_name, *args, **kwargs):
++		if isinstance(class_name, str):
++			class_name = f"tab{class_name}"
++		return super().from_(class_name, *args, **kwargs)
++
++	@staticmethod
++	def rename_table(old_name, new_name):
++		return f"RENAME TABLE `tab{old_name}` TO `tab{new_name}`"
++
++	@staticmethod
++	def DESC(dt):
++		return f"DESC `tab{dt}`"
++
++	@staticmethod
++	def change_table_type(tb, col, type):
++		return f"ALTER TABLE `{tb}` MODIFY `{col}` {type} NOT NULL"
++
++
++class Postgres(common, PostgreSQLQuery):
++	postgres_field = {"table_name": "relname", "table_rows": "n_tup_ins"}
++	information_schema_translation = {"tables": "pg_stat_all_tables"}
++	GROUP_CONCAT = SpecialFuncs.STRING_AGG
++	Match = SpecialFuncs.TO_TSVECTOR
++
++	def __init__(self) -> None:
++		super().__init__()
++
++	@classmethod
++	def Field(cls, fieldName, *args, **kwargs):
++		if fieldName in cls.postgres_field:
++			fieldName = cls.postgres_field[fieldName]
++		return terms.Field(fieldName, *args, **kwargs)
++
++	@classmethod
++	def from_(cls, class_name, *args, **kwargs):
++		if isinstance(class_name, Table):
++			if class_name._schema:
++				if class_name._schema._name == "information_schema":
++					class_name = cls.information_schema_translation[class_name._table_name]
++
++		elif isinstance(class_name, str):
++			class_name = "tab" + class_name
++
++		return super().from_(class_name, *args, **kwargs)
++
++	@staticmethod
++	def rename_table(old_name, new_name):
++		return f"ALTER TABLE `tab{old_name}` RENAME TO `tab{new_name}`"
++
++	@staticmethod
++	def DESC(dt):
++		return f"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_NAME = 'tab{dt}'"
++
++	@staticmethod
++	def change_table_type(tb, col, type):
++		return f'ALTER TABLE "{tb}" ALTER COLUMN "{col}" TYPE {type}'
+diff --git a/frappe/query_builder/custom_functions.py b/frappe/query_builder/custom_functions.py
+deleted file mode 100644
+index 6b6dd137ab..0000000000
+--- a/frappe/query_builder/custom_functions.py
++++ /dev/null
+@@ -1,50 +0,0 @@
+-from pypika import functions as fn
+-from pypika.utils import builder
+-
+-
+-
+-class GROUP_CONCAT(fn.DistinctOptionFunction):
+-	def __init__(self, col, alias=None):
+-		super(GROUP_CONCAT, self).__init__("GROUP_CONCAT", col, alias=alias)
+-
+-
+-class STRING_AGG(fn.DistinctOptionFunction):
+-	def __init__(self, col, val=",", alias=None):
+-		super(STRING_AGG, self).__init__("STRING_AGG", col, val, alias=alias)
+-
+-class Match(fn.DistinctOptionFunction):
+-	def __init__(self, col, *args, **kwargs):
+-		alias = kwargs.get("alias")
+-		super(Match, self).__init__(" MATCH", col, *args, alias=alias)
+-		self._Against = False
+-
+-	def get_function_sql(self, **kwargs):
+-		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
+-
+-		# n = len(self.name) + 1
+-		if self._Against:
+-			return s + f" AGAINST ('+{self._Against}*' IN BOOLEAN MODE)"
+-		return s
+-
+-	@builder
+-	def Against(self, b):
+-		self._Against = b
+-
+-
+-class TO_TSVECTOR(fn.DistinctOptionFunction):
+-	def __init__(self, col, *args, **kwargs):
+-		alias = kwargs.get("alias")
+-		super(TO_TSVECTOR, self).__init__("TO_TSVECTOR", col, *args, alias=alias)
+-		self._PLAINTO_TSQUERY = False
+-
+-	def get_function_sql(self, **kwargs):
+-		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
+-
+-		# n = len(self.name) + 1
+-		if self._PLAINTO_TSQUERY:
+-			return s + f" @@ PLAINTO_TSQUERY('{self._PLAINTO_TSQUERY}')"
+-		return s
+-
+-	@builder
+-	def Against(self, b):
+-		self._PLAINTO_TSQUERY = b
+diff --git a/frappe/query_builder/functions.py b/frappe/query_builder/functions.py
+new file mode 100644
+index 0000000000..3b45d78726
+--- /dev/null
++++ b/frappe/query_builder/functions.py
+@@ -0,0 +1,50 @@
++from pypika import functions as fn
++from pypika.utils import builder
++
++
++class GROUP_CONCAT(fn.DistinctOptionFunction):
++	def __init__(self, col, alias=None):
++		super(GROUP_CONCAT, self).__init__("GROUP_CONCAT", col, alias=alias)
++
++
++class STRING_AGG(fn.DistinctOptionFunction):
++	def __init__(self, col, val=",", alias=None):
++		super(STRING_AGG, self).__init__("STRING_AGG", col, val, alias=alias)
++
++
++class Match(fn.DistinctOptionFunction):
++	def __init__(self, col, *args, **kwargs):
++		alias = kwargs.get("alias")
++		super(Match, self).__init__(" MATCH", col, *args, alias=alias)
++		self._Against = False
++
++	def get_function_sql(self, **kwargs):
++		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
++
++		# n = len(self.name) + 1
++		if self._Against:
++			return s + f" AGAINST ('+{self._Against}*' IN BOOLEAN MODE)"
++		return s
++
++	@builder
++	def Against(self, b):
++		self._Against = b
++
++
++class TO_TSVECTOR(fn.DistinctOptionFunction):
++	def __init__(self, col, *args, **kwargs):
++		alias = kwargs.get("alias")
++		super(TO_TSVECTOR, self).__init__("TO_TSVECTOR", col, *args, alias=alias)
++		self._PLAINTO_TSQUERY = False
++
++	def get_function_sql(self, **kwargs):
++		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
++
++		# n = len(self.name) + 1
++		if self._PLAINTO_TSQUERY:
++			return s + f" @@ PLAINTO_TSQUERY('{self._PLAINTO_TSQUERY}')"
++		return s
++
++	@builder
++	def Against(self, b):
++		self._PLAINTO_TSQUERY = b
+diff --git a/frappe/query_builder/qb.py b/frappe/query_builder/qb.py
+deleted file mode 100644
+index 2c1e3e103a..0000000000
+--- a/frappe/query_builder/qb.py
++++ /dev/null
+@@ -1,90 +0,0 @@
+-from pypika import MySQLQuery, Order, PostgreSQLQuery
+-from pypika import functions as fn
+-from pypika import terms
+-from pypika.queries import Schema, Table
+-import frappe.query_builder.custom_functions as SpecialFuncs
+-
+-def qb(db_type):
+-	if not db_type:
+-		db_type = "mariadb"
+-	selecter = {"mariadb": MariaDB, "postgres": Postgres}
+-	return selecter[db_type]
+-
+-class common:
+-	fn = fn
+-	terms = terms
+-	desc = Order.desc
+-	Schema = Schema
+-
+-	@staticmethod
+-	def Table(classname:str, *args, **kwargs):
+-		if not classname.startswith("__"):
+-			classname = "tab" + classname
+-		return Table(classname, *args, **kwargs)
+-
+-class MariaDB(common, MySQLQuery,):
+-	Field = terms.Field
+-	GROUP_CONCAT = SpecialFuncs.GROUP_CONCAT
+-	Match = SpecialFuncs.Match
+-
+-
+-	def __init__(self) -> None:
+-		super().__init__()
+-
+-	@classmethod
+-	def from_(cls, class_name, *args, **kwargs):
+-		if isinstance(class_name,str):
+-			class_name = "tab"+class_name
+-		return super().from_(class_name, *args, **kwargs)
+-
+-	@staticmethod
+-	def rename_table(old_name, new_name):
+-		return f"RENAME TABLE `tab{old_name}` TO `tab{new_name}`"
+-
+-	@staticmethod
+-	def DESC(dt):
+-		return f"DESC `tab{dt}`"
+-
+-	@staticmethod
+-	def change_table_type(tb, col, type):
+-		return f"ALTER TABLE `{tb}` MODIFY `{col}` {type} NOT NULL"
+-
+-
+-class Postgres(common, PostgreSQLQuery,):
+-	postgres_field = {"table_name": "relname", "table_rows": "n_tup_ins"}
+-	information_schema_translation = {"tables": "pg_stat_all_tables"}
+-	GROUP_CONCAT = SpecialFuncs.STRING_AGG
+-	Match = SpecialFuncs.TO_TSVECTOR
+-
+-	def __init__(self) -> None:
+-		super().__init__()
+-
+-	@classmethod
+-	def Field(cls, fieldName, *args, **kwargs):
+-		if fieldName in cls.postgres_field:
+-			fieldName = cls.postgres_field[fieldName]
+-		return terms.Field(fieldName, *args, **kwargs)
+-
+-	@classmethod
+-	def from_(cls, class_name, *args, **kwargs):
+-		if isinstance(class_name, Table):
+-			if class_name._schema:
+-				if class_name._schema._name == "information_schema":
+-					class_name = cls.information_schema_translation[class_name._table_name]
+-
+-		elif isinstance(class_name, str):
+-			class_name = "tab" + class_name
+-
+-		return super().from_(class_name, *args, **kwargs)
+-
+-	@staticmethod
+-	def rename_table(old_name, new_name):
+-		return f"ALTER TABLE `tab{old_name}` RENAME TO `tab{new_name}`"
+-
+-	@staticmethod
+-	def DESC(dt):
+-		return f"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_NAME = 'tab{dt}'"
+-
+-	@staticmethod
+-	def change_table_type(tb, col, type):
+-		return f'ALTER TABLE "{tb}" ALTER COLUMN "{col}" TYPE {type}'

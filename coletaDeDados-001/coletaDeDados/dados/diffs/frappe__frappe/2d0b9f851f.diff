@@ -1,0 +1,377 @@
+diff --git a/studio/frontend/cypress/component/module-parity.cy.ts b/studio/frontend/cypress/component/module-parity.cy.ts
+index bb50520a31..6fc301248e 100644
+--- a/studio/frontend/cypress/component/module-parity.cy.ts
++++ b/studio/frontend/cypress/component/module-parity.cy.ts
+@@ -1,7 +1,7 @@
+ import { clearAppStyles } from "@/browserRuntime/appStyles"
+ import { AppModuleRegistry } from "@/browserRuntime/moduleRegistry"
+ import { loadImportableModule } from "@/browserRuntime/importableModules"
+-import { IMPORTABLE_MODULES } from "@/browserRuntime/importableLibraries.js"
++import { IMPORTABLE_MODULES } from "@/browserRuntime/importableModuleNames.js"
+ import { moduleFixtures } from "../fixtures/module-fixtures.mjs"
+ import { STUDIO_SHARED_DEPS } from "../../vite/sharedDependencyResolver"
+ 
+diff --git a/studio/frontend/src/browserRuntime/appRegistry.ts b/studio/frontend/src/browserRuntime/appRegistry.ts
+new file mode 100644
+index 0000000000..a0b89327cc
+--- /dev/null
++++ b/studio/frontend/src/browserRuntime/appRegistry.ts
+@@ -0,0 +1,85 @@
++/**
++ * Manage database source files and their module registry for the editor and default renderer.
++ *
++ * Fetch stored files together. Page scripts arrive with their page data and use the virtual
++ * path studio_page/<stem>/<stem>.js, so relative imports resolve as they do in a repository.
++ * Navigation reuses the loaded app's registry so shared module state survives between pages.
++ * Reloading source replaces that registry and its evaluated modules.
++ * appRuntime.ts loads this implementation on demand; app builds exclude it.
++ */
++
++import { createResource } from "frappe-ui"
++import { clearAppStyles } from "@/browserRuntime/appStyles"
++import { AppModuleRegistry } from "@/browserRuntime/moduleRegistry"
++import { scrub } from "@/utils/helpers"
++import type { RouterConfig } from "@/router/app_router"
++
++interface AppFile {
++	path: string
++	content: string
++}
++
++const appFilesResource = createResource({
++	url: "frappe.studio.api.get_app_files",
++	method: "GET",
++	makeParams: ({ app_name }: { app_name: string }) => ({ app_name }),
++})
++
++const ROUTER_FILE = "router.js"
++
++let loadedAppName: string | null = null
++let registry: AppModuleRegistry | null = null
++
++/** Fetch source and create a registry, or reuse the registry already loaded for this app. */
++export async function loadAppRuntime(appName: string): Promise<void> {
++	if (loadedAppName === appName && registry) return
++	await fetchSources(appName)
++}
++
++/** Fetch updated source and replace the loaded app's registry. */
++export async function reloadAppRuntime(): Promise<void> {
++	if (!loadedAppName) return
++	await fetchSources(loadedAppName)
++}
++
++async function fetchSources(appName: string): Promise<void> {
++	const files: AppFile[] = await appFilesResource.fetch({ app_name: appName })
++	loadedAppName = appName
++	const sources = Object.fromEntries(files.map(({ path, content }) => [path, content]))
++	registry = new AppModuleRegistry(sources)
++	clearAppStyles(new Set(Object.keys(sources)))
++}
++
++/** Clear the loaded app's source, registry and styles. */
++export function unloadAppRuntime(): void {
++	loadedAppName = null
++	registry = null
++	clearAppStyles()
++}
++
++/** Load router.js and return its config, if present. */
++export async function loadAppRouterConfig(): Promise<RouterConfig | undefined> {
++	const registry = getRegistry()
++	if (!registry.hasFile(ROUTER_FILE)) return undefined
++	const module = await registry.loadModule(ROUTER_FILE)
++	return module?.default || undefined
++}
++
++/** Load a page script at the path used by repository apps. Its default export is setup(). */
++export async function compilePageScript(page: {
++	page_title?: string
++	script?: string | null
++}): Promise<Record<string, any> | null> {
++	const script = page.script || ""
++	if (!script.trim()) return null
++	const stem = scrub(page.page_title || "page")
++	const path = `studio_page/${stem}/${stem}.js`
++	const registry = getRegistry()
++	await registry.addFile(path, script)
++	return registry.loadModule(path)
++}
++
++function getRegistry(): AppModuleRegistry {
++	if (!registry) throw new Error("No Studio app runtime is loaded.")
++	return registry
++}
+diff --git a/studio/frontend/src/browserRuntime/appRuntime.ts b/studio/frontend/src/browserRuntime/appRuntime.ts
+index cddcddb2bd..834be0ecc6 100644
+--- a/studio/frontend/src/browserRuntime/appRuntime.ts
++++ b/studio/frontend/src/browserRuntime/appRuntime.ts
+@@ -10,34 +10,34 @@ import type { RouterConfig } from "@/router/app_router"
+ 
+ let loaded = false
+ 
+-function compiledApp() {
++function appRegistry() {
+ 	loaded = true
+-	return import("@/browserRuntime/compiledApp")
++	return import("@/browserRuntime/appRegistry")
+ }
+ 
+ export async function loadAppRuntime(appName: string): Promise<void> {
+-	return (await compiledApp()).loadAppRuntime(appName)
++	return (await appRegistry()).loadAppRuntime(appName)
+ }
+ 
+ export async function reloadAppRuntime(): Promise<void> {
+ 	if (!loaded) return
+-	return (await compiledApp()).reloadAppRuntime()
++	return (await appRegistry()).reloadAppRuntime()
+ }
+ 
+ export async function unloadAppRuntime(): Promise<void> {
+ 	if (!loaded) return
+-	return (await compiledApp()).unloadAppRuntime()
++	return (await appRegistry()).unloadAppRuntime()
+ }
+ 
+ export async function loadAppRouterConfig(): Promise<RouterConfig | undefined> {
+-	return (await compiledApp()).loadAppRouterConfig()
++	return (await appRegistry()).loadAppRouterConfig()
+ }
+ 
+ export async function compilePageScript(page: {
+ 	page_title?: string
+ 	script?: string | null
+ }): Promise<Record<string, any> | null> {
+-	return (await compiledApp()).compilePageScript(page)
++	return (await appRegistry()).compilePageScript(page)
+ }
+ 
+ /** Return a page script's syntax error, or null if the module parses. */
+@@ -46,5 +46,5 @@ export async function checkAppScript(
+ 	filename = "page_script.js",
+ 	databaseApp = false,
+ ): Promise<string | null> {
+-	return (await compiledApp()).checkAppScript(source, filename, databaseApp)
++	return (await import("@/browserRuntime/compiler")).checkAppScript(source, filename, databaseApp)
+ }
+diff --git a/studio/frontend/src/browserRuntime/compiledApp.ts b/studio/frontend/src/browserRuntime/compiledApp.ts
+deleted file mode 100644
+index 4144a5e842..0000000000
+--- a/studio/frontend/src/browserRuntime/compiledApp.ts
++++ /dev/null
+@@ -1,96 +0,0 @@
+-/**
+- * Manage database source files and their module registry for the editor and default renderer.
+- *
+- * Fetch stored files together. Page scripts arrive with their page data and use the virtual
+- * path studio_page/<stem>/<stem>.js, so relative imports resolve as they do in a repository.
+- * Navigation reuses the loaded app's registry so shared module state survives between pages.
+- * Reloading source replaces that registry and its evaluated modules.
+- * appRuntime.ts loads this implementation on demand; app builds exclude it.
+- */
+-
+-import { createResource } from "frappe-ui"
+-import { parseModule, describeError } from "@/browserRuntime/compiler"
+-import { clearAppStyles } from "@/browserRuntime/appStyles"
+-import { AppModuleRegistry } from "@/browserRuntime/moduleRegistry"
+-import { scrub } from "@/utils/helpers"
+-import type { RouterConfig } from "@/router/app_router"
+-
+-interface AppFile {
+-	path: string
+-	content: string
+-}
+-
+-const appFilesResource = createResource({
+-	url: "frappe.studio.api.get_app_files",
+-	method: "GET",
+-	makeParams: ({ app_name }: { app_name: string }) => ({ app_name }),
+-})
+-
+-const ROUTER_FILE = "router.js"
+-
+-let loadedAppName: string | null = null
+-let registry: AppModuleRegistry | null = null
+-
+-/** Fetch source and create a registry, or reuse the registry already loaded for this app. */
+-export async function loadAppRuntime(appName: string): Promise<void> {
+-	if (loadedAppName === appName && registry) return
+-	await fetchSources(appName)
+-}
+-
+-/** Fetch updated source and replace the loaded app's registry. */
+-export async function reloadAppRuntime(): Promise<void> {
+-	if (!loadedAppName) return
+-	await fetchSources(loadedAppName)
+-}
+-
+-async function fetchSources(appName: string): Promise<void> {
+-	const files: AppFile[] = await appFilesResource.fetch({ app_name: appName })
+-	loadedAppName = appName
+-	const sources = Object.fromEntries(files.map(({ path, content }) => [path, content]))
+-	registry = new AppModuleRegistry(sources)
+-	clearAppStyles(new Set(Object.keys(sources)))
+-}
+-
+-/** Clear the loaded app's source, registry and styles. */
+-export function unloadAppRuntime(): void {
+-	loadedAppName = null
+-	registry = null
+-	clearAppStyles()
+-}
+-
+-/** Load router.js and return its config, if present. */
+-export async function loadAppRouterConfig(): Promise<RouterConfig | undefined> {
+-	const registry = getRegistry()
+-	if (!registry.hasFile(ROUTER_FILE)) return undefined
+-	const module = await registry.loadModule(ROUTER_FILE)
+-	return module?.default || undefined
+-}
+-
+-/** Load a page script at the path used by repository apps. Its default export is setup(). */
+-export async function compilePageScript(page: {
+-	page_title?: string
+-	script?: string | null
+-}): Promise<Record<string, any> | null> {
+-	const script = page.script || ""
+-	if (!script.trim()) return null
+-	const stem = scrub(page.page_title || "page")
+-	const path = `studio_page/${stem}/${stem}.js`
+-	const registry = getRegistry()
+-	await registry.addFile(path, script)
+-	return registry.loadModule(path)
+-}
+-
+-function getRegistry(): AppModuleRegistry {
+-	if (!registry) throw new Error("No Studio app runtime is loaded.")
+-	return registry
+-}
+-
+-/** Return a page script's syntax error, or null if the module parses. */
+-export async function checkAppScript(
+-	source: string,
+-	filename = "page_script.js",
+-	databaseApp = false,
+-): Promise<string | null> {
+-	const parsed = await parseModule(filename, source, databaseApp)
+-	return parsed.errors.length ? parsed.errors.map(describeError).join("\n") : null
+-}
+diff --git a/studio/frontend/src/browserRuntime/compiler.ts b/studio/frontend/src/browserRuntime/compiler.ts
+index 4a9293bb07..c28d5717bb 100644
+--- a/studio/frontend/src/browserRuntime/compiler.ts
++++ b/studio/frontend/src/browserRuntime/compiler.ts
+@@ -54,13 +54,6 @@ type SucraseOptions = import("sucrase").Options
+ export type BabelProgram = ReturnType<typeof import("vue/compiler-sfc").babelParse>["program"]
+ type ImportDeclaration = Extract<BabelProgram["body"][number], { type: "ImportDeclaration" }>
+ 
+-let compilerModules: Promise<[typeof import("vue/compiler-sfc"), typeof import("sucrase")]> | null = null
+-
+-function loadCompilers() {
+-	compilerModules ??= Promise.all([import("vue/compiler-sfc"), import("sucrase")])
+-	return compilerModules
+-}
+-
+ // Hold the latest compilation of each file, so a rebuild reuses the files that did not change.
+ // Keying by path replaces a superseded version instead of keeping it, and holds every file of an
+ // app however large it is.
+@@ -76,7 +69,7 @@ export function compileFile(filename: string, source: string): Promise<CompiledF
+ }
+ 
+ async function toCommonJS(filename: string, source: string): Promise<CompiledFile> {
+-	const [, sucrase] = await loadCompilers()
++	const sucrase = await import("sucrase")
+ 	try {
+ 		const code = sucrase.transform(source, { ...CJS_OPTIONS, filePath: filename }).code
+ 		return { code, errors: [] }
+@@ -97,7 +90,7 @@ export async function parseModule(
+ 	code: string,
+ 	databaseApp = false,
+ ): Promise<ParsedModule> {
+-	const [sfc] = await loadCompilers()
++	const sfc = await import("vue/compiler-sfc")
+ 	try {
+ 		const { program } = sfc.babelParse(code, {
+ 			sourceType: "module",
+@@ -127,6 +120,16 @@ export async function parseModule(
+ 	}
+ }
+ 
++/** Return a script's syntax error, or null if the module parses. */
++export async function checkAppScript(
++	source: string,
++	filename = "page_script.js",
++	databaseApp = false,
++): Promise<string | null> {
++	const parsed = await parseModule(filename, source, databaseApp)
++	return parsed.errors.length ? parsed.errors.map(describeError).join("\n") : null
++}
++
+ function nothingParsed(): ParsedModule {
+ 	return { imports: [], exports: { bindings: {}, starFrom: [] }, errors: [] }
+ }
+diff --git a/studio/frontend/src/browserRuntime/importableLibraries.js b/studio/frontend/src/browserRuntime/importableLibraries.js
+deleted file mode 100644
+index f31f57cbcc..0000000000
+--- a/studio/frontend/src/browserRuntime/importableLibraries.js
++++ /dev/null
+@@ -1,8 +0,0 @@
+-export const IMPORTABLE_MODULES = [
+-	"frappe-ui",
+-	"frappe-ui/charts",
+-	"frappe-ui/list",
+-	"pinia",
+-	"vue",
+-	"vue-router",
+-]
+diff --git a/studio/frontend/src/browserRuntime/importableModuleNames.js b/studio/frontend/src/browserRuntime/importableModuleNames.js
+new file mode 100644
+index 0000000000..f31f57cbcc
+--- /dev/null
++++ b/studio/frontend/src/browserRuntime/importableModuleNames.js
+@@ -0,0 +1,8 @@
++export const IMPORTABLE_MODULES = [
++	"frappe-ui",
++	"frappe-ui/charts",
++	"frappe-ui/list",
++	"pinia",
++	"vue",
++	"vue-router",
++]
+diff --git a/studio/frontend/src/browserRuntime/importableModules.ts b/studio/frontend/src/browserRuntime/importableModules.ts
+index 2f592ab034..e8e1abc368 100644
+--- a/studio/frontend/src/browserRuntime/importableModules.ts
++++ b/studio/frontend/src/browserRuntime/importableModules.ts
+@@ -15,7 +15,7 @@ import * as vueRouter from "vue-router"
+ import * as pinia from "pinia"
+ import * as frappeUI from "frappe-ui"
+ import * as frappeUIList from "frappe-ui/list"
+-import { IMPORTABLE_MODULES } from "./importableLibraries.js"
++import { IMPORTABLE_MODULES } from "./importableModuleNames.js"
+ 
+ const modules: Record<string, Record<string, any>> = {
+ 	vue,
+diff --git a/studio/frontend/src/browserRuntime/moduleContract.js b/studio/frontend/src/browserRuntime/moduleContract.js
+index 597d1764c0..944eefeb87 100644
+--- a/studio/frontend/src/browserRuntime/moduleContract.js
++++ b/studio/frontend/src/browserRuntime/moduleContract.js
+@@ -1,5 +1,5 @@
+ import { extractIdentifiers, walk, walkIdentifiers } from "vue/compiler-sfc"
+-import { IMPORTABLE_MODULES } from "./importableLibraries.js"
++import { IMPORTABLE_MODULES } from "./importableModuleNames.js"
+ 
+ const COMMONJS_NAMES = ["require", "module", "exports"]
+ 
+diff --git a/studio/frontend/vite/databaseAppImports.js b/studio/frontend/vite/databaseAppImports.js
+index 4184d2d568..e22892457b 100644
+--- a/studio/frontend/vite/databaseAppImports.js
++++ b/studio/frontend/vite/databaseAppImports.js
+@@ -1,7 +1,7 @@
+ import fs from "node:fs"
+ import path from "node:path"
+ import { babelParse } from "vue/compiler-sfc"
+-import { IMPORTABLE_MODULES } from "../src/browserRuntime/importableLibraries.js"
++import { IMPORTABLE_MODULES } from "../src/browserRuntime/importableModuleNames.js"
+ import { moduleSyntaxErrors } from "../src/browserRuntime/moduleContract.js"
+ 
+ const CSS_PREFIX = "\0studio-database-css:"

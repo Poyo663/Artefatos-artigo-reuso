@@ -1,0 +1,307 @@
+diff --git a/src/google/adk/flows/llm_flows/tools/_caller.py b/src/google/adk/flows/llm_flows/tools/_caller.py
+index 1a72802a..f8e8d89d 100644
+--- a/src/google/adk/flows/llm_flows/tools/_caller.py
++++ b/src/google/adk/flows/llm_flows/tools/_caller.py
+@@ -45,6 +45,7 @@ from ....events.event import Event
+ from ....live._active_streaming_tool import ActiveStreamingTool
+ from ....live.live_request_queue import LiveRequestQueue
+ from ....telemetry import _instrumentation
++from ....tools._confirmation_utils import apply_confirmation_gate
+ from ....tools.base_tool import BaseTool
+ from ....tools.function_tool import _use_sync_callable_runner
+ from ....tools.function_tool import FunctionTool
+@@ -728,51 +729,6 @@ async def _prepare_single(
+   )
+ 
+ 
+-async def _apply_confirmation_gate(
+-    tool: BaseTool,
+-    function_args: dict[str, Any],
+-    tool_context: ToolContext,
+-) -> dict[str, str] | None:
+-  """Answers a call whose tool is waiting on a human, instead of running it.
+-
+-  Args:
+-    tool: The tool the call names.
+-    function_args: The arguments the call carries.
+-    tool_context: The context the call will run in.
+-
+-  Returns:
+-    The response to answer the call with, or None if the call may proceed.
+-  """
+-  requires_confirmation = await tool.check_require_confirmation(
+-      function_args, tool_context
+-  )
+-  # Holding a call back from the model is restrictive, and the hook is declared
+-  # to answer with a bool, so anything other than True lets the call through.
+-  if requires_confirmation is not True:
+-    return None
+-
+-  confirmation = tool_context.tool_confirmation
+-  if confirmation is None:
+-    tool_context.request_confirmation(
+-        hint=(
+-            f'Please approve or reject the tool call {tool.name}() by'
+-            ' responding with a FunctionResponse with an expected'
+-            ' ToolConfirmation payload.'
+-        ),
+-    )
+-    # The pause is not a tool result for the model to summarize; without this
+-    # the flow re-invokes the model, which calls the tool again.
+-    tool_context.actions.skip_summarization = True
+-    return {
+-        'error': (
+-            'This tool call requires confirmation, please approve or reject.'
+-        )
+-    }
+-  if not confirmation.confirmed:
+-    return {'error': 'This tool call is rejected.'}
+-  return None
+-
+-
+ async def _execute_single_prepared_call(
+     invocation_context: InvocationContext,
+     prepared_call: _PreparedFunctionCall,
+@@ -866,11 +822,15 @@ async def _execute_single_prepared_call(
+     # that raises.
+     if function_response is None:
+       try:
+-        function_response = await _apply_confirmation_gate(
++        function_response = await apply_confirmation_gate(
+             tool, function_args, tool_context
+         )
+         if function_response is None:
+           function_response = await tool_runner()
++        elif tool_context.tool_confirmation is None:
++          # The pause is not a tool result for the model to summarize; without
++          # this the flow re-invokes the model, which calls the tool again.
++          tool_context.actions.skip_summarization = True
+       except Exception as tool_error:
+         error_response = await _tool_error_handler.run_on_tool_error_callbacks(
+             invocation_context=invocation_context,
+diff --git a/src/google/adk/tools/_confirmation_utils.py b/src/google/adk/tools/_confirmation_utils.py
+new file mode 100644
+index 00000000..c1f22aad
+--- /dev/null
++++ b/src/google/adk/tools/_confirmation_utils.py
+@@ -0,0 +1,72 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Helpers for asking the user to confirm a tool call."""
++
++from __future__ import annotations
++
++from typing import Any
++
++from .base_tool import BaseTool
++from .tool_context import ToolContext
++
++
++async def apply_confirmation_gate(
++    tool: BaseTool,
++    function_args: dict[str, Any],
++    tool_context: ToolContext,
++) -> dict[str, str] | None:
++  """Answers a call whose tool is waiting on a human, instead of running it.
++
++  A call that still needs confirmation records the request on
++  `tool_context.actions.requested_tool_confirmations`, the same way a tool
++  that calls `tool_context.request_confirmation()` itself does.
++
++  Args:
++    tool: The tool the call names.
++    function_args: The arguments the call carries.
++    tool_context: The context the call will run in.
++
++  Returns:
++    The response to answer the call with, or None if the call may proceed.
++
++  Raises:
++    ValueError: If `tool_context.function_call_id` is missing or empty when
++      requesting confirmation.
++  """
++  requires_confirmation = await tool.check_require_confirmation(
++      function_args, tool_context
++  )
++  # Holding a call back from the model is restrictive, and the hook is declared
++  # to answer with a bool, so anything other than True lets the call through.
++  if requires_confirmation is not True:
++    return None
++
++  confirmation = tool_context.tool_confirmation
++  if confirmation is None:
++    tool_context.request_confirmation(
++        hint=(
++            f'Please approve or reject the tool call {tool.name}() by'
++            ' responding with a FunctionResponse with an expected'
++            ' ToolConfirmation payload.'
++        ),
++    )
++    return {
++        'error': (
++            'This tool call requires confirmation, please approve or reject.'
++        )
++    }
++  if not confirmation.confirmed:
++    return {'error': 'This tool call is rejected.'}
++  return None
+diff --git a/tests/unittests/tools/test_confirmation_utils.py b/tests/unittests/tools/test_confirmation_utils.py
+new file mode 100644
+index 00000000..c06c4e6c
+--- /dev/null
++++ b/tests/unittests/tools/test_confirmation_utils.py
+@@ -0,0 +1,142 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for the shared tool confirmation gate.
++
++Verifies that the gate holds back a call that needs confirmation, records the
++confirmation request, and lets approved or unguarded calls through.
++"""
++
++from typing import Any
++from unittest.mock import MagicMock
++
++from google.adk.agents.invocation_context import InvocationContext
++from google.adk.sessions.session import Session
++from google.adk.tools._confirmation_utils import apply_confirmation_gate
++from google.adk.tools.base_tool import BaseTool
++from google.adk.tools.function_tool import FunctionTool
++from google.adk.tools.tool_confirmation import ToolConfirmation
++from google.adk.tools.tool_context import ToolContext
++
++_FUNCTION_CALL_ID = 'call-1'
++
++
++def _make_tool_context(
++    tool_confirmation: ToolConfirmation | None = None,
++) -> ToolContext:
++  invocation_context = MagicMock(spec=InvocationContext)
++  invocation_context._state_schema = None
++  invocation_context.session = MagicMock(spec=Session)
++  invocation_context.session.state = {}
++  return ToolContext(
++      invocation_context=invocation_context,
++      function_call_id=_FUNCTION_CALL_ID,
++      tool_confirmation=tool_confirmation,
++  )
++
++
++def _delete_file(path: str) -> dict[str, str]:
++  return {'deleted': path}
++
++
++async def test_tool_without_confirmation_proceeds():
++  """A tool that does not require confirmation is let through untouched."""
++  tool = FunctionTool(func=_delete_file)
++  tool_context = _make_tool_context()
++
++  response = await apply_confirmation_gate(tool, {'path': 'a'}, tool_context)
++
++  assert response is None
++  assert not tool_context.actions.requested_tool_confirmations
++  assert not tool_context.actions.skip_summarization
++
++
++async def test_unanswered_call_requests_confirmation():
++  """A call that needs confirmation is held back and records the request."""
++  tool = FunctionTool(func=_delete_file, require_confirmation=True)
++  tool_context = _make_tool_context()
++
++  response = await apply_confirmation_gate(tool, {'path': 'a'}, tool_context)
++
++  assert response == {
++      'error': 'This tool call requires confirmation, please approve or reject.'
++  }
++  requested = tool_context.actions.requested_tool_confirmations
++  assert list(requested) == [_FUNCTION_CALL_ID]
++  assert requested[_FUNCTION_CALL_ID].hint == (
++      'Please approve or reject the tool call _delete_file() by responding'
++      ' with a FunctionResponse with an expected ToolConfirmation payload.'
++  )
++  assert not tool_context.actions.skip_summarization
++
++
++async def test_confirmed_call_proceeds():
++  """An approved call is let through without a new request."""
++  tool = FunctionTool(func=_delete_file, require_confirmation=True)
++  tool_context = _make_tool_context(ToolConfirmation(confirmed=True))
++
++  response = await apply_confirmation_gate(tool, {'path': 'a'}, tool_context)
++
++  assert response is None
++  assert not tool_context.actions.requested_tool_confirmations
++
++
++async def test_rejected_call_is_answered_with_rejection():
++  """A rejected call is answered with the rejection error."""
++  tool = FunctionTool(func=_delete_file, require_confirmation=True)
++  tool_context = _make_tool_context(ToolConfirmation(confirmed=False))
++
++  response = await apply_confirmation_gate(tool, {'path': 'a'}, tool_context)
++
++  assert response == {'error': 'This tool call is rejected.'}
++  assert not tool_context.actions.requested_tool_confirmations
++
++
++async def test_confirmation_predicate_sees_call_args():
++  """The tool's confirmation predicate decides per call from its arguments."""
++  tool = FunctionTool(
++      func=_delete_file,
++      require_confirmation=lambda path: path.startswith('/prod'),
++  )
++
++  dev_response = await apply_confirmation_gate(
++      tool, {'path': '/dev/a'}, _make_tool_context()
++  )
++  prod_response = await apply_confirmation_gate(
++      tool, {'path': '/prod/a'}, _make_tool_context()
++  )
++
++  assert dev_response is None
++  assert prod_response == {
++      'error': 'This tool call requires confirmation, please approve or reject.'
++  }
++
++
++async def test_non_bool_confirmation_answer_proceeds():
++  """Only a True answer from check_require_confirmation holds the call."""
++
++  class _TruthyTool(BaseTool):
++
++    async def check_require_confirmation(
++        self, args: dict[str, Any], tool_context: ToolContext
++    ) -> Any:
++      return 'yes'
++
++  tool = _TruthyTool(name='truthy', description='Answers with a string.')
++  tool_context = _make_tool_context()
++
++  response = await apply_confirmation_gate(tool, {}, tool_context)
++
++  assert response is None
++  assert not tool_context.actions.requested_tool_confirmations

@@ -1,0 +1,539 @@
+diff --git a/src/google/adk/workflow/utils/_rehydration_utils.py b/src/google/adk/workflow/utils/_rehydration_utils.py
+index c80fb309..52c57672 100644
+--- a/src/google/adk/workflow/utils/_rehydration_utils.py
++++ b/src/google/adk/workflow/utils/_rehydration_utils.py
+@@ -86,13 +86,7 @@ class _ChildScanState:
+   """Responses keyed by interrupt id, for the ids in ``resolved_ids``."""
+ 
+   finished_after_resume: bool = False
+-  """Whether the child finished without asking again after its last answer.
+-
+-  A user response to one of the child's interrupts clears it, and the child's
+-  next direct event sets it unless that event raises an interrupt. It tells a
+-  child that reran with its answers and finished without output apart from one
+-  that has not rerun yet.
+-  """
++  """Whether the child emitted a direct completion event since its last answer (or start)."""
+ 
+ 
+ def _wrap_response(value: Any) -> dict[str, Any]:
+@@ -330,7 +324,7 @@ def _reconstruct_node_states(
+             scan_states[owner].resolved_responses[fr.id] = response_data
+             scan_states[owner].finished_after_resume = False
+ 
+-          if event.branch:
++          elif event.branch:
+             # Match the branch's run ids exactly. A substring test on the raw
+             # branch string resolves an interrupt whose id merely happens to be
+             # contained in another id.
+@@ -407,10 +401,11 @@ def _reconstruct_node_states(
+         child.transfer_to_agent = event.actions.transfer_to_agent
+ 
+       # The node's outcome is whatever its latest attempt recorded, so a
+-      # result clears the error left by an earlier failed attempt. A result
+-      # wins on the same event too: an LlmAgent node's output rides on the
+-      # response event, which carries an error code for any finish reason
+-      # other than STOP, and that node did produce a result.
++      # later non-error event or result clears the error left by an earlier
++      # failed attempt. A result wins on the same event too: an LlmAgent
++      # node's output rides on the response event, which carries an error
++      # code for any finish reason other than STOP, and that node did
++      # produce a result.
+       has_result = has_output or (
+           event.actions is not None
+           and (
+@@ -418,7 +413,7 @@ def _reconstruct_node_states(
+               or event.actions.transfer_to_agent is not None
+           )
+       )
+-      if has_result:
++      if has_result or (event.error_code is None and not event.partial):
+         child.error_code = None
+       elif event.error_code is not None:
+         child.error_code = event.error_code
+@@ -441,7 +436,13 @@ def _reconstruct_node_states(
+           schemas_by_id[interrupt_id] = schema_json
+ 
+     if is_direct:
+-      child.finished_after_resume = not interrupt_ids_to_process
++      child.finished_after_resume = (
++          not interrupt_ids_to_process
++          and child.error_code is None
++          and not event.partial
++          and not event.get_function_calls()
++          and not event.get_function_responses()
++      )
+ 
+   return scan_states
+ 
+diff --git a/src/google/adk/workflow/utils/_replay_interceptor.py b/src/google/adk/workflow/utils/_replay_interceptor.py
+index 2d8cceb6..08bc34ee 100644
+--- a/src/google/adk/workflow/utils/_replay_interceptor.py
++++ b/src/google/adk/workflow/utils/_replay_interceptor.py
+@@ -61,7 +61,6 @@ def check_interception(
+     current_run: DynamicNodeRun | None = None,
+ ) -> InterceptionResult:
+   """Determine if a node execution should be intercepted based on history."""
+-  from .._tool_node import _ToolNode  # pylint: disable=g-import-not-at-top
+   from .._workflow import Workflow  # pylint: disable=g-import-not-at-top
+ 
+   # Case 1: Same-turn completed or waiting interception (dynamic nodes only).
+@@ -128,18 +127,17 @@ def check_interception(
+   elif recovered.interrupt_ids:
+     # Case 5: Cross-turn all prior interrupts are resolved, but no output yet.
+     # Extract responses directly if the node does not support rerun; otherwise
+-    # rerun natively with resolved responses to produce output, unless a tool
+-    # node already reran with them.
++    # rerun natively with resolved responses to produce output, unless the node
++    # already reran with them and finished without output.
+     if not node.rerun_on_resume:
+       child_resume_inputs = recovered.resolved_responses
+       if len(child_resume_inputs) == 1:
+         output = list(child_resume_inputs.values())[0]
+       else:
+         output = dict(child_resume_inputs)
+-    elif isinstance(node, _ToolNode) and recovered.finished_after_resume:
+-      # The tool node reran with the user's answers and its tool returned
+-      # None. Fast-forward it, as in case 6, so the tool's side effects do
+-      # not run again.
++    elif recovered.finished_after_resume and not node.wait_for_output:
++      # The node already reran after its interrupts were resolved and finished
++      # with None output. Fast-forward it so its side effects do not run again.
+       should_run = False
+     else:
+       should_run = True
+@@ -147,18 +145,19 @@ def check_interception(
+ 
+   else:
+     # Case 6: Cross-turn no events, or events contain no output, route, or interrupts.
+-    if isinstance(node, _ToolNode):
+-      # A tool node emits a single terminal event (its output, an empty event
+-      # for a None result, a confirmation request, or an error), so recorded
+-      # history with none of the above means it returned None. Fast-forward
+-      # it whether it is static or scheduled dynamically, so the tool's side
+-      # effects do not run again on resume.
+-      should_run = False
+-    elif node.wait_for_output or node.rerun_on_resume:
+-      # Rerun wait_for_output nodes and rerun_on_resume nodes with no prior
+-      # output so they can guide nested children or resume execution.
++    if node.wait_for_output:
+       should_run = True
+       resume_inputs = recovered.resolved_responses
++    elif node.rerun_on_resume:
++      if recovered.finished_after_resume:
++        # The node already emitted a direct completion event in a prior turn and
++        # returned None. Fast-forward it so its side effects do not run again.
++        should_run = False
++      else:
++        # Rerun rerun_on_resume nodes that have not yet emitted a direct
++        # completion event so they can guide nested children or resume execution.
++        should_run = True
++        resume_inputs = recovered.resolved_responses
+     else:
+       # Allow fresh execution for crashed/timeout dynamic nodes;
+       # static nodes with no outcome (e.g. return None) should be fast-forwarded.
+diff --git a/tests/unittests/workflow/test_function_node.py b/tests/unittests/workflow/test_function_node.py
+index 270baf7b..1aa9ab6d 100644
+--- a/tests/unittests/workflow/test_function_node.py
++++ b/tests/unittests/workflow/test_function_node.py
+@@ -1564,6 +1564,100 @@ class TestAuthConfig:
+     )
+     assert node.rerun_on_resume is True
+ 
++  @pytest.mark.parametrize('resumable', [False, True])
++  @pytest.mark.asyncio
++  async def test_auth_function_node_returning_none_not_rerun_on_downstream_resume(
++      self,
++      request: pytest.FixtureRequest,
++      resumable: bool,
++  ):
++    """A FunctionNode with auth_config that returns None does not rerun when a downstream node resumes."""
++    from fastapi.openapi.models import APIKey
++    from fastapi.openapi.models import APIKeyIn
++    from google.adk.auth.auth_credential import AuthCredential
++    from google.adk.auth.auth_credential import AuthCredentialTypes
++    from google.adk.auth.auth_tool import AuthConfig
++    from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_CREDENTIAL_FUNCTION_CALL_NAME
++
++    from .workflow_testing_utils import find_function_call_event
++    from .workflow_testing_utils import get_auth_request_events
++
++    auth_config = AuthConfig(
++        auth_scheme=APIKey(**{'in': APIKeyIn.header, 'name': 'X-Api-Key'}),
++        raw_auth_credential=AuthCredential(
++            auth_type=AuthCredentialTypes.API_KEY,
++            api_key='placeholder',
++        ),
++        credential_key='fn_auth_key',
++    )
++    call_count = 0
++
++    def side_effect_fn(ctx: Context) -> None:
++      del ctx
++      nonlocal call_count
++      call_count += 1
++      return None
++
++    def review_node(node_input: Any):
++      del node_input
++      return RequestInput(interrupt_id='review', message='Please review')
++
++    auth_fn_node = FunctionNode(
++        func=side_effect_fn,
++        name='side_effect_fn',
++        auth_config=auth_config,
++        rerun_on_resume=True,
++    )
++    wf = Workflow(
++        name='auth_fn_no_output_wf',
++        edges=[
++            (START, auth_fn_node),
++            (auth_fn_node, review_node),
++        ],
++    )
++    app = App(
++        name=f'{request.function.__name__}_{resumable}',
++        root_agent=wf,
++        resumability_config=(
++            ResumabilityConfig(is_resumable=True) if resumable else None
++        ),
++    )
++    runner = testing_utils.InMemoryRunner(app=app)
++
++    # Turn 1: pauses for auth on auth_fn_node.
++    events1 = await runner.run_async(testing_utils.get_user_content('start'))
++    auth_events = get_auth_request_events(events1)
++    assert len(auth_events) == 1
++    fc = auth_events[0].content.parts[0].function_call
++    assert call_count == 0
++
++    # Turn 2: supply credential -> auth_fn_node runs once and returns None,
++    # then review_node pauses.
++    resume_auth_part = types.Part(
++        function_response=types.FunctionResponse(
++            id=fc.id,
++            name=REQUEST_CREDENTIAL_FUNCTION_CALL_NAME,
++            response={'result': 'my-secret-api-key'},
++        )
++    )
++    events2 = await runner.run_async(
++        new_message=testing_utils.UserContent(resume_auth_part),
++        invocation_id=auth_events[0].invocation_id,
++    )
++    assert call_count == 1
++    review_req = find_function_call_event(events2, 'adk_request_input')
++    assert review_req is not None
++
++    # Turn 3: answer review_node -> auth_fn_node must NOT run a second time.
++    review_id = get_request_input_interrupt_ids(review_req)[0]
++    await runner.run_async(
++        new_message=testing_utils.UserContent(
++            create_request_input_response(review_id, {'approved': True})
++        ),
++        invocation_id=review_req.invocation_id,
++    )
++    assert call_count == 1
++
+ 
+ # ---------------------------------------------------------------------------
+ # parameter_binding='node_input' tests
+diff --git a/tests/unittests/workflow/utils/test_rehydration_utils.py b/tests/unittests/workflow/utils/test_rehydration_utils.py
+index 500ba5e2..2f6baa6e 100644
+--- a/tests/unittests/workflow/utils/test_rehydration_utils.py
++++ b/tests/unittests/workflow/utils/test_rehydration_utils.py
+@@ -713,6 +713,186 @@ class TestScanNodeEvents:
+ 
+     assert results["task@1"].isolation_scope == "direct_scope"
+ 
++  def test_scan_function_call_and_response_do_not_set_finished_after_resume(
++      self,
++  ):
++    """Intermediate function_call / function_response events must not mark a node as finished."""
++    fc_event = Event(
++        node_info=NodeInfo(path="/wf@1/agent@1"),
++        content=types.Content(
++            role="model",
++            parts=[
++                types.Part(
++                    function_call=types.FunctionCall(
++                        id="fc-1", name="my_tool", args={}
++                    )
++                )
++            ],
++        ),
++        invocation_id="test_id",
++    )
++    fr_event = Event(
++        node_info=NodeInfo(path="/wf@1/agent@1"),
++        content=types.Content(
++            role="user",
++            parts=[
++                types.Part(
++                    function_response=types.FunctionResponse(
++                        id="fc-1", name="my_tool", response={"result": "ok"}
++                    )
++                )
++            ],
++        ),
++        invocation_id="test_id",
++    )
++
++    for ev in (fc_event, fr_event):
++      results = _reconstruct_node_states(
++          [ev], "/wf@1", invocation_id="test_id", group_by_direct_child=True
++      )
++      assert results["agent@1"].finished_after_resume is False
++
++  def test_scan_completion_events_set_finished_after_resume(self):
++    """Empty completion events, state-delta flush events, and end_of_agent events set finished_after_resume=True."""
++    from google.adk.events.event_actions import EventActions
++
++    empty_event = Event(
++        node_info=NodeInfo(path="/wf@1/node_a@1"),
++        invocation_id="test_id",
++    )
++    delta_event = Event(
++        node_info=NodeInfo(path="/wf@1/node_a@1"),
++        actions=EventActions(state_delta={"k": "v"}),
++        invocation_id="test_id",
++    )
++    end_agent_event = Event(
++        node_info=NodeInfo(path="/wf@1/node_a@1"),
++        actions=EventActions(agent_state={"step": 1}, end_of_agent=True),
++        invocation_id="test_id",
++    )
++
++    for ev in (empty_event, delta_event, end_agent_event):
++      results = _reconstruct_node_states(
++          [ev], "/wf@1", invocation_id="test_id", group_by_direct_child=True
++      )
++      assert results["node_a@1"].finished_after_resume is True
++
++  def test_scan_partial_and_error_events_do_not_set_finished_after_resume(self):
++    """Streaming partial chunks and failed events must not set finished_after_resume=True."""
++    partial_event = Event(
++        node_info=NodeInfo(path="/wf@1/agent@1"),
++        partial=True,
++        content=types.Content(role="model", parts=[types.Part(text="chunk")]),
++        invocation_id="test_id",
++    )
++    error_event = Event(
++        node_info=NodeInfo(path="/wf@1/agent@1"),
++        error_code="ValueError",
++        error_message="boom",
++        invocation_id="test_id",
++    )
++
++    for ev in (partial_event, error_event):
++      results = _reconstruct_node_states(
++          [ev], "/wf@1", invocation_id="test_id", group_by_direct_child=True
++      )
++      assert results["agent@1"].finished_after_resume is False
++
++  def test_scan_later_empty_completion_clears_error_code(self):
++    """A retry attempt that succeeds with None output clears the prior attempt's error_code, whereas a partial chunk does not."""
++    error_event = Event(
++        node_info=NodeInfo(path="/wf@1/tool_node@1"),
++        error_code="RuntimeError",
++        error_message="transient failure",
++        invocation_id="test_id",
++    )
++    partial_event = Event(
++        node_info=NodeInfo(path="/wf@1/tool_node@1"),
++        partial=True,
++        content=types.Content(role="model", parts=[types.Part(text="chunk")]),
++        invocation_id="test_id",
++    )
++    empty_completion = Event(
++        node_info=NodeInfo(path="/wf@1/tool_node@1"),
++        invocation_id="test_id",
++    )
++
++    partial_results = _reconstruct_node_states(
++        [error_event, partial_event],
++        "/wf@1",
++        invocation_id="test_id",
++        group_by_direct_child=True,
++    )
++    assert partial_results["tool_node@1"].error_code == "RuntimeError"
++    assert partial_results["tool_node@1"].finished_after_resume is False
++
++    results = _reconstruct_node_states(
++        [error_event, empty_completion],
++        "/wf@1",
++        invocation_id="test_id",
++        group_by_direct_child=True,
++    )
++
++    assert results["tool_node@1"].error_code is None
++    assert results["tool_node@1"].finished_after_resume is True
++
++  def test_scan_direct_interrupt_on_branch_does_not_clobber_branch_run_id_owner(
++      self,
++  ):
++    """A direct interrupt response on a branch must not overwrite another interrupt whose ID matches a branch run_id."""
++    event_int_a = Event(
++        node_info=NodeInfo(path="/wf@1/node_a@1"),
++        long_running_tool_ids={"int-1"},
++        invocation_id="test_id",
++    )
++    event_fr_a = Event(
++        author="user",
++        content=types.Content(
++            parts=[
++                types.Part(
++                    function_response=types.FunctionResponse(
++                        id="int-1",
++                        name="adk_request_input",
++                        response={"result": "answer-1"},
++                    )
++                )
++            ]
++        ),
++        invocation_id="test_id",
++    )
++    event_int_b = Event(
++        node_info=NodeInfo(path="/wf@1/node_b@1"),
++        long_running_tool_ids={"int-2"},
++        branch="wf@1.worker@int-1",
++        invocation_id="test_id",
++    )
++    event_fr_b = Event(
++        author="user",
++        branch="wf@1.worker@int-1",
++        content=types.Content(
++            parts=[
++                types.Part(
++                    function_response=types.FunctionResponse(
++                        id="int-2",
++                        name="adk_request_input",
++                        response={"result": "answer-2"},
++                    )
++                )
++            ]
++        ),
++        invocation_id="test_id",
++    )
++
++    results = _reconstruct_node_states(
++        [event_int_a, event_fr_a, event_int_b, event_fr_b],
++        "/wf@1",
++        invocation_id="test_id",
++        group_by_direct_child=True,
++    )
++
++    assert results["node_a@1"].resolved_responses == {"int-1": "answer-1"}
++    assert results["node_b@1"].resolved_responses == {"int-2": "answer-2"}
++
+ 
+ # --- is_terminal_event ---
+ #
+diff --git a/tests/unittests/workflow/utils/test_replay_interceptor.py b/tests/unittests/workflow/utils/test_replay_interceptor.py
+index 65a3f626..48269b0e 100644
+--- a/tests/unittests/workflow/utils/test_replay_interceptor.py
++++ b/tests/unittests/workflow/utils/test_replay_interceptor.py
+@@ -25,12 +25,10 @@ from google.adk.agents.context import Context
+ from google.adk.agents.invocation_context import InvocationContext
+ from google.adk.sessions.in_memory_session_service import InMemorySessionService
+ from google.adk.sessions.session import Session
+-from google.adk.tools.base_tool import BaseTool
+ from google.adk.workflow._base_node import BaseNode
+ from google.adk.workflow._dynamic_node_scheduler import DynamicNodeRun
+ from google.adk.workflow._node_state import NodeState
+ from google.adk.workflow._node_status import NodeStatus
+-from google.adk.workflow._tool_node import _ToolNode
+ from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+ from google.adk.workflow.utils._replay_interceptor import check_interception
+ from google.adk.workflow.utils._replay_interceptor import create_mock_context
+@@ -268,9 +266,14 @@ def test_cross_turn_all_resolved_rerun():
+   assert result.resume_inputs == {'fc-1': 'ans'}
+ 
+ 
+-def test_cross_turn_no_outcome_static_vs_dynamic_run():
++@pytest.mark.parametrize('finished_after_resume', [False, True])
++def test_cross_turn_no_outcome_static_vs_dynamic_run(
++    finished_after_resume: bool,
++):
+   """Case 6 fast-forwards static runs with no outcome but reruns dynamic runs."""
+-  recovered = _ChildScanState(run_id='1')
++  recovered = _ChildScanState(
++      run_id='1', finished_after_resume=finished_after_resume
++  )
+   node = BaseNode(name='node', rerun_on_resume=False, wait_for_output=False)
+ 
+   static_run = DynamicNodeRun(
+@@ -386,10 +389,11 @@ def test_create_mock_context_branch_override_does_not_touch_parent():
+ def test_cross_turn_tool_node_completed_without_output_fast_forwards(
+     is_dynamic: bool,
+ ):
+-  """A tool node that returned None in a prior turn is not rerun."""
+-  # Given a tool node whose prior turn recorded no output, route, or interrupt
+-  recovered = _ChildScanState(run_id='1')
+-  node = _ToolNode(tool=BaseTool(name='dummy', description='dummy'))
++  """A rerun_on_resume node that returned None in a prior turn is not rerun."""
++  # Given a node whose prior turn emitted a direct completion event with no
++  # output, route, or interrupt
++  recovered = _ChildScanState(run_id='1', finished_after_resume=True)
++  node = BaseNode(name='dummy', rerun_on_resume=True)
+   current_run = DynamicNodeRun(state=NodeState()) if is_dynamic else None
+ 
+   # When checked, as a static node or as one scheduled with ctx.run_node()
+@@ -411,9 +415,9 @@ def test_cross_turn_tool_node_completed_without_output_fast_forwards(
+ def test_cross_turn_tool_node_resolved_interrupts(
+     finished_after_resume: bool, expected_should_run: bool
+ ):
+-  """A tool node that already reran with its answers is not rerun again."""
+-  # Given a tool node whose confirmation was answered, and which either reran
+-  # and returned None or has not rerun yet
++  """A rerun_on_resume node that already reran with its answers is not rerun again."""
++  # Given a node whose interrupt was answered, and which either reran and
++  # returned None or has not rerun yet
+   recovered = _ChildScanState(
+       run_id='1',
+       interrupt_ids={'confirm'},
+@@ -421,7 +425,7 @@ def test_cross_turn_tool_node_resolved_interrupts(
+       resolved_responses={'confirm': {'confirmed': True}},
+       finished_after_resume=finished_after_resume,
+   )
+-  node = _ToolNode(tool=BaseTool(name='dummy', description='dummy'))
++  node = BaseNode(name='dummy', rerun_on_resume=True)
+ 
+   # When checked
+   result = check_interception(node=node, recovered=recovered)
+@@ -429,3 +433,36 @@ def test_cross_turn_tool_node_resolved_interrupts(
+   # Then it is fast-forwarded only if it already reran
+   assert result.should_run is expected_should_run
+   assert result.output is None
++
++
++def test_cross_turn_function_call_event_still_reruns_node():
++  """A rerun_on_resume node that crashed after a function_call event still reruns."""
++  from google.adk.events.event import Event
++  from google.adk.events.event import NodeInfo
++  from google.adk.workflow.utils._rehydration_utils import _reconstruct_node_states
++  from google.genai import types
++
++  fc_event = Event(
++      node_info=NodeInfo(path='/wf@1/agent@1'),
++      content=types.Content(
++          role='model',
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id='fc-1', name='my_tool', args={}
++                  )
++              )
++          ],
++      ),
++      invocation_id='inv-1',
++  )
++  states = _reconstruct_node_states(
++      [fc_event], '/wf@1', invocation_id='inv-1', group_by_direct_child=True
++  )
++  recovered = states['agent@1']
++  node = BaseNode(name='agent', rerun_on_resume=True)
++
++  result = check_interception(node=node, recovered=recovered)
++
++  assert result.should_run is True
++  assert result.output is None

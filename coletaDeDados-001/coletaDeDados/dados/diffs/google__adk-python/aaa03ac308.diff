@@ -1,0 +1,137 @@
+diff --git a/src/google/adk/a2a/executor/a2a_agent_executor_impl.py b/src/google/adk/a2a/executor/a2a_agent_executor_impl.py
+index 19b6ec87..21ec967c 100644
+--- a/src/google/adk/a2a/executor/a2a_agent_executor_impl.py
++++ b/src/google/adk/a2a/executor/a2a_agent_executor_impl.py
+@@ -38,6 +38,7 @@ from a2a.types import TextPart
+ from typing_extensions import override
+ 
+ from ...runners import Runner
++from ...sessions import base_session_service
+ from ...utils.context_utils import Aclosing
+ from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
+ from ..converters.from_adk_event import create_error_status_event
+@@ -287,6 +288,8 @@ class _A2aAgentExecutor(AgentExecutor):
+         app_name=runner.app_name,
+         user_id=user_id,
+         session_id=session_id,
++        # Checking existence doesn't require event history.
++        config=base_session_service.GetSessionConfig(num_recent_events=0),
+     )
+     if session is None:
+       session = await runner.session_service.create_session(
+diff --git a/src/google/adk/sessions/base_session_service.py b/src/google/adk/sessions/base_session_service.py
+index eb22a83b..af94bb9e 100644
+--- a/src/google/adk/sessions/base_session_service.py
++++ b/src/google/adk/sessions/base_session_service.py
+@@ -27,7 +27,16 @@ from .state import State
+ 
+ 
+ class GetSessionConfig(BaseModel):
+-  """The configuration of getting a session."""
++  """The configuration of getting a session.
++
++  Attributes:
++    num_recent_events: The limit of recent events to get for the session.
++      Optional: if None, the filter is not applied; if greater than 0, returns
++        at most given number of recent events; if 0, no events are returned.
++    after_timestamp: The earliest timestamp of events to get for the session.
++      Optional: if None, the filter is not applied; otherwise, returns events
++        with timestamp >= the given time.
++  """
+ 
+   num_recent_events: Optional[int] = None
+   after_timestamp: Optional[float] = None
+diff --git a/src/google/adk/sessions/in_memory_session_service.py b/src/google/adk/sessions/in_memory_session_service.py
+index ec749851..8b754453 100644
+--- a/src/google/adk/sessions/in_memory_session_service.py
++++ b/src/google/adk/sessions/in_memory_session_service.py
+@@ -178,10 +178,13 @@ class InMemorySessionService(BaseSessionService):
+     copied_session = copy.deepcopy(session)
+ 
+     if config:
+-      if config.num_recent_events:
+-        copied_session.events = copied_session.events[
+-            -config.num_recent_events :
+-        ]
++      if config.num_recent_events is not None:
++        if config.num_recent_events == 0:
++          copied_session.events = []
++        else:
++          copied_session.events = copied_session.events[
++              -config.num_recent_events :
++          ]
+       if config.after_timestamp:
+         i = len(copied_session.events) - 1
+         while i >= 0:
+diff --git a/src/google/adk/sessions/sqlite_session_service.py b/src/google/adk/sessions/sqlite_session_service.py
+index 3ad84e9d..427bc3e7 100644
+--- a/src/google/adk/sessions/sqlite_session_service.py
++++ b/src/google/adk/sessions/sqlite_session_service.py
+@@ -261,11 +261,14 @@ class SqliteSessionService(BaseSessionService):
+ 
+       query_parts.append("ORDER BY timestamp DESC")
+ 
+-      if config and config.num_recent_events:
++      if config and config.num_recent_events is not None:
+         query_parts.append("LIMIT ?")
+         params.append(config.num_recent_events)
+ 
+-      event_rows = await db.execute_fetchall(" ".join(query_parts), params)
++      if config and config.num_recent_events == 0:
++        event_rows = []
++      else:
++        event_rows = await db.execute_fetchall(" ".join(query_parts), params)
+       storage_events_data = [row["event_data"] for row in event_rows]
+ 
+       # Fetch states from storage
+diff --git a/src/google/adk/sessions/vertex_ai_session_service.py b/src/google/adk/sessions/vertex_ai_session_service.py
+index 7c2d6d68..cc77c2e3 100644
+--- a/src/google/adk/sessions/vertex_ai_session_service.py
++++ b/src/google/adk/sessions/vertex_ai_session_service.py
+@@ -172,13 +172,19 @@ class VertexAiSessionService(BaseSessionService):
+         }
+ 
+       try:
+-        get_session_response, events_iterator = await asyncio.gather(
+-            api_client.agent_engines.sessions.get(name=session_resource_name),
+-            api_client.agent_engines.sessions.events.list(
+-                name=session_resource_name,
+-                **list_events_kwargs,
+-            ),
+-        )
++        if config and config.num_recent_events == 0:
++          get_session_response = await api_client.agent_engines.sessions.get(
++              name=session_resource_name
++          )
++          events_iterator = []
++        else:
++          get_session_response, events_iterator = await asyncio.gather(
++              api_client.agent_engines.sessions.get(name=session_resource_name),
++              api_client.agent_engines.sessions.events.list(
++                  name=session_resource_name,
++                  **list_events_kwargs,
++              ),
++          )
+       except ClientError as e:
+         if e.code == 404:
+           logger.debug(
+diff --git a/tests/unittests/a2a/executor/test_a2a_agent_executor_impl.py b/tests/unittests/a2a/executor/test_a2a_agent_executor_impl.py
+index f10d56e5..940b79a0 100644
+--- a/tests/unittests/a2a/executor/test_a2a_agent_executor_impl.py
++++ b/tests/unittests/a2a/executor/test_a2a_agent_executor_impl.py
+@@ -36,6 +36,7 @@ from google.adk.events.event import Event
+ from google.adk.events.event_actions import EventActions
+ from google.adk.runners import RunConfig
+ from google.adk.runners import Runner
++from google.adk.sessions.base_session_service import GetSessionConfig
+ from google.genai.types import Content
+ import pytest
+ 
+@@ -659,6 +660,7 @@ class TestA2aAgentExecutor:
+         app_name=self.mock_runner.app_name,
+         user_id="test-user",
+         session_id="old-session-id",
++        config=GetSessionConfig(num_recent_events=0, after_timestamp=None),
+     )
+     self.mock_runner.session_service.create_session.assert_called_once_with(
+         app_name=self.mock_runner.app_name,

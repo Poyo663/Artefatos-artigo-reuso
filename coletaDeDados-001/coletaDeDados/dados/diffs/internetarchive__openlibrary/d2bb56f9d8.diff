@@ -1,0 +1,247 @@
+diff --git a/openlibrary/core/vendors.py b/openlibrary/core/vendors.py
+index 0000d9129..ed32e52e5 100644
+--- a/openlibrary/core/vendors.py
++++ b/openlibrary/core/vendors.py
+@@ -23,6 +23,7 @@ from openlibrary.catalog.add_book import load
+ from openlibrary.core import cache
+ from openlibrary.core import helpers as h
+ from openlibrary.utils import dateutil, uniq
++from openlibrary.utils.async_utils import async_bridge
+ from openlibrary.utils.isbn import (
+     isbn_10_to_isbn_13,
+     isbn_13_to_isbn_10,
+@@ -31,6 +32,10 @@ from openlibrary.utils.isbn import (
+ 
+ logger = logging.getLogger("openlibrary.vendors")
+ session = requests.Session()
++# Shared by the FastAPI event loop (get_betterworldbooks_metadata,
++# get_amazon_metadata_async) and the async_bridge background loop (the sync
++# get_amazon_metadata wrapper). Fine in production: web.py and FastAPI run in
++# separate processes, so each process uses it on a single event loop.
+ async_session = httpx.AsyncClient()
+ 
+ BETTERWORLDBOOKS_API_URL = "https://products.bwbcontent.com/service.aspx?IncludeAmazon=True&ItemId="
+@@ -585,31 +590,6 @@ class AmazonCreatorsAPI:
+         return book
+ 
+ 
+-def get_amazon_metadata(
+-    id_: str,
+-    id_type: Literal["asin", "isbn"] = "isbn",
+-    resources: Any = None,
+-    high_priority: bool = False,
+-    stage_import: bool = True,
+-) -> dict | None:
+-    """Main interface to Amazon LookupItem API. Will cache results.
+-
+-    :param str id_: The item id: isbn (10/13), or Amazon ASIN.
+-    :param str id_type: 'isbn' or 'asin'.
+-    :param bool high_priority: Priority in the import queue. High priority
+-           goes to the front of the queue.
+-    param bool stage_import: stage the id_ for import if not in the cache.
+-    :return: A single book item's metadata, or None.
+-    """
+-    return cached_get_amazon_metadata(
+-        id_,
+-        id_type=id_type,
+-        resources=resources,
+-        high_priority=high_priority,
+-        stage_import=stage_import,
+-    )
+-
+-
+ @cache.memoize(
+     engine="memcache",
+     key="get_amazon_metadata_async",
+@@ -622,97 +602,17 @@ async def get_amazon_metadata_async(
+     resources: Any = None,
+     high_priority: bool = False,
+     stage_import: bool = True,
+-) -> dict | None:
+-    """Async interface to the Amazon LookupItem API (non-blocking).
+-
+-    Same semantics as :func:`get_amazon_metadata`, but uses httpx so it never
+-    blocks the event loop. Results are cached in memcache for a week.
+-    Bare ``None`` results (e.g. a 503 throttle from the affiliate server) are
+-    not cached, so the next call retries — matching the sync path's
+-    "only the value None will cause re-cache" behaviour.
+-
+-    :param str id_: The item id: isbn (10/13), or Amazon ASIN.
+-    :param str id_type: 'isbn' or 'asin'.
+-    :param bool high_priority: Priority in the import queue. High priority
+-           goes to the front of the queue.
+-    param bool stage_import: stage the id_ for import if not in the cache.
+-    :return: A single book item's metadata, or None.
+-    """
+-    return await _get_amazon_metadata_async(
+-        id_,
+-        id_type=id_type,
+-        resources=resources,
+-        high_priority=high_priority,
+-        stage_import=stage_import,
+-    )
+-
+-
+-def _get_amazon_metadata(
+-    id_: str,
+-    id_type: Literal["asin", "isbn"] = "isbn",
+-    resources: Any = None,
+-    high_priority: bool = False,
+-    stage_import: bool = True,
+-    timeout: float = 10.0,
+ ) -> dict | None:
+     """Uses the Amazon Product Advertising API ItemLookup operation to locate a
+     specific book by identifier; either 'isbn' or 'asin'.
+     https://webservices.amazon.com/paapi5/documentation/get-items.html
+ 
+-    :param str id_: The item id: isbn (10/13), or Amazon ASIN.
+-    :param str id_type: 'isbn' or 'asin'.
+-    :param Any resources: Used for AWSE Commerce Service lookup
+-           See https://webservices.amazon.com/paapi5/documentation/get-items.html
+-    :param bool high_priority: Priority in the import queue. High priority
+-           goes to the front of the queue.
+-    param bool stage_import: stage the id_ for import if not in the cache.
+-    :return: A single book item's metadata, or None.
+-    """
+-    if not affiliate_server_url:
+-        return None
+-
+-    if id_type == "isbn":
+-        isbn = normalize_isbn(id_)
+-        if isbn is None:
+-            return None
+-        id_ = isbn
+-        if len(id_) == 13 and id_.startswith("978"):
+-            isbn = isbn_13_to_isbn_10(id_)
+-            if isbn is None:
+-                return None
+-            id_ = isbn
+-
+-    try:
+-        priority = "true" if high_priority else "false"
+-        stage = "true" if stage_import else "false"
+-        r = session.get(
+-            f"http://{affiliate_server_url}/isbn/{id_}?high_priority={priority}&stage_import={stage}",
+-            timeout=timeout,
+-        )
+-        r.raise_for_status()
+-        if data := r.json().get("hit"):
+-            return data
+-        else:
+-            return None
+-    except requests.exceptions.ConnectionError:
+-        logger.exception("Affiliate Server unreachable")
+-    except requests.exceptions.HTTPError:
+-        logger.exception(f"Affiliate Server: id {id_} not found")
+-    return None
+-
+-
+-async def _get_amazon_metadata_async(
+-    id_: str,
+-    id_type: Literal["asin", "isbn"] = "isbn",
+-    resources: Any = None,
+-    high_priority: bool = False,
+-    stage_import: bool = True,
+-) -> dict | None:
+-    """Async mirror of :func:`_get_amazon_metadata` using httpx (non-blocking).
+-
+-    Uses the same /isbn/ endpoint on the affiliate server and the same ISBN
+-    normalization, but makes the HTTP round-trip with the shared
+-    ``async_session`` httpx client so it never blocks the event loop.
++    Canonical async implementation: makes the HTTP round-trip to the affiliate
++    server with the shared httpx ``async_session`` so it never blocks the event
++    loop. Results are cached in memcache for a week; bare ``None`` results
++    (e.g. a 503 throttle from the affiliate server) are not cached, so the next
++    call retries — matching the historical "only the value None will cause
++    re-cache" behaviour.
+ 
+     :param str id_: The item id: isbn (10/13), or Amazon ASIN.
+     :param str id_type: 'isbn' or 'asin'.
+@@ -756,6 +656,15 @@ async def _get_amazon_metadata_async(
+     return None
+ 
+ 
++# Sync wrapper for backward compatibility (async_bridge pattern — see
++# openlibrary/core/lending.py). Sync and async callers share the same memcache
++# entries and the same underlying implementation. Note: unlike the old
++# memcache_memoize path (stale value served while a background thread refreshes
++# after expiry), cache.memoize hard-expires the entry, so the first call after a
++# week blocks on the affiliate-server round trip.
++get_amazon_metadata = async_bridge.wrap(get_amazon_metadata_async)
++
++
+ def stage_bookworm_metadata(identifier: str | None) -> dict | None:
+     """
+     `stage` metadata, if found. into `import_item` via BookWorm.
+@@ -859,29 +768,6 @@ def create_edition_from_amazon_metadata(id_: str, id_type: Literal["asin", "isbn
+     return None
+ 
+ 
+-def cached_get_amazon_metadata(*args, **kwargs):
+-    """If the cached data is `None`, it's likely a 503 throttling occurred on
+-    Amazon's side. Try again to fetch the value instead of using the
+-    cached value. It may 503 again, in which case the next access of
+-    this page will trigger another re-cache. If the Amazon API call
+-    succeeds but the book has no price data, then {"price": None} will
+-    be cached as to not trigger a re-cache (only the value `None`
+-    will cause re-cache)
+-    """
+-
+-    # fetch/compose a cache controller obj for
+-    # "upstream.code._get_amazon_metadata"
+-    memoized_get_amazon_metadata = cache.memcache_memoize(
+-        _get_amazon_metadata,
+-        "upstream.code._get_amazon_metadata",
+-        timeout=dateutil.WEEK_SECS,
+-    )
+-    # fetch cached value from this controller
+-    result = memoized_get_amazon_metadata(*args, **kwargs)
+-    # if no result, then recache / update this controller's cached value
+-    return result or memoized_get_amazon_metadata.update(*args, **kwargs)[0]
+-
+-
+ class BetterWorldBooksMetadata(TypedDict):
+     url: str
+     isbn: str
+diff --git a/openlibrary/tests/core/test_vendors.py b/openlibrary/tests/core/test_vendors.py
+index a8842ce91..8b7e7034a 100644
+--- a/openlibrary/tests/core/test_vendors.py
++++ b/openlibrary/tests/core/test_vendors.py
+@@ -254,8 +254,9 @@ def test_betterworldbooks_fmt():
+ 
+ def test_get_amazon_metadata() -> None:
+     """
+-    Mock a reply from the Amazon Products API so we can do a basic test for
+-    get_amazon_metadata() and cached_get_amazon_metadata().
++    Mock a reply from the Amazon affiliate server so we can do a basic test for
++    get_amazon_metadata(), the sync async_bridge wrapper around the canonical
++    get_amazon_metadata_async().
+     """
+ 
+     class MockResponse:
+@@ -303,8 +304,12 @@ def test_get_amazon_metadata() -> None:
+         "physical_format": "paperback",
+     }
+     isbn = "059035342X"
++
++    async def mock_async_get(*args, **kwargs):
++        return MockResponse()
++
+     with (
+-        patch("openlibrary.core.vendors.session.get", return_value=MockResponse()),
++        patch("openlibrary.core.vendors.async_session.get", new=mock_async_get),
+         patch("openlibrary.core.vendors.affiliate_server_url", new=True),
+     ):
+         got = get_amazon_metadata(id_=isbn, id_type="isbn")
+@@ -350,7 +355,10 @@ async def test_get_amazon_metadata_async() -> None:
+         },
+     }
+     expected = mock_response["hit"]
+-    isbn = "059035342X"
++    # Use the ISBN-13 form of the same book: the memoized cache key is built
++    # from the raw input, so this keeps this test's cache entry distinct from
++    # the sync test's ISBN-10 one (both entry points share one key scheme).
++    isbn = "9780590353427"
+     with (
+         patch("openlibrary.core.vendors.async_session.get", new=mock_async_get),
+         patch("openlibrary.core.vendors.affiliate_server_url", new=True),

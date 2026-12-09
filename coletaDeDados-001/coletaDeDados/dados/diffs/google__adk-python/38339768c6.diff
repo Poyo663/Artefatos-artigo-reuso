@@ -1,0 +1,677 @@
+diff --git a/src/google/adk/flows/llm_flows/_live_llm_flow.py b/src/google/adk/flows/llm_flows/_live_llm_flow.py
+index 77521578..ad0e4fe2 100644
+--- a/src/google/adk/flows/llm_flows/_live_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/_live_llm_flow.py
+@@ -17,7 +17,6 @@
+ from __future__ import annotations
+ 
+ import asyncio
+-import enum
+ import logging
+ from typing import AsyncGenerator
+ from typing import cast
+@@ -31,7 +30,14 @@ from websockets.exceptions import ConnectionClosedOK
+ from ...agents.invocation_context import InvocationContext
+ from ...events.event import Event
+ from ...events.event_actions import EventActions
+-from ...live.live_request_queue import LiveRequestQueue
++from ...live._flow_utils import _ReconnectMode as _ReconnectMode
++from ...live._flow_utils import _ReconnectSentinel as _ReconnectSentinel
++from ...live._flow_utils import DEFAULT_MAX_RECONNECT_ATTEMPTS
++from ...live._flow_utils import DEFAULT_TASK_COMPLETION_DELAY
++from ...live._flow_utils import DEFAULT_TRANSFER_AGENT_DELAY
++from ...live._flow_utils import handle_control_event_flush as handle_control_event_flush
++from ...live._flow_utils import require_live_request_queue as require_live_request_queue
++from ...live._flow_utils import stop_background_tool_tasks as stop_background_tool_tasks
+ from ...models.base_llm_connection import BaseLlmConnection
+ from ...models.google_llm import Gemini
+ from ...models.llm_request import LlmRequest
+@@ -53,103 +59,6 @@ if TYPE_CHECKING:
+ logger = logging.getLogger('google_adk.' + __name__)
+ 
+ 
+-class _ReconnectMode(enum.Enum):
+-  """The mode of reconnection for the live session."""
+-
+-  RESUME = 'resume'
+-  RESTART = 'restart'
+-
+-
+-class _ReconnectSentinel(Event):
+-  """Internal sentinel event to signal a silent reconnection request."""
+-
+-  mode: _ReconnectMode = _ReconnectMode.RESUME
+-
+-
+-def require_live_request_queue(
+-    invocation_context: InvocationContext,
+-) -> LiveRequestQueue:
+-  """Returns the request queue required by live model execution."""
+-  live_request_queue = invocation_context.live_request_queue
+-  if live_request_queue is None:
+-    raise ValueError('Live model execution requires a LiveRequestQueue.')
+-  return live_request_queue
+-
+-
+-async def stop_background_tool_tasks(
+-    flow: BaseLlmFlow, invocation_context: InvocationContext
+-) -> None:
+-  """Cancels the background tool tasks this live run started.
+-
+-  A live run starts two kinds of tools as bare asyncio tasks: streaming
+-  tools (``active_streaming_tools``) and non-blocking tools
+-  (``active_non_blocking_tool_tasks``). Nothing tied either to the lifetime
+-  of the run that started it — only an explicit ``stop_streaming`` call ever
+-  cancelled one — so a tool kept running after its agent was done, feeding
+-  function responses into a live request queue that by then belonged to
+-  another agent, or to nobody at all.
+-
+-  The tools stop when the run that started them ends, whether that is a
+-  handoff to another agent, ``task_completed``, the connection closing, or
+-  the caller walking away. Tying this to the agent run rather than to the
+-  whole invocation is what keeps a tool from reaching the model of the
+-  agent that comes after it.
+-
+-  Cancellation is best effort: a task that does not stop within
+-  ``_TOOL_SHUTDOWN_TIMEOUT_SECONDS`` is logged and left behind rather than
+-  stalling the handoff or the caller's teardown on it.
+-  """
+-  tasks = [
+-      active.task
+-      for active in (invocation_context.active_streaming_tools or {}).values()
+-      if active.task is not None
+-  ]
+-  tasks.extend(
+-      (invocation_context.active_non_blocking_tool_tasks or {}).values()
+-  )
+-  pending = [task for task in tasks if not task.done()]
+-  if not pending:
+-    return
+-
+-  from . import base_llm_flow
+-
+-  logger.debug('Stopping %d background tool task(s).', len(pending))
+-  for task in pending:
+-    task.cancel()
+-  stopped, still_running = await asyncio.wait(
+-      pending, timeout=base_llm_flow._TOOL_SHUTDOWN_TIMEOUT_SECONDS
+-  )
+-  for task in still_running:
+-    logger.warning(
+-        'Tool task %s ignored cancellation and outlives its agent.',
+-        task.get_name(),
+-    )
+-  for task in stopped:
+-    # A tool reports its own failures to the model, so an exception here is
+-    # unexpected. Retrieve it anyway: an unread one is reported by asyncio
+-    # itself, out of context, when the task is garbage collected.
+-    if not task.cancelled() and task.exception() is not None:
+-      logger.error(
+-          'Tool task %s failed.', task.get_name(), exc_info=task.exception()
+-      )
+-
+-  # Retire the registry entries: the run is over, so nothing it started is
+-  # current any more, whether or not the task honored the cancellation.
+-  # (``stop_streaming`` blanks an entry's fields and keeps the key, because
+-  # the model it answers to is still running and may ask again. Here nobody
+-  # is coming back for it.) Letting go of the streams is what matters most:
+-  # ``_send_to_model`` copies every live request into each registered
+-  # stream, so one left behind by a tool that no longer reads it grows for
+-  # as long as the session lasts, an entry per audio chunk the user speaks.
+-  if invocation_context.active_streaming_tools:
+-    invocation_context.active_streaming_tools.clear()
+-  # A non-blocking tool drops its own entry in its `finally`, so that one is
+-  # usually empty already; it has something to remove only when the task
+-  # never got there, because it ignored the cancellation or died first.
+-  if invocation_context.active_non_blocking_tool_tasks:
+-    invocation_context.active_non_blocking_tool_tasks.clear()
+-
+-
+ async def screen_live_user_content(
+     flow: BaseLlmFlow,
+     invocation_context: InvocationContext,
+@@ -461,49 +370,6 @@ async def receive_from_model(
+     await asyncio.sleep(0)
+ 
+ 
+-async def handle_control_event_flush(
+-    flow: BaseLlmFlow,
+-    invocation_context: InvocationContext,
+-    llm_response: LlmResponse,
+-) -> list[Event]:
+-  """Handle audio cache flushing based on control events.
+-
+-  Args:
+-    flow: The LLM flow instance.
+-    invocation_context: The invocation context containing audio caches.
+-    llm_response: The LLM response containing control event information.
+-
+-  Returns:
+-    A list of Event objects created from the flushed caches.
+-  """
+-  from . import base_llm_flow
+-
+-  audio_cache_manager = flow.audio_cache_manager
+-
+-  # Log cache statistics if enabled
+-  if base_llm_flow.DEFAULT_ENABLE_CACHE_STATISTICS:
+-    stats = audio_cache_manager.get_cache_stats(invocation_context)
+-    logger.debug('Audio cache stats: %s', stats)
+-
+-  if llm_response.interrupted:
+-    # user interrupts so the model will stop. we can flush model audio here
+-    return await audio_cache_manager.flush_caches(
+-        invocation_context,
+-        flush_user_audio=False,
+-        flush_model_audio=True,
+-    )
+-  elif llm_response.turn_complete:
+-    # turn completes so we can flush both user and model
+-    return await audio_cache_manager.flush_caches(
+-        invocation_context,
+-        flush_user_audio=True,
+-        flush_model_audio=True,
+-    )
+-  # TODO: Once generation_complete is surfaced on LlmResponse, we can flush
+-  # model audio here (flush_user_audio=False, flush_model_audio=True).
+-  return []
+-
+-
+ async def postprocess_live_flow(
+     flow: BaseLlmFlow,
+     invocation_context: InvocationContext,
+@@ -638,8 +504,6 @@ async def run_live_flow(
+   try:
+     from google.genai import errors
+ 
+-    from . import base_llm_flow
+-
+     llm_request = LlmRequest()
+     event_id = Event.new_id()
+ 
+@@ -826,9 +690,7 @@ async def run_live_flow(
+                   # 2. Function responses are not sent to the sub-agent after
+                   #    the transfer occurs.
+                   await flow._stop_background_tool_tasks(invocation_context)
+-                  await asyncio.sleep(
+-                      base_llm_flow.DEFAULT_TRANSFER_AGENT_DELAY
+-                  )
++                  await asyncio.sleep(DEFAULT_TRANSFER_AGENT_DELAY)
+                   # cancel the tasks that belongs to the closed connection.
+                   send_task.cancel()
+                   logger.debug('Closing live connection')
+@@ -865,9 +727,7 @@ async def run_live_flow(
+                     for function_response in event.get_function_responses()
+                 ):
+                   # this is used for sequential agent to signal the end of the agent.
+-                  await asyncio.sleep(
+-                      base_llm_flow.DEFAULT_TASK_COMPLETION_DELAY
+-                  )
++                  await asyncio.sleep(DEFAULT_TASK_COMPLETION_DELAY)
+                   # cancel the tasks that belongs to the closed connection.
+                   send_task.cancel()
+                   return
+@@ -910,7 +770,7 @@ async def run_live_flow(
+         if invocation_context.live_session_resumption_handle and (
+             not client_closed
+         ):
+-          if attempt > base_llm_flow.DEFAULT_MAX_RECONNECT_ATTEMPTS:
++          if attempt > DEFAULT_MAX_RECONNECT_ATTEMPTS:
+             logger.error('Max reconnection attempts reached (%s).', e)
+             raise
+           logger.info(
+@@ -940,7 +800,7 @@ async def run_live_flow(
+           if invocation_context.live_session_resumption_handle and (
+               not client_closed
+           ):
+-            if attempt > base_llm_flow.DEFAULT_MAX_RECONNECT_ATTEMPTS:
++            if attempt > DEFAULT_MAX_RECONNECT_ATTEMPTS:
+               logger.error('Max reconnection attempts reached (%s).', e)
+               raise
+             logger.info(
+diff --git a/src/google/adk/flows/llm_flows/base_llm_flow.py b/src/google/adk/flows/llm_flows/base_llm_flow.py
+index bf6cb4b3..a5db63a3 100644
+--- a/src/google/adk/flows/llm_flows/base_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/base_llm_flow.py
+@@ -32,6 +32,15 @@ from ...agents.base_agent import BaseAgent
+ from ...agents.invocation_context import InvocationContext
+ from ...events.event import Event
+ from ...live._audio_cache_manager import AudioCacheManager
++from ...live._flow_utils import _ReconnectMode as _ReconnectMode
++from ...live._flow_utils import _ReconnectSentinel as _ReconnectSentinel
++from ...live._flow_utils import _TOOL_SHUTDOWN_TIMEOUT_SECONDS as _TOOL_SHUTDOWN_TIMEOUT_SECONDS
++from ...live._flow_utils import DEFAULT_ENABLE_CACHE_STATISTICS as DEFAULT_ENABLE_CACHE_STATISTICS
++from ...live._flow_utils import DEFAULT_MAX_RECONNECT_ATTEMPTS as DEFAULT_MAX_RECONNECT_ATTEMPTS
++from ...live._flow_utils import DEFAULT_TASK_COMPLETION_DELAY as DEFAULT_TASK_COMPLETION_DELAY
++from ...live._flow_utils import DEFAULT_TRANSFER_AGENT_DELAY as DEFAULT_TRANSFER_AGENT_DELAY
++from ...live._flow_utils import handle_control_event_flush as _handle_control_event_flush_impl
++from ...live._flow_utils import stop_background_tool_tasks as _stop_background_tool_tasks_impl
+ from ...models.base_llm_connection import BaseLlmConnection
+ from ...models.llm_request import LlmRequest
+ from ...models.llm_response import LlmResponse
+@@ -75,10 +84,6 @@ _finalize_dynamic_instructions = (
+ )
+ 
+ 
+-_ReconnectMode = _live_llm_flow._ReconnectMode
+-_ReconnectSentinel = _live_llm_flow._ReconnectSentinel
+-
+-
+ if TYPE_CHECKING:
+   from ...models.base_llm import BaseLlm
+   from ._base_llm_processor import BaseLlmRequestProcessor
+@@ -90,22 +95,6 @@ _ADK_AGENT_NAME_LABEL_KEY = ADK_AGENT_NAME_LABEL_KEY
+ _NO_CONTENT_ERROR_CODE = NO_CONTENT_ERROR_CODE
+ _NO_CONTENT_ERROR_MESSAGE = NO_CONTENT_ERROR_MESSAGE
+ 
+-# Timing configuration
+-DEFAULT_TRANSFER_AGENT_DELAY = 1.0
+-DEFAULT_TASK_COMPLETION_DELAY = 1.0
+-
+-# How long a live run waits for a background tool task to honor cancellation
+-# before giving up on it. Matches the budget `stop_streaming` already gives a
+-# streaming tool it cancels.
+-_TOOL_SHUTDOWN_TIMEOUT_SECONDS = 1.0
+-
+-DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
+-
+-# Statistics configuration
+-DEFAULT_ENABLE_CACHE_STATISTICS = False
+-
+-_require_live_request_queue = _live_llm_flow.require_live_request_queue
+-
+ 
+ class BaseLlmFlow(ABC):
+   """A basic flow that calls the LLM in a loop until a final response is generated.
+@@ -321,7 +310,7 @@ class BaseLlmFlow(ABC):
+     ``_TOOL_SHUTDOWN_TIMEOUT_SECONDS`` is logged and left behind rather than
+     stalling the handoff or the caller's teardown on it.
+     """
+-    await _live_llm_flow.stop_background_tool_tasks(self, invocation_context)
++    await _stop_background_tool_tasks_impl(self, invocation_context)
+ 
+   async def _screen_live_user_content(
+       self,
+@@ -702,7 +691,7 @@ class BaseLlmFlow(ABC):
+     Returns:
+       A list of Event objects created from the flushed caches.
+     """
+-    return await _live_llm_flow.handle_control_event_flush(
++    return await _handle_control_event_flush_impl(
+         self, invocation_context, llm_response
+     )
+ 
+diff --git a/src/google/adk/live/_flow_utils.py b/src/google/adk/live/_flow_utils.py
+new file mode 100644
+index 00000000..7aab2e1e
+--- /dev/null
++++ b/src/google/adk/live/_flow_utils.py
+@@ -0,0 +1,182 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Live session utilities, reconnection state, and background task lifecycle."""
++
++from __future__ import annotations
++
++import asyncio
++import enum
++import logging
++from typing import TYPE_CHECKING
++
++from ..events.event import Event
++from .live_request_queue import LiveRequestQueue
++
++if TYPE_CHECKING:
++  from ..agents.invocation_context import InvocationContext
++  from ..flows.llm_flows.base_llm_flow import BaseLlmFlow
++  from ..models.llm_response import LlmResponse
++
++logger = logging.getLogger('google_adk.' + __name__)
++
++# Timing configuration
++DEFAULT_TRANSFER_AGENT_DELAY = 1.0
++DEFAULT_TASK_COMPLETION_DELAY = 1.0
++
++# How long a live run waits for a background tool task to honor cancellation
++# before giving up on it. Matches the budget `stop_streaming` already gives a
++# streaming tool it cancels.
++_TOOL_SHUTDOWN_TIMEOUT_SECONDS = 1.0
++
++DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
++
++# Statistics configuration
++DEFAULT_ENABLE_CACHE_STATISTICS = False
++
++
++class _ReconnectMode(enum.Enum):
++  """The mode of reconnection for the live session."""
++
++  RESUME = 'resume'
++  RESTART = 'restart'
++
++
++class _ReconnectSentinel(Event):
++  """Internal sentinel event to signal a silent reconnection request."""
++
++  mode: _ReconnectMode = _ReconnectMode.RESUME
++
++
++def require_live_request_queue(
++    invocation_context: InvocationContext,
++) -> LiveRequestQueue:
++  """Returns the request queue required by live model execution."""
++  live_request_queue = invocation_context.live_request_queue
++  if live_request_queue is None:
++    raise ValueError('Live model execution requires a LiveRequestQueue.')
++  return live_request_queue
++
++
++async def stop_background_tool_tasks(
++    flow: BaseLlmFlow, invocation_context: InvocationContext
++) -> None:
++  """Cancels the background tool tasks this live run started.
++
++  A live run starts two kinds of tools as bare asyncio tasks: streaming
++  tools (``active_streaming_tools``) and non-blocking tools
++  (``active_non_blocking_tool_tasks``). Nothing tied either to the lifetime
++  of the run that started it — only an explicit ``stop_streaming`` call ever
++  cancelled one — so a tool kept running after its agent was done, feeding
++  function responses into a live request queue that by then belonged to
++  another agent, or to nobody at all.
++
++  The tools stop when the run that started them ends, whether that is a
++  handoff to another agent, ``task_completed``, the connection closing, or
++  the caller walking away. Tying this to the agent run rather than to the
++  whole invocation is what keeps a tool from reaching the model of the
++  agent that comes after it.
++
++  Cancellation is best effort: a task that does not stop within
++  ``_TOOL_SHUTDOWN_TIMEOUT_SECONDS`` is logged and left behind rather than
++  stalling the handoff or the caller's teardown on it.
++  """
++  del flow
++  tasks = [
++      active.task
++      for active in (invocation_context.active_streaming_tools or {}).values()
++      if active.task is not None
++  ]
++  tasks.extend(
++      (invocation_context.active_non_blocking_tool_tasks or {}).values()
++  )
++  pending = [task for task in tasks if not task.done()]
++  if not pending:
++    return
++
++  timeout = _TOOL_SHUTDOWN_TIMEOUT_SECONDS
++  logger.debug('Stopping %d background tool task(s).', len(pending))
++  for task in pending:
++    task.cancel()
++  stopped, still_running = await asyncio.wait(pending, timeout=timeout)
++  for task in still_running:
++    logger.warning(
++        'Tool task %s ignored cancellation and outlives its agent.',
++        task.get_name(),
++    )
++  for task in stopped:
++    # A tool reports its own failures to the model, so an exception here is
++    # unexpected. Retrieve it anyway: an unread one is reported by asyncio
++    # itself, out of context, when the task is garbage collected.
++    if not task.cancelled() and task.exception() is not None:
++      logger.error(
++          'Tool task %s failed.', task.get_name(), exc_info=task.exception()
++      )
++
++  # Retire the registry entries: the run is over, so nothing it started is
++  # current any more, whether or not the task honored the cancellation.
++  # (``stop_streaming`` blanks an entry's fields and keeps the key, because
++  # the model it answers to is still running and may ask again. Here nobody
++  # is coming back for it.) Letting go of the streams is what matters most:
++  # ``_send_to_model`` copies every live request into each registered
++  # stream, so one left behind by a tool that no longer reads it grows for
++  # as long as the session lasts, an entry per audio chunk the user speaks.
++  if invocation_context.active_streaming_tools:
++    invocation_context.active_streaming_tools.clear()
++  # A non-blocking tool drops its own entry in its `finally`, so that one is
++  # usually empty already; it has something to remove only when the task
++  # never got there, because it ignored the cancellation or died first.
++  if invocation_context.active_non_blocking_tool_tasks:
++    invocation_context.active_non_blocking_tool_tasks.clear()
++
++
++async def handle_control_event_flush(
++    flow: BaseLlmFlow,
++    invocation_context: InvocationContext,
++    llm_response: LlmResponse,
++) -> list[Event]:
++  """Handle audio cache flushing based on control events.
++
++  Args:
++    flow: The LLM flow instance.
++    invocation_context: The invocation context containing audio caches.
++    llm_response: The LLM response containing control event information.
++
++  Returns:
++    A list of Event objects created from the flushed caches.
++  """
++  audio_cache_manager = flow.audio_cache_manager
++
++  # Log cache statistics if enabled
++  if DEFAULT_ENABLE_CACHE_STATISTICS:
++    stats = audio_cache_manager.get_cache_stats(invocation_context)
++    logger.debug('Audio cache stats: %s', stats)
++
++  if llm_response.interrupted:
++    # user interrupts so the model will stop. we can flush model audio here
++    return await audio_cache_manager.flush_caches(
++        invocation_context,
++        flush_user_audio=False,
++        flush_model_audio=True,
++    )
++  elif llm_response.turn_complete:
++    # turn completes so we can flush both user and model
++    return await audio_cache_manager.flush_caches(
++        invocation_context,
++        flush_user_audio=True,
++        flush_model_audio=True,
++    )
++  # TODO: Once generation_complete is surfaced on LlmResponse, we can flush
++  # model audio here (flush_user_audio=False, flush_model_audio=True).
++  return []
+diff --git a/tests/unittests/flows/llm_flows/test_base_llm_flow.py b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+index f7f17dba..59790b8b 100644
+--- a/tests/unittests/flows/llm_flows/test_base_llm_flow.py
++++ b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+@@ -1938,7 +1938,7 @@ async def test_run_live_transfer_is_independent_of_response_order(
+   with (
+       mock.patch('google.adk.models.google_llm.Gemini.connect') as mock_connect,
+       mock.patch(
+-          'google.adk.flows.llm_flows.base_llm_flow.DEFAULT_TRANSFER_AGENT_DELAY',
++          'google.adk.flows.llm_flows._live_llm_flow.DEFAULT_TRANSFER_AGENT_DELAY',
+           0,
+       ),
+   ):
+@@ -2032,7 +2032,7 @@ async def test_run_live_task_completion_is_independent_of_response_order(
+   with (
+       mock.patch('google.adk.models.google_llm.Gemini.connect') as mock_connect,
+       mock.patch(
+-          'google.adk.flows.llm_flows.base_llm_flow.DEFAULT_TASK_COMPLETION_DELAY',
++          'google.adk.flows.llm_flows._live_llm_flow.DEFAULT_TASK_COMPLETION_DELAY',
+           0,
+       ),
+   ):
+diff --git a/tests/unittests/flows/llm_flows/test_live_llm_flow.py b/tests/unittests/flows/llm_flows/test_live_llm_flow.py
+index dfede9a1..824684c7 100644
+--- a/tests/unittests/flows/llm_flows/test_live_llm_flow.py
++++ b/tests/unittests/flows/llm_flows/test_live_llm_flow.py
+@@ -277,9 +277,9 @@ async def test_base_llm_flow_forwarding_shims():
+   assert events[0].live_session_resumption_update == update
+ 
+ 
+-async def test_stop_background_tool_tasks_uses_base_llm_flow_timeout():
+-  """stop_background_tool_tasks uses _TOOL_SHUTDOWN_TIMEOUT_SECONDS from base_llm_flow."""
+-  from google.adk.flows.llm_flows import base_llm_flow
++async def test_stop_background_tool_tasks_uses_timeout():
++  """stop_background_tool_tasks uses _TOOL_SHUTDOWN_TIMEOUT_SECONDS."""
++  from google.adk.live import _flow_utils
+ 
+   flow = _TestBaseLlmFlow()
+   context = _create_test_context()
+@@ -291,7 +291,7 @@ async def test_stop_background_tool_tasks_uses_base_llm_flow_timeout():
+   context.active_non_blocking_tool_tasks = {'t': task}
+ 
+   with (
+-      mock.patch.object(base_llm_flow, '_TOOL_SHUTDOWN_TIMEOUT_SECONDS', 0.01),
++      mock.patch.object(_flow_utils, '_TOOL_SHUTDOWN_TIMEOUT_SECONDS', 0.01),
+       mock.patch('asyncio.wait', wraps=asyncio.wait) as mock_wait,
+   ):
+     await _live_llm_flow.stop_background_tool_tasks(flow, context)
+@@ -299,16 +299,16 @@ async def test_stop_background_tool_tasks_uses_base_llm_flow_timeout():
+   assert mock_wait.call_args.kwargs['timeout'] == 0.01
+ 
+ 
+-async def test_handle_control_event_flush_logs_stats_when_enabled_on_base_llm_flow():
+-  """handle_control_event_flush queries DEFAULT_ENABLE_CACHE_STATISTICS on base_llm_flow."""
+-  from google.adk.flows.llm_flows import base_llm_flow
++async def test_handle_control_event_flush_logs_stats_when_enabled():
++  """handle_control_event_flush queries DEFAULT_ENABLE_CACHE_STATISTICS."""
++  from google.adk.live import _flow_utils
+ 
+   flow = _TestBaseLlmFlow()
+   context = _create_test_context()
+   response = LlmResponse(turn_complete=True)
+ 
+   with (
+-      mock.patch.object(base_llm_flow, 'DEFAULT_ENABLE_CACHE_STATISTICS', True),
++      mock.patch.object(_flow_utils, 'DEFAULT_ENABLE_CACHE_STATISTICS', True),
+       mock.patch.object(
+           flow.audio_cache_manager, 'get_cache_stats'
+       ) as mock_get_stats,
+diff --git a/tests/unittests/live/test_flow_utils.py b/tests/unittests/live/test_flow_utils.py
+new file mode 100644
+index 00000000..13957da6
+--- /dev/null
++++ b/tests/unittests/live/test_flow_utils.py
+@@ -0,0 +1,90 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for google.adk.live._flow_utils."""
++
++from __future__ import annotations
++
++from unittest import mock
++
++from google.adk.events.event import Event
++from google.adk.live._flow_utils import handle_control_event_flush
++from google.adk.live._flow_utils import require_live_request_queue
++from google.adk.live.live_request_queue import LiveRequestQueue
++from google.adk.models.llm_response import LlmResponse
++import pytest
++
++
++def test_require_live_request_queue_returns_queue():
++  """Returns the active LiveRequestQueue when present on the context."""
++  queue = LiveRequestQueue()
++  invocation_context = mock.Mock(live_request_queue=queue)
++
++  result = require_live_request_queue(invocation_context)
++
++  assert result is queue
++
++
++def test_require_live_request_queue_raises_when_missing():
++  """Raises ValueError when the context has no LiveRequestQueue."""
++  invocation_context = mock.Mock(live_request_queue=None)
++
++  with pytest.raises(ValueError, match='LiveRequestQueue'):
++    require_live_request_queue(invocation_context)
++
++
++async def test_handle_control_event_flush_flushes_model_audio_on_interrupt():
++  """Flushes only model audio when the response indicates an interruption."""
++  flushed_event = Event(author='model')
++  audio_cache_manager = mock.Mock()
++  audio_cache_manager.flush_caches = mock.AsyncMock(
++      return_value=[flushed_event]
++  )
++  flow = mock.Mock(audio_cache_manager=audio_cache_manager)
++  invocation_context = mock.Mock()
++  llm_response = LlmResponse(interrupted=True)
++
++  events = await handle_control_event_flush(
++      flow, invocation_context, llm_response
++  )
++
++  assert events == [flushed_event]
++  audio_cache_manager.flush_caches.assert_awaited_once_with(
++      invocation_context,
++      flush_user_audio=False,
++      flush_model_audio=True,
++  )
++
++
++async def test_handle_control_event_flush_flushes_both_on_turn_complete():
++  """Flushes both user and model audio when the turn completes."""
++  flushed_event = Event(author='model')
++  audio_cache_manager = mock.Mock()
++  audio_cache_manager.flush_caches = mock.AsyncMock(
++      return_value=[flushed_event]
++  )
++  flow = mock.Mock(audio_cache_manager=audio_cache_manager)
++  invocation_context = mock.Mock()
++  llm_response = LlmResponse(turn_complete=True)
++
++  events = await handle_control_event_flush(
++      flow, invocation_context, llm_response
++  )
++
++  assert events == [flushed_event]
++  audio_cache_manager.flush_caches.assert_awaited_once_with(
++      invocation_context,
++      flush_user_audio=True,
++      flush_model_audio=True,
++  )
+diff --git a/tests/unittests/streaming/test_live_tool_shutdown.py b/tests/unittests/streaming/test_live_tool_shutdown.py
+index 11b4e0fb..b9505b63 100644
+--- a/tests/unittests/streaming/test_live_tool_shutdown.py
++++ b/tests/unittests/streaming/test_live_tool_shutdown.py
+@@ -36,6 +36,7 @@ from google.adk.agents.run_config import RunConfig
+ from google.adk.events.event import Event
+ from google.adk.flows.llm_flows import base_llm_flow
+ from google.adk.flows.llm_flows.single_flow import SingleFlow
++from google.adk.live import _flow_utils
+ from google.adk.live import LiveRequestQueue
+ from google.adk.live._active_streaming_tool import ActiveStreamingTool
+ from google.adk.models.llm_response import LlmResponse
+@@ -135,7 +136,7 @@ async def test_teardown_empties_both_registries(
+   Tools that stop on request retire themselves, so this uses two that refuse
+   to: what is left behind is exactly what teardown has to sweep up.
+   """
+-  monkeypatch.setattr(base_llm_flow, '_TOOL_SHUTDOWN_TIMEOUT_SECONDS', 0.05)
++  monkeypatch.setattr(_flow_utils, '_TOOL_SHUTDOWN_TIMEOUT_SECONDS', 0.05)
+ 
+   def refuses_to_stop() -> Any:
+     """Ignores the first cancellation; honors the second, so this test ends."""

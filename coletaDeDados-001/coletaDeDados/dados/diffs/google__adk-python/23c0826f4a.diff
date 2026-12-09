@@ -1,0 +1,1916 @@
+diff --git a/src/google/adk/telemetry/_experimental_semconv.py b/src/google/adk/telemetry/_experimental_semconv.py
+index 47626893..ee277c20 100644
+--- a/src/google/adk/telemetry/_experimental_semconv.py
++++ b/src/google/adk/telemetry/_experimental_semconv.py
+@@ -13,16 +13,32 @@
+ # limitations under the License.
+ 
+ 
+-"""Provides instrumentation for experimental semantic convention https://github.com/open-telemetry/semantic-conventions/blob/v1.39.0/docs/gen-ai/gen-ai-events.md."""
++"""Provides instrumentation for experimental semantic convention https://github.com/open-telemetry/semantic-conventions/blob/v1.39.0/docs/gen-ai/gen-ai-events.md.
++
++The module is organized into clearly separated sections:
++
++  * Section A — Constants & TypedDicts: stable shapes for the data emitted via
++    OTel attributes / log records.
++  * Section B — Protocols: structural typing for duck-typed inputs (genai/MCP
++    objects exposing ``model_dump`` / ``to_dict``).
++  * Section C — Pure builders: side-effect-free conversion of ADK / genai /
++    MCP objects into the TypedDict shapes from Section A. None of these
++    functions mutate caller-supplied state.
++  * Section D — Public attribute setters: thin orchestrators that call the
++    builders and write the resulting attributes into caller-supplied mutable
++    mappings, and the public log-emission entry point.
++"""
+ 
+ from __future__ import annotations
+ 
+ from collections.abc import Mapping
+ from collections.abc import MutableMapping
++from collections.abc import Sequence
+ import json
+ import sys
+-from typing import Any
+ from typing import Literal
++from typing import Protocol
++from typing import runtime_checkable
+ from typing import TYPE_CHECKING
+ from typing import TypedDict
+ 
+@@ -30,41 +46,41 @@ from google.adk.telemetry._token_usage import TokenUsage
+ from google.genai import types
+ from google.genai.models import t as transformers
+ from opentelemetry._logs import Logger
+-
+-if TYPE_CHECKING:
+-  from mcp import Tool as McpTool
+ from opentelemetry._logs import LogRecord
+ from opentelemetry.trace import Span
+ from opentelemetry.util.types import AttributeValue
+ 
+ if TYPE_CHECKING:
++  from mcp import ClientSession as McpClientSession  # noqa: F401
++  from mcp import Tool as McpTool
++
+   from ..models.llm_request import LlmRequest
+   from ..models.llm_response import LlmResponse
+ 
++from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_INPUT_MESSAGES
++from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OUTPUT_MESSAGES
+ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_FINISH_REASONS
+-
+-# Use the import symbol once the minimum OpenTelemetry SDK version is updated to 1.37.0
+-# from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_INPUT_MESSAGES
+-# from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OUTPUT_MESSAGES
+-# from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_SYSTEM_INSTRUCTIONS
+-GEN_AI_INPUT_MESSAGES = 'gen_ai.input.messages'
+-GEN_AI_OUTPUT_MESSAGES = 'gen_ai.output.messages'
+-GEN_AI_SYSTEM_INSTRUCTIONS = 'gen_ai.system_instructions'
++from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_SYSTEM_INSTRUCTIONS
++from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_TOOL_DEFINITIONS
+ 
+ from .context import TelemetryConfig
+ 
+-# Use the import symbol once the minimum OpenTelemetry SDK version is updated to 1.39.0
+-# from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_TOOL_DEFINITIONS
+-GEN_AI_TOOL_DEFINITIONS = 'gen_ai.tool.definitions'
+-
+ # Use the import symbol once the minimum OpenTelemetry SDK version is updated to 1.40.0
+ # from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS
+ GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS = 'gen_ai.usage.cache_read.input_tokens'
+ 
++# ---------------------------------------------------------------------------
++# Section A — Constants & TypedDicts
++# ---------------------------------------------------------------------------
++
++OTEL_SEMCONV_STABILITY_OPT_IN = 'OTEL_SEMCONV_STABILITY_OPT_IN'
++
+ GEN_AI_USAGE_REASONING_OUTPUT_TOKENS = 'gen_ai.usage.reasoning.output_tokens'
+ 
+ FUNCTION_TOOL_DEFINITION_TYPE = 'function'
+ 
++COMPLETION_DETAILS_EVENT_NAME = 'gen_ai.client.inference.operation.details'
++
+ 
+ class Text(TypedDict):
+   content: str
+@@ -86,13 +102,13 @@ class FileData(TypedDict):
+ class ToolCall(TypedDict):
+   id: str | None
+   name: str
+-  arguments: Any
++  arguments: Mapping[str, object] | None
+   type: Literal['tool_call']
+ 
+ 
+ class ToolCallResponse(TypedDict):
+   id: str | None
+-  response: Any
++  response: Mapping[str, object] | None
+   type: Literal['tool_call_response']
+ 
+ 
+@@ -113,7 +129,7 @@ class OutputMessage(TypedDict):
+ class FunctionToolDefinition(TypedDict):
+   name: str
+   description: str | None
+-  parameters: Any
++  parameters: Mapping[str, object] | None
+   type: Literal['function']
+ 
+ 
+@@ -125,17 +141,44 @@ class GenericToolDefinition(TypedDict):
+ ToolDefinition = FunctionToolDefinition | GenericToolDefinition
+ 
+ 
+-def _safe_json_serialize_no_whitespaces(obj) -> str:
++# ---------------------------------------------------------------------------
++# Section B — Protocols (structural typing for duck-typed inputs)
++# ---------------------------------------------------------------------------
++
++
++@runtime_checkable
++class _SupportsModelDump(Protocol):
++  """Protocol matching pydantic-style objects that expose ``model_dump``."""
++
++  def model_dump(  # noqa: D401 - protocol method
++      self, *, exclude_none: bool = ...
++  ) -> dict[str, object]:
++    ...
++
++
++@runtime_checkable
++class _SupportsToDict(Protocol):
++  """Protocol for objects that can convert themselves to plain ``dict``."""
++
++  def to_dict(self) -> dict[str, object]:
++    ...
++
++
++# ---------------------------------------------------------------------------
++# Section C — Pure builders (no side effects on caller-supplied state)
++# ---------------------------------------------------------------------------
++
++
++def _safe_json_serialize_no_whitespaces(obj: object) -> str:
+   """Convert any Python object to a JSON-serializable type or string.
+ 
+   Args:
+     obj: The object to serialize.
+ 
+   Returns:
+-    The JSON-serialized object string or <non-serializable> if the object cannot
+-    be serialized.
++    The JSON-serialized object string or ``<not serializable>`` if the object
++    cannot be serialized.
+   """
+-
+   try:
+     # Try direct JSON serialization first
+     return json.dumps(
+@@ -148,81 +191,133 @@ def _safe_json_serialize_no_whitespaces(obj) -> str:
+     return '<not serializable>'
+ 
+ 
+-def is_experimental_semconv(
+-    telemetry_config: TelemetryConfig | None = None,
+-) -> bool:
+-  """Returns whether to emit experimental Generative AI semconv attributes.
++def _to_role(role: str | None) -> str:
++  if role == 'user':
++    return 'user'
++  if role == 'model':
++    return 'assistant'
++  return ''
+ 
+-  Thin wrapper over
+-  :attr:`TelemetryConfig.should_use_experimental_genai_semconv`, which owns the
+-  precedence ladder (admin lock > per-request field > env var > default).
+ 
+-  Args:
+-    telemetry_config: The per-request config, or ``None`` for the env-only path
+-      (modeled as an empty :class:`TelemetryConfig`).
++def _to_finish_reason(finish_reason: types.FinishReason | None) -> str:
++  if finish_reason is None:
++    return ''
++  if (
++      # Mapping unspecified and other to error,
++      # as JSON schema for finish_reason does not support them.
++      finish_reason is types.FinishReason.FINISH_REASON_UNSPECIFIED
++      or finish_reason is types.FinishReason.OTHER
++  ):
++    return 'error'
++  if finish_reason is types.FinishReason.STOP:
++    return 'stop'
++  if finish_reason is types.FinishReason.MAX_TOKENS:
++    return 'length'
+ 
+-  Returns:
+-    Whether the experimental GenAI semconv attributes should be emitted.
+-  """
+-  cfg = telemetry_config if telemetry_config is not None else TelemetryConfig()
+-  return cfg.should_use_experimental_genai_semconv
++  return finish_reason.name.lower()
+ 
+ 
+-def get_content_capturing_mode(
+-    telemetry_config: TelemetryConfig | None = None,
+-) -> str:
+-  """Returns the experimental GenAI semconv content-capturing mode string.
++def _to_part(part: types.Part, idx: int) -> Part | None:
++  def tool_call_id_fallback(name: str | None) -> str:
++    if name:
++      return f'{name}_{idx}'
++    return f'{idx}'
+ 
+-  Thin wrapper over :attr:`TelemetryConfig.content_capturing_mode_value`, which
+-  owns the precedence ladder and the legacy env-string coercion.
++  if part is None:
++    return None
+ 
+-  Args:
+-    telemetry_config: The per-request config, or ``None`` for the env-only path
+-      (modeled as an empty :class:`TelemetryConfig`).
++  if (text := part.text) is not None:
++    return Text(content=text, type='text')
+ 
+-  Returns:
+-    One of ``''`` / ``'EVENT_ONLY'`` / ``'SPAN_ONLY'`` / ``'SPAN_AND_EVENT'``.
+-  """
+-  cfg = telemetry_config if telemetry_config is not None else TelemetryConfig()
+-  return cfg.content_capturing_mode_value
++  if data := part.inline_data:
++    return Blob(
++        mime_type=data.mime_type or '', data=data.data or b'', type='blob'
++    )
+ 
++  if data := part.file_data:
++    return FileData(
++        mime_type=data.mime_type or '',
++        uri=data.file_uri or '',
++        type='file_data',
++    )
+ 
+-def _model_dump_to_tool_definition(tool: Any) -> dict[str, Any]:
+-  model_dump = tool.model_dump(exclude_none=True)
++  if call := part.function_call:
++    return ToolCall(
++        id=call.id or tool_call_id_fallback(call.name),
++        name=call.name or '',
++        arguments=call.args,
++        type='tool_call',
++    )
+ 
+-  name = (
+-      model_dump.get('name')
+-      or getattr(tool, 'name', None)
+-      or type(tool).__name__
++  if response := part.function_response:
++    return ToolCallResponse(
++        id=response.id or tool_call_id_fallback(response.name),
++        response=response.response,
++        type='tool_call_response',
++    )
++
++  return None
++
++
++def _to_input_message(content: types.Content) -> InputMessage:
++  parts = (_to_part(part, idx) for idx, part in enumerate(content.parts or []))
++  return InputMessage(
++      role=_to_role(content.role),
++      parts=[part for part in parts if part is not None],
+   )
+-  description = model_dump.get('description') or getattr(
+-      tool, 'description', None
++
++
++def _to_input_messages(
++    contents: Sequence[types.Content],
++) -> list[InputMessage]:
++  return [_to_input_message(content) for content in contents]
++
++
++def _to_output_message(llm_response: LlmResponse) -> OutputMessage | None:
++  if not llm_response.content:
++    return None
++
++  message = _to_input_message(llm_response.content)
++  return OutputMessage(
++      role=message['role'],
++      parts=message['parts'],
++      finish_reason=_to_finish_reason(llm_response.finish_reason),
+   )
+-  parameters = model_dump.get('parameters') or model_dump.get('inputSchema')
+-  return FunctionToolDefinition(
+-      name=name,
+-      description=description,
+-      parameters=parameters,
+-      type=FUNCTION_TOOL_DEFINITION_TYPE,
++
++
++def _to_system_instructions(
++    config: types.GenerateContentConfig,
++) -> list[Part]:
++  if not config.system_instruction:
++    return []
++
++  transformed_contents = transformers.t_contents(config.system_instruction)
++  if not transformed_contents:
++    return []
++
++  sys_instr = transformed_contents[0]
++
++  parts = (
++      _to_part(part, idx) for idx, part in enumerate(sys_instr.parts or [])
+   )
++  return [part for part in parts if part is not None]
+ 
+ 
+-def _clean_parameters(params: Any) -> Any:
++def _clean_parameters(params: object) -> Mapping[str, object] | None:
+   """Converts parameter objects into plain dicts."""
+   if params is None:
+     return None
+   if isinstance(params, dict):
+     return params
+-  if hasattr(params, 'to_dict'):
++  if isinstance(params, _SupportsToDict):
+     return params.to_dict()
+-  if hasattr(params, 'model_dump'):
++  if isinstance(params, _SupportsModelDump):
+     return params.model_dump(exclude_none=True)
+ 
+   try:
+     # Check if it's already a standard JSON type.
+     json.dumps(params)
+-    return params
+-
++    return params  # type: ignore[return-value]
+   except (TypeError, ValueError):
+     return {
+         'type': 'object',
+@@ -237,8 +332,30 @@ def _clean_parameters(params: Any) -> Any:
+     }
+ 
+ 
+-def _tool_to_tool_definition(tool: types.Tool) -> list[dict[str, Any]]:
+-  definitions = []
++def _model_dump_to_tool_definition(
++    tool: _SupportsModelDump,
++) -> FunctionToolDefinition:
++  model_dump = tool.model_dump(exclude_none=True)
++
++  name = (
++      model_dump.get('name')
++      or getattr(tool, 'name', None)
++      or type(tool).__name__
++  )
++  description = model_dump.get('description') or getattr(
++      tool, 'description', None
++  )
++  parameters = model_dump.get('parameters') or model_dump.get('inputSchema')
++  return FunctionToolDefinition(
++      name=name,
++      description=description,
++      parameters=parameters,
++      type=FUNCTION_TOOL_DEFINITION_TYPE,
++  )
++
++
++def _tool_to_tool_definition(tool: types.Tool) -> list[ToolDefinition]:
++  definitions: list[ToolDefinition] = []
+   if tool.function_declarations:
+     for fd in tool.function_declarations:
+       parameters = getattr(fd, 'parameters', None) or getattr(
+@@ -254,7 +371,7 @@ def _tool_to_tool_definition(tool: types.Tool) -> list[dict[str, Any]]:
+       )
+ 
+   # Generic types
+-  if hasattr(tool, 'model_dump'):
++  if isinstance(tool, _SupportsModelDump):
+     exclude_fields = {'function_declarations'}
+     fields = {
+         k: v
+@@ -262,7 +379,7 @@ def _tool_to_tool_definition(tool: types.Tool) -> list[dict[str, Any]]:
+         if v is not None and k not in exclude_fields
+     }
+ 
+-    for tool_type, _ in fields.items():
++    for tool_type in fields:
+       definitions.append(
+           GenericToolDefinition(
+               name=tool_type,
+@@ -273,7 +390,9 @@ def _tool_to_tool_definition(tool: types.Tool) -> list[dict[str, Any]]:
+   return definitions
+ 
+ 
+-def _tool_definition_from_callable_tool(tool: Any) -> dict[str, Any]:
++def _tool_definition_from_callable_tool(
++    tool: object,
++) -> FunctionToolDefinition:
+   doc = getattr(tool, '__doc__', '') or ''
+   return FunctionToolDefinition(
+       name=getattr(tool, '__name__', type(tool).__name__),
+@@ -283,8 +402,8 @@ def _tool_definition_from_callable_tool(tool: Any) -> dict[str, Any]:
+   )
+ 
+ 
+-def _tool_definition_from_mcp_tool(tool: McpTool) -> dict[str, Any]:
+-  if hasattr(tool, 'model_dump'):
++def _tool_definition_from_mcp_tool(tool: McpTool) -> FunctionToolDefinition:
++  if isinstance(tool, _SupportsModelDump):
+     return _model_dump_to_tool_definition(tool)
+ 
+   return FunctionToolDefinition(
+@@ -297,8 +416,7 @@ def _tool_definition_from_mcp_tool(tool: McpTool) -> dict[str, Any]:
+ 
+ async def _to_tool_definitions(
+     tool: types.ToolUnionDict,
+-) -> list[dict[str, Any]]:
+-
++) -> list[ToolDefinition]:
+   if isinstance(tool, types.Tool):
+     return _tool_to_tool_definition(tool)
+ 
+@@ -327,6 +445,11 @@ async def _to_tool_definitions(
+ def _operation_details_attributes_no_content(
+     operation_details_attributes: Mapping[str, AttributeValue],
+ ) -> dict[str, AttributeValue]:
++  """Returns a no-content view of operation-details attributes.
++
++  Strips function-tool ``parameters`` (privacy-sensitive) but preserves generic
++  tool definitions verbatim.
++  """
+   tool_def = operation_details_attributes.get(GEN_AI_TOOL_DEFINITIONS)
+   if not tool_def:
+     return {}
+@@ -346,179 +469,117 @@ def _operation_details_attributes_no_content(
+   }
+ 
+ 
+-def _to_input_message(
+-    content: types.Content,
+-) -> InputMessage:
+-  parts = (_to_part(part, idx) for idx, part in enumerate(content.parts or []))
+-  return InputMessage(
+-      role=_to_role(content.role),
+-      parts=[part for part in parts if part is not None],
+-  )
+-
+-
+-def _to_output_message(
+-    llm_response: LlmResponse,
+-) -> OutputMessage | None:
+-  if not llm_response.content:
+-    return None
+-
+-  message = _to_input_message(llm_response.content)
+-  return OutputMessage(
+-      role=message['role'],
+-      parts=message['parts'],
+-      finish_reason=_to_finish_reason(llm_response.finish_reason),
++async def _build_request_operation_details(
++    llm_request: LlmRequest,
++) -> dict[str, AttributeValue]:
++  """Pure builder for the per-request operation-details attributes."""
++  input_messages = _to_input_messages(
++      transformers.t_contents(llm_request.contents)
++      if llm_request.contents
++      else []
+   )
++  system_instructions = _to_system_instructions(llm_request.config)
+ 
++  tool_definitions: list[ToolDefinition] = []
++  if tools := llm_request.config.tools:
++    for tool in tools:
++      definitions = await _to_tool_definitions(tool)
++      for de in definitions:
++        if de:
++          tool_definitions.append(de)
+ 
+-def _to_finish_reason(
+-    finish_reason: types.FinishReason | None,
+-) -> str:
+-  if finish_reason is None:
+-    return ''
+-  if (
+-      # Mapping unspecified and other to error,
+-      # as JSON schema for finish_reason does not support them.
+-      finish_reason is types.FinishReason.FINISH_REASON_UNSPECIFIED
+-      or finish_reason is types.FinishReason.OTHER
+-  ):
+-    return 'error'
+-  if finish_reason is types.FinishReason.STOP:
+-    return 'stop'
+-  if finish_reason is types.FinishReason.MAX_TOKENS:
+-    return 'length'
+-
+-  return finish_reason.name.lower()
+-
+-
+-def _to_part(part: types.Part, idx: int) -> Part | None:
+-  def tool_call_id_fallback(name: str | None) -> str:
+-    if name:
+-      return f'{name}_{idx}'
+-    return f'{idx}'
++  return {
++      GEN_AI_INPUT_MESSAGES: input_messages,
++      GEN_AI_SYSTEM_INSTRUCTIONS: system_instructions,
++      GEN_AI_TOOL_DEFINITIONS: tool_definitions,
++  }
+ 
+-  if part is None:
+-    return None
+ 
+-  if (text := part.text) is not None:
+-    return Text(content=text, type='text')
++def _build_response_common_attributes(
++    llm_response: LlmResponse,
++) -> dict[str, AttributeValue]:
++  """Pure builder for common attributes derived from an LLM response."""
++  attributes: dict[str, AttributeValue] = {}
++  if finish_reason := llm_response.finish_reason:
++    attributes[GEN_AI_RESPONSE_FINISH_REASONS] = [
++        _to_finish_reason(finish_reason)
++    ]
++  if llm_response.usage_metadata:
++    attributes.update(TokenUsage(llm_response.usage_metadata).to_attributes())
++  return attributes
+ 
+-  if data := part.inline_data:
+-    return Blob(
+-        mime_type=data.mime_type or '', data=data.data or b'', type='blob'
+-    )
+ 
+-  if data := part.file_data:
+-    return FileData(
+-        mime_type=data.mime_type or '',
+-        uri=data.file_uri or '',
+-        type='file_data',
+-    )
++def _build_response_operation_details(
++    llm_response: LlmResponse,
++) -> dict[str, AttributeValue]:
++  """Pure builder for the per-response operation-details attributes."""
++  output_message = _to_output_message(llm_response)
++  if output_message is None:
++    return {}
++  return {GEN_AI_OUTPUT_MESSAGES: [output_message]}
+ 
+-  if call := part.function_call:
+-    return ToolCall(
+-        id=call.id or tool_call_id_fallback(call.name),
+-        name=call.name or '',
+-        arguments=call.args,
+-        type='tool_call',
+-    )
+ 
+-  if response := part.function_response:
+-    return ToolCallResponse(
+-        id=response.id or tool_call_id_fallback(response.name),
+-        response=response.response,
+-        type='tool_call_response',
++def _build_completion_log_attributes(
++    telemetry_config: TelemetryConfig,
++    operation_details_attributes: Mapping[str, AttributeValue],
++    operation_details_common_attributes: Mapping[str, AttributeValue],
++) -> Mapping[str, AttributeValue]:
++  """Returns the attributes to attach to the emitted completion log record."""
++  if telemetry_config.should_add_content_to_logs:
++    return dict(operation_details_common_attributes) | dict(
++        operation_details_attributes
+     )
++  return dict(operation_details_common_attributes) | (
++      _operation_details_attributes_no_content(operation_details_attributes)
++  )
+ 
+-  return None
+-
+-
+-def _to_role(role: str | None) -> str:
+-  if role == 'user':
+-    return 'user'
+-  if role == 'model':
+-    return 'assistant'
+-  return ''
+-
+-
+-def _to_input_messages(contents: list[types.Content]) -> list[InputMessage]:
+-  return [_to_input_message(content) for content in contents]
+-
+-
+-def _to_system_instructions(
+-    config: types.GenerateContentConfig,
+-) -> list[Part]:
+ 
+-  if not config.system_instruction:
+-    return []
+-
+-  transformed_contents = transformers.t_contents(config.system_instruction)
+-  if not transformed_contents:
+-    return []
++def _build_completion_span_attributes(
++    telemetry_config: TelemetryConfig,
++    operation_details_attributes: Mapping[str, AttributeValue],
++) -> Mapping[str, AttributeValue]:
++  """Returns the attributes to set on the active span (pre-serialization)."""
++  if telemetry_config.should_add_content_to_experimental_spans:
++    return dict(operation_details_attributes)
++  return _operation_details_attributes_no_content(operation_details_attributes)
+ 
+-  sys_instr = transformed_contents[0]
+ 
+-  parts = (
+-      _to_part(part, idx) for idx, part in enumerate(sys_instr.parts or [])
+-  )
+-  return [part for part in parts if part is not None]
++# ---------------------------------------------------------------------------
++# Section D — Public attribute setters & log emission (side effects)
++# ---------------------------------------------------------------------------
+ 
+ 
+ def set_operation_details_common_attributes(
+     operation_details_common_attributes: MutableMapping[str, AttributeValue],
++    telemetry_config: TelemetryConfig,
+     attributes: Mapping[str, AttributeValue],
+     log_only_attributes: Mapping[str, AttributeValue] | None = None,
+-    telemetry_config: TelemetryConfig | None = None,
+ ) -> None:
+   operation_details_common_attributes.update(attributes)
+-  cfg = telemetry_config if telemetry_config is not None else TelemetryConfig()
+-  if log_only_attributes and cfg.should_add_content_to_logs:
++  if log_only_attributes and telemetry_config.should_add_content_to_logs:
+     operation_details_common_attributes.update(log_only_attributes)
+ 
+ 
+ async def set_operation_details_attributes_from_request(
+     operation_details_attributes: MutableMapping[str, AttributeValue],
+     llm_request: LlmRequest,
+-):
+-
+-  input_messages = _to_input_messages(
+-      transformers.t_contents(llm_request.contents)
+-      if llm_request.contents
+-      else []
++) -> None:
++  operation_details_attributes.update(
++      await _build_request_operation_details(llm_request)
+   )
+ 
+-  system_instructions = _to_system_instructions(llm_request.config)
+-
+-  tool_definitions = []
+-  if tools := llm_request.config.tools:
+-    for tool in tools:
+-      definitions = await _to_tool_definitions(tool)
+-      for de in definitions:
+-        if de:
+-          tool_definitions.append(de)
+-
+-  operation_details_attributes[GEN_AI_INPUT_MESSAGES] = input_messages
+-  operation_details_attributes[GEN_AI_SYSTEM_INSTRUCTIONS] = system_instructions
+-  operation_details_attributes[GEN_AI_TOOL_DEFINITIONS] = tool_definitions
+-
+ 
+ def set_operation_details_attributes_from_response(
+     llm_response: LlmResponse,
+     operation_details_attributes: MutableMapping[str, AttributeValue],
+     operation_details_common_attributes: MutableMapping[str, AttributeValue],
+-):
+-  """Populates operation details attributes from the LLM response."""
+-  if llm_response.finish_reason:
+-    operation_details_common_attributes[GEN_AI_RESPONSE_FINISH_REASONS] = [
+-        _to_finish_reason(llm_response.finish_reason)
+-    ]
+-  if llm_response.usage_metadata:
+-    operation_details_common_attributes.update(
+-        TokenUsage(llm_response.usage_metadata).to_attributes()
+-    )
+-
+-  output_message = _to_output_message(llm_response)
+-  if output_message is not None:
+-    operation_details_attributes[GEN_AI_OUTPUT_MESSAGES] = [output_message]
++) -> None:
++  operation_details_common_attributes.update(
++      _build_response_common_attributes(llm_response)
++  )
++  operation_details_attributes.update(
++      _build_response_operation_details(llm_response)
++  )
+ 
+ 
+ def maybe_log_completion_details(
+@@ -526,38 +587,29 @@ def maybe_log_completion_details(
+     otel_logger: Logger,
+     operation_details_attributes: Mapping[str, AttributeValue],
+     operation_details_common_attributes: Mapping[str, AttributeValue],
+-    telemetry_config: TelemetryConfig | None = None,
+-):
++    telemetry_config: TelemetryConfig,
++) -> None:
+   """Logs completion details based on the experimental semconv capturing mode."""
+   if span is None:
+     return
+ 
+-  cfg = telemetry_config if telemetry_config is not None else TelemetryConfig()
+-  if not cfg.should_use_experimental_genai_semconv:
++  if not telemetry_config.should_use_experimental_genai_semconv:
+     return
+ 
+-  final_attributes = operation_details_common_attributes
+-
+-  if cfg.should_add_content_to_logs:
+-    final_attributes = final_attributes | operation_details_attributes
+-  else:
+-    final_attributes = (
+-        final_attributes
+-        | _operation_details_attributes_no_content(operation_details_attributes)
+-    )
+-
++  log_attributes = _build_completion_log_attributes(
++      telemetry_config,
++      operation_details_attributes,
++      operation_details_common_attributes,
++  )
+   otel_logger.emit(
+       LogRecord(
+-          event_name='gen_ai.client.inference.operation.details',
+-          attributes=final_attributes,
++          event_name=COMPLETION_DETAILS_EVENT_NAME,
++          attributes=log_attributes,
+       )
+   )
+ 
+-  if cfg.should_add_content_to_experimental_spans:
+-    for key, value in operation_details_attributes.items():
+-      span.set_attribute(key, _safe_json_serialize_no_whitespaces(value))
+-  else:
+-    for key, value in _operation_details_attributes_no_content(
+-        operation_details_attributes
+-    ).items():
+-      span.set_attribute(key, _safe_json_serialize_no_whitespaces(value))
++  span_attributes = _build_completion_span_attributes(
++      telemetry_config, operation_details_attributes
++  )
++  for key, value in span_attributes.items():
++    span.set_attribute(key, _safe_json_serialize_no_whitespaces(value))
+diff --git a/src/google/adk/telemetry/_instrumentation.py b/src/google/adk/telemetry/_instrumentation.py
+index 9a453198..75731c42 100644
+--- a/src/google/adk/telemetry/_instrumentation.py
++++ b/src/google/adk/telemetry/_instrumentation.py
+@@ -19,7 +19,6 @@ import dataclasses
+ import logging
+ import sys
+ import time
+-from typing import Any
+ from typing import AsyncIterator
+ from typing import TYPE_CHECKING
+ 
+@@ -94,8 +93,8 @@ class TelemetryContext:
+ def _record_agent_metrics(
+     agent_name: str,
+     elapsed_s: float,
+-    user_content: Any,
+-    events: Any,
++    user_content: object,
++    events: object,
+     caught_error: Exception | None,
+ ) -> None:
+   try:
+@@ -143,7 +142,7 @@ async def record_agent_invocation(
+ async def record_tool_execution(
+     tool: BaseTool,
+     agent: BaseAgent,
+-    function_args: dict[str, Any],
++    function_args: dict[str, object],
+     invocation_context: InvocationContext | None = None,
+ ) -> AsyncIterator[TelemetryContext]:
+   """Unified context manager for consolidated tool execution telemetry."""
+diff --git a/src/google/adk/telemetry/_serialization.py b/src/google/adk/telemetry/_serialization.py
+new file mode 100644
+index 00000000..520272dd
+--- /dev/null
++++ b/src/google/adk/telemetry/_serialization.py
+@@ -0,0 +1,61 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Shared serialization helpers used by telemetry modules."""
++
++from __future__ import annotations
++
++import json
++
++from google.genai import types
++from opentelemetry.util.types import AnyValue
++from pydantic import BaseModel
++
++
++def safe_json_serialize(obj: object) -> str:
++  """Convert any Python object to a JSON-serializable type or string.
++
++  Args:
++    obj: The object to serialize.
++
++  Returns:
++    The JSON-serialized object string or `<not serializable>` if the object
++    cannot be serialized.
++  """
++  try:
++    return json.dumps(
++        obj, ensure_ascii=False, default=lambda o: "<not serializable>"
++    )
++  except (TypeError, ValueError, OverflowError):
++    return "<not serializable>"
++
++
++def serialize_content(content: types.ContentUnion | None) -> AnyValue:
++  """Serialize a `types.ContentUnion` value into an OTel-friendly form.
++
++  - `None` is preserved.
++  - Pydantic models are dumped via `model_dump()`.
++  - Strings are returned as-is.
++  - Lists are recursively serialized.
++  - Anything else falls back to `safe_json_serialize`.
++  """
++  if content is None:
++    return None
++  if isinstance(content, BaseModel):
++    return content.model_dump()
++  if isinstance(content, str):
++    return content
++  if isinstance(content, list):
++    return [serialize_content(part) for part in content]
++  return safe_json_serialize(content)
+diff --git a/src/google/adk/telemetry/_stable_semconv.py b/src/google/adk/telemetry/_stable_semconv.py
+new file mode 100644
+index 00000000..29eb7028
+--- /dev/null
++++ b/src/google/adk/telemetry/_stable_semconv.py
+@@ -0,0 +1,146 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Helpers for building log bodies that follow the stable OTel GenAI semconv.
++
++This module centralizes the construction of `gen_ai.system.message`,
++`gen_ai.user.message`, and `gen_ai.choice` log bodies so that both the
++tracing layer (which emits the logs) and the ADK Web UI exporter (which
++rebuilds the bodies after elision) share the same shape.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Mapping
++from typing import TYPE_CHECKING
++
++from opentelemetry.util.types import AnyValue
++
++from ._serialization import serialize_content
++from .context import TelemetryConfig
++
++if TYPE_CHECKING:
++  from google.genai import types
++
++  from ..models.llm_request import LlmRequest
++  from ..models.llm_response import LlmResponse
++
++# Stable OTel GenAI semantic-convention event names.
++GEN_AI_SYSTEM_MESSAGE_EVENT = "gen_ai.system.message"
++GEN_AI_USER_MESSAGE_EVENT = "gen_ai.user.message"
++GEN_AI_CHOICE_EVENT = "gen_ai.choice"
++
++# Standard OTEL env variable that controls whether prompt/response content is
++# included in log bodies. When unset/false, content is replaced with <elided>.
++OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT = (
++    "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
++)
++
++USER_CONTENT_ELIDED = "<elided>"
++
++
++def _serialize_content_with_optional_elision(
++    content: types.ContentUnion | None, *, capture_content: bool
++) -> AnyValue:
++  if not capture_content:
++    return USER_CONTENT_ELIDED
++  if content is None:
++    return None
++  return serialize_content(content)
++
++
++def system_message_body(
++    llm_request: LlmRequest,
++    telemetry_config: TelemetryConfig,
++    *,
++    do_not_elide: bool = False,
++) -> Mapping[str, AnyValue]:
++  """Builds the body for a `gen_ai.system.message` log event.
++
++  Args:
++    llm_request: The LLM request whose system instruction should be logged.
++    do_not_elide_content: When True, always include the content regardless of
++      the `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` env var. The Web
++      UI exporter sets this to True because the UI needs the full content.
++  """
++  system_instruction = None
++  if llm_request.config is not None:
++    system_instruction = llm_request.config.system_instruction
++  return {
++      "content": _serialize_content_with_optional_elision(
++          system_instruction,
++          capture_content=do_not_elide
++          or telemetry_config.should_add_content_to_logs,
++      )
++  }
++
++
++def user_message_body(
++    content: types.ContentUnion | None,
++    telemetry_config: TelemetryConfig,
++    *,
++    do_not_elide: bool = False,
++) -> Mapping[str, AnyValue]:
++  """Builds the body for a single `gen_ai.user.message` log event.
++
++  Args:
++    content: The user content for this message. Callers that emit multiple user
++      messages (e.g. tracing's per-content loop) call this builder once per
++      content.
++    do_not_elide_content: When True, always include the content regardless of
++      the `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` env var.
++  """
++  return {
++      "content": _serialize_content_with_optional_elision(
++          content,
++          capture_content=do_not_elide
++          or telemetry_config.should_add_content_to_logs,
++      )
++  }
++
++
++def choice_body(
++    llm_response: LlmResponse | None,
++    telemetry_config: TelemetryConfig,
++    *,
++    do_not_elide: bool = False,
++) -> Mapping[str, AnyValue]:
++  """Builds the body for a `gen_ai.choice` log event.
++
++  ADK always returns a single candidate, so `index` is always 0.
++  `finish_reason` is included only when present on the response.
++
++  Args:
++    llm_response: The LLM response describing the choice.
++    do_not_elide_content: When True, always include the content regardless of
++      the `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT` env var.
++  """
++  if llm_response is None:
++    return {"content": None, "index": 0}
++  body: dict[str, AnyValue] = {
++      "content": _serialize_content_with_optional_elision(
++          llm_response.content,
++          capture_content=do_not_elide
++          or telemetry_config.should_add_content_to_logs,
++      ),
++      "index": 0,  # ADK always returns a single candidate.
++  }
++  if llm_response.finish_reason is not None:
++    finish_reason = llm_response.finish_reason
++    body["finish_reason"] = (
++        finish_reason.value
++        if hasattr(finish_reason, "value")
++        else str(finish_reason)
++    )
++  return body
+diff --git a/src/google/adk/telemetry/sqlite_span_exporter.py b/src/google/adk/telemetry/sqlite_span_exporter.py
+index 1d535908..45612f27 100644
+--- a/src/google/adk/telemetry/sqlite_span_exporter.py
++++ b/src/google/adk/telemetry/sqlite_span_exporter.py
+@@ -20,7 +20,6 @@ import json
+ import logging
+ import sqlite3
+ import threading
+-from typing import Any
+ from typing import Iterable
+ from typing import Optional
+ from typing import Sequence
+@@ -104,7 +103,7 @@ class SqliteSpanExporter(SpanExporter):
+       conn.execute(_CREATE_TRACE_INDEX)
+       conn.commit()
+ 
+-  def _serialize_attributes(self, attributes: dict[str, Any]) -> str:
++  def _serialize_attributes(self, attributes: dict[str, object]) -> str:
+     try:
+       return json.dumps(
+           attributes,
+@@ -115,7 +114,9 @@ class SqliteSpanExporter(SpanExporter):
+       logger.debug("Failed to serialize span attributes: %r", e)
+       return "{}"
+ 
+-  def _deserialize_attributes(self, attributes_json: Any) -> dict[str, Any]:
++  def _deserialize_attributes(
++      self, attributes_json: object
++  ) -> dict[str, object]:
+     if not attributes_json:
+       return {}
+     try:
+@@ -129,7 +130,7 @@ class SqliteSpanExporter(SpanExporter):
+     try:
+       with self._lock:
+         conn = self._get_connection()
+-        rows: list[tuple[Any, ...]] = []
++        rows: list[tuple[object, ...]] = []
+         for span in spans:
+           attributes = dict(span.attributes) if span.attributes else {}
+           session_id = attributes.get(
+@@ -168,7 +169,7 @@ class SqliteSpanExporter(SpanExporter):
+   def force_flush(self, timeout_millis: int = 30000) -> bool:
+     return True
+ 
+-  def _query(self, sql: str, params: Iterable[Any]) -> list[sqlite3.Row]:
++  def _query(self, sql: str, params: Iterable[object]) -> list[sqlite3.Row]:
+     with self._lock:
+       conn = self._get_connection()
+       cur = conn.execute(sql, tuple(params))
+diff --git a/src/google/adk/telemetry/tracing.py b/src/google/adk/telemetry/tracing.py
+index 94f1c1c0..d707ca0d 100644
+--- a/src/google/adk/telemetry/tracing.py
++++ b/src/google/adk/telemetry/tracing.py
+@@ -28,9 +28,8 @@ from collections.abc import Iterator
+ from collections.abc import Mapping
+ from contextlib import asynccontextmanager
+ from contextlib import contextmanager
+-import json
+ import logging
+-from typing import Any
++from typing import Final
+ from typing import TYPE_CHECKING
+ 
+ from google.genai import types
+@@ -55,35 +54,44 @@ from opentelemetry.semconv._incubating.attributes.user_attributes import USER_ID
+ from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
+ from opentelemetry.semconv.schemas import Schemas
+ from opentelemetry.trace import Span
+-from opentelemetry.util.types import AnyValue
+ from opentelemetry.util.types import AttributeValue
+-from pydantic import BaseModel
+ from typing_extensions import deprecated
+ 
+ from .. import version
+ from ..utils.env_utils import is_enterprise_mode_enabled
+ from ..utils.model_name_utils import is_gemini_model
+-from ._experimental_semconv import is_experimental_semconv
+ from ._experimental_semconv import maybe_log_completion_details
+ from ._experimental_semconv import set_operation_details_attributes_from_request
+ from ._experimental_semconv import set_operation_details_attributes_from_response
+ from ._experimental_semconv import set_operation_details_common_attributes
++from ._serialization import safe_json_serialize
++from ._stable_semconv import choice_body
++from ._stable_semconv import GEN_AI_CHOICE_EVENT
++from ._stable_semconv import GEN_AI_SYSTEM_MESSAGE_EVENT
++from ._stable_semconv import GEN_AI_USER_MESSAGE_EVENT
++from ._stable_semconv import OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
++from ._stable_semconv import system_message_body
++from ._stable_semconv import USER_CONTENT_ELIDED
++from ._stable_semconv import user_message_body
+ from ._token_usage import TokenUsage
+ from .context import TelemetryConfig
+ 
+ # By default some ADK spans include attributes with potential PII data.
+ # This env, when set to false, allows to disable populating those attributes.
+-ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS = 'ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS'
+-
+-USER_CONTENT_ELIDED = '<elided>'
++ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS = "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS"
+ 
+ # Used to associate a span with a destination resource for AppHub. Tools with
+ # this key in their BaseTool.custom_metadata will have the mapping added as a
+ # span attribute
+-GCP_MCP_SERVER_DESTINATION_ID = 'gcp.mcp.server.destination.id'
++GCP_MCP_SERVER_DESTINATION_ID = "gcp.mcp.server.destination.id"
++
++# Silence unused warnings, but keep the public interface the same.
++_ = OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
++_ = USER_CONTENT_ELIDED
+ 
+ # Needed to avoid circular imports
+ if TYPE_CHECKING:
++
+   from ..agents.base_agent import BaseAgent
+   from ..agents.invocation_context import InvocationContext
+   from ..events.event import Event
+@@ -92,38 +100,18 @@ if TYPE_CHECKING:
+   from ..tools.base_tool import BaseTool
+ 
+ tracer = trace.get_tracer(
+-    instrumenting_module_name='gcp.vertex.agent',
++    instrumenting_module_name="gcp.vertex.agent",
+     instrumenting_library_version=version.__version__,
+     schema_url=Schemas.V1_36_0.value,
+ )
+ 
+ otel_logger = _logs.get_logger(
+-    instrumenting_module_name='gcp.vertex.agent',
++    instrumenting_module_name="gcp.vertex.agent",
+     instrumenting_library_version=version.__version__,
+     schema_url=Schemas.V1_36_0.value,
+ )
+ 
+-logger = logging.getLogger('google_adk.' + __name__)
+-
+-
+-def _safe_json_serialize(obj) -> str:
+-  """Convert any Python object to a JSON-serializable type or string.
+-
+-  Args:
+-    obj: The object to serialize.
+-
+-  Returns:
+-    The JSON-serialized object string or <non-serializable> if the object cannot
+-    be serialized.
+-  """
+-
+-  try:
+-    # Try direct JSON serialization first
+-    return json.dumps(
+-        obj, ensure_ascii=False, default=lambda o: '<not serializable>'
+-    )
+-  except (TypeError, ValueError, OverflowError):
+-    return '<not serializable>'
++logger = logging.getLogger("google_adk." + __name__)
+ 
+ 
+ def trace_agent_invocation(
+@@ -155,7 +143,7 @@ def trace_agent_invocation(
+   """
+ 
+   # Required
+-  span.set_attribute(GEN_AI_OPERATION_NAME, 'invoke_agent')
++  span.set_attribute(GEN_AI_OPERATION_NAME, "invoke_agent")
+ 
+   # Conditionally Required
+   span.set_attribute(GEN_AI_AGENT_DESCRIPTION, agent.description)
+@@ -166,7 +154,7 @@ def trace_agent_invocation(
+ 
+ def trace_tool_call(
+     tool: BaseTool,
+-    args: dict[str, Any],
++    args: dict[str, object],
+     function_response_event: Event | None,
+     error: Exception | None = None,
+     span: Span | None = None,
+@@ -193,7 +181,7 @@ def trace_tool_call(
+   )
+   span = span or trace.get_current_span()
+ 
+-  span.set_attribute(GEN_AI_OPERATION_NAME, 'execute_tool')
++  span.set_attribute(GEN_AI_OPERATION_NAME, "execute_tool")
+ 
+   span.set_attribute(GEN_AI_TOOL_DESCRIPTION, tool.description)
+   span.set_attribute(GEN_AI_TOOL_NAME, tool.name)
+@@ -202,7 +190,7 @@ def trace_tool_call(
+   span.set_attribute(GEN_AI_TOOL_TYPE, tool.__class__.__name__)
+ 
+   if error is not None:
+-    if hasattr(error, 'error_type') and error.error_type is not None:
++    if hasattr(error, "error_type") and error.error_type is not None:
+       span.set_attribute(ERROR_TYPE, str(error.error_type))
+     else:
+       span.set_attribute(ERROR_TYPE, type(error).__name__)
+@@ -219,20 +207,20 @@ def trace_tool_call(
+ 
+   # Setting empty llm request and response (as UI expect these) while not
+   # applicable for tool_response.
+-  span.set_attribute('gcp.vertex.agent.llm_request', '{}')
+-  span.set_attribute('gcp.vertex.agent.llm_response', '{}')
++  span.set_attribute("gcp.vertex.agent.llm_request", "{}")
++  span.set_attribute("gcp.vertex.agent.llm_response", "{}")
+ 
+-  if _should_add_request_response_to_spans(telemetry_config):
++  if telemetry_config.should_add_content_to_legacy_spans:
+     span.set_attribute(
+-        'gcp.vertex.agent.tool_call_args',
+-        _safe_json_serialize(args),
++        "gcp.vertex.agent.tool_call_args",
++        safe_json_serialize(args),
+     )
+   else:
+-    span.set_attribute('gcp.vertex.agent.tool_call_args', '{}')
++    span.set_attribute("gcp.vertex.agent.tool_call_args", "{}")
+ 
+   # Tracing tool response
+-  tool_call_id = '<not specified>'
+-  tool_response = '<not specified>'
++  tool_call_id = "<not specified>"
++  tool_response = "<not specified>"
+   if (
+       function_response_event is not None
+       and function_response_event.content is not None
+@@ -249,16 +237,16 @@ def trace_tool_call(
+   span.set_attribute(GEN_AI_TOOL_CALL_ID, tool_call_id)
+ 
+   if not isinstance(tool_response, dict):
+-    tool_response = {'result': tool_response}
++    tool_response = {"result": tool_response}
+   if function_response_event is not None:
+-    span.set_attribute('gcp.vertex.agent.event_id', function_response_event.id)
+-  if _should_add_request_response_to_spans(telemetry_config):
++    span.set_attribute("gcp.vertex.agent.event_id", function_response_event.id)
++  if telemetry_config.should_add_content_to_legacy_spans:
+     span.set_attribute(
+-        'gcp.vertex.agent.tool_response',
+-        _safe_json_serialize(tool_response),
++        "gcp.vertex.agent.tool_response",
++        safe_json_serialize(tool_response),
+     )
+   else:
+-    span.set_attribute('gcp.vertex.agent.tool_response', '{}')
++    span.set_attribute("gcp.vertex.agent.tool_response", "{}")
+ 
+ 
+ def trace_merged_tool_calls(
+@@ -282,34 +270,34 @@ def trace_merged_tool_calls(
+   )
+   span = trace.get_current_span()
+ 
+-  span.set_attribute(GEN_AI_OPERATION_NAME, 'execute_tool')
+-  span.set_attribute(GEN_AI_TOOL_NAME, '(merged tools)')
+-  span.set_attribute(GEN_AI_TOOL_DESCRIPTION, '(merged tools)')
++  span.set_attribute(GEN_AI_OPERATION_NAME, "execute_tool")
++  span.set_attribute(GEN_AI_TOOL_NAME, "(merged tools)")
++  span.set_attribute(GEN_AI_TOOL_DESCRIPTION, "(merged tools)")
+   span.set_attribute(GEN_AI_TOOL_CALL_ID, response_event_id)
+ 
+   # TODO(b/441461932): See if these are still necessary
+-  span.set_attribute('gcp.vertex.agent.tool_call_args', 'N/A')
+-  span.set_attribute('gcp.vertex.agent.event_id', response_event_id)
++  span.set_attribute("gcp.vertex.agent.tool_call_args", "N/A")
++  span.set_attribute("gcp.vertex.agent.event_id", response_event_id)
+   try:
+     function_response_event_json = function_response_event.model_dumps_json(
+         exclude_none=True
+     )
+   except Exception:  # pylint: disable=broad-exception-caught
+-    function_response_event_json = '<not serializable>'
++    function_response_event_json = "<not serializable>"
+ 
+-  if _should_add_request_response_to_spans(telemetry_config):
++  if telemetry_config.should_add_content_to_legacy_spans:
+     span.set_attribute(
+-        'gcp.vertex.agent.tool_response',
++        "gcp.vertex.agent.tool_response",
+         function_response_event_json,
+     )
+   else:
+-    span.set_attribute('gcp.vertex.agent.tool_response', '{}')
++    span.set_attribute("gcp.vertex.agent.tool_response", "{}")
+   # Setting empty llm request and response (as UI expect these) while not
+   # applicable for tool_response.
+-  span.set_attribute('gcp.vertex.agent.llm_request', '{}')
++  span.set_attribute("gcp.vertex.agent.llm_request", "{}")
+   span.set_attribute(
+-      'gcp.vertex.agent.llm_response',
+-      '{}',
++      "gcp.vertex.agent.llm_response",
++      "{}",
+   )
+ 
+ 
+@@ -347,33 +335,33 @@ def trace_call_llm(
+   span = span or trace.get_current_span()
+   # Special standard Open Telemetry GenaI attributes that indicate
+   # that this is a span related to a Generative AI system.
+-  span.set_attribute('gen_ai.system', 'gcp.vertex.agent')
+-  span.set_attribute('gen_ai.request.model', llm_request.model)
++  span.set_attribute("gen_ai.system", "gcp.vertex.agent")
++  span.set_attribute("gen_ai.request.model", llm_request.model)
+   span.set_attribute(
+-      'gcp.vertex.agent.invocation_id', invocation_context.invocation_id
++      "gcp.vertex.agent.invocation_id", invocation_context.invocation_id
+   )
+   span.set_attribute(
+-      'gcp.vertex.agent.session_id', invocation_context.session.id
++      "gcp.vertex.agent.session_id", invocation_context.session.id
+   )
+-  span.set_attribute('gcp.vertex.agent.event_id', event_id)
++  span.set_attribute("gcp.vertex.agent.event_id", event_id)
+   # Consider removing once GenAI SDK provides a way to record this info.
+-  if _should_add_request_response_to_spans(telemetry_config):
++  if telemetry_config.should_add_content_to_legacy_spans:
+     span.set_attribute(
+-        'gcp.vertex.agent.llm_request',
+-        _safe_json_serialize(_build_llm_request_for_trace(llm_request)),
++        "gcp.vertex.agent.llm_request",
++        safe_json_serialize(_build_llm_request_for_trace(llm_request)),
+     )
+   else:
+-    span.set_attribute('gcp.vertex.agent.llm_request', '{}')
++    span.set_attribute("gcp.vertex.agent.llm_request", "{}")
+   # Consider removing once GenAI SDK provides a way to record this info.
+   if llm_request.config:
+     if llm_request.config.top_p:
+       span.set_attribute(
+-          'gen_ai.request.top_p',
++          "gen_ai.request.top_p",
+           llm_request.config.top_p,
+       )
+     if llm_request.config.max_output_tokens:
+       span.set_attribute(
+-          'gen_ai.request.max_tokens',
++          "gen_ai.request.max_tokens",
+           llm_request.config.max_output_tokens,
+       )
+     try:
+@@ -382,24 +370,24 @@ def trace_call_llm(
+           and llm_request.config.thinking_config.thinking_budget is not None
+       ):
+         span.set_attribute(
+-            'gen_ai.usage.experimental.reasoning_tokens_limit',
++            "gen_ai.usage.experimental.reasoning_tokens_limit",
+             llm_request.config.thinking_config.thinking_budget,
+         )
+     except AttributeError:
+       pass
+ 
+-  if _should_add_request_response_to_spans(telemetry_config):
++  if telemetry_config.should_add_content_to_legacy_spans:
+     try:
+       llm_response_json = llm_response.model_dump_json(exclude_none=True)
+     except Exception:  # pylint: disable=broad-exception-caught
+-      llm_response_json = '<not serializable>'
++      llm_response_json = "<not serializable>"
+ 
+     span.set_attribute(
+-        'gcp.vertex.agent.llm_response',
++        "gcp.vertex.agent.llm_response",
+         llm_response_json,
+     )
+   else:
+-    span.set_attribute('gcp.vertex.agent.llm_response', '{}')
++    span.set_attribute("gcp.vertex.agent.llm_response", "{}")
+ 
+   _set_usage_metadata_attributes(span, llm_response.usage_metadata)
+   if llm_response.finish_reason:
+@@ -408,7 +396,7 @@ def trace_call_llm(
+     except AttributeError:
+       finish_reason_str = str(llm_response.finish_reason).lower()
+     span.set_attribute(
+-        'gen_ai.response.finish_reasons',
++        "gen_ai.response.finish_reasons",
+         [finish_reason_str],
+     )
+ 
+@@ -433,23 +421,23 @@ def trace_send_data(
+   )
+   span = trace.get_current_span()
+   span.set_attribute(
+-      'gcp.vertex.agent.invocation_id', invocation_context.invocation_id
++      "gcp.vertex.agent.invocation_id", invocation_context.invocation_id
+   )
+-  span.set_attribute('gcp.vertex.agent.event_id', event_id)
++  span.set_attribute("gcp.vertex.agent.event_id", event_id)
+   # Once instrumentation is added to the GenAI SDK, consider whether this
+   # information still needs to be recorded by the Agent Development Kit.
+-  if _should_add_request_response_to_spans(telemetry_config):
++  if telemetry_config.should_add_content_to_legacy_spans:
+     span.set_attribute(
+-        'gcp.vertex.agent.data',
+-        _safe_json_serialize([
++        "gcp.vertex.agent.data",
++        safe_json_serialize([
+             types.Content(role=content.role, parts=content.parts).model_dump(
+-                exclude_none=True, mode='json'
++                exclude_none=True, mode="json"
+             )
+             for content in data
+         ]),
+     )
+   else:
+-    span.set_attribute('gcp.vertex.agent.data', '{}')
++    span.set_attribute("gcp.vertex.agent.data", "{}")
+ 
+ 
+ def _build_compaction_attributes(
+@@ -466,20 +454,20 @@ def _build_compaction_attributes(
+   """Builds span attributes for event compaction tracing."""
+   attributes: dict[str, AttributeValue] = {
+       GEN_AI_SYSTEM: _guess_gemini_system_name(),
+-      GEN_AI_OPERATION_NAME: 'compact_events',
++      GEN_AI_OPERATION_NAME: "compact_events",
+       GEN_AI_CONVERSATION_ID: session_id,
+-      'gen_ai.compaction.trigger': trigger,
+-      'gen_ai.compaction.summarizer_type': summarizer_type,
+-      'gen_ai.compaction.event_count': event_count,
++      "gen_ai.compaction.trigger": trigger,
++      "gen_ai.compaction.summarizer_type": summarizer_type,
++      "gen_ai.compaction.event_count": event_count,
+   }
+   if token_threshold is not None:
+-    attributes['gen_ai.compaction.token_threshold'] = token_threshold
++    attributes["gen_ai.compaction.token_threshold"] = token_threshold
+   if event_retention_size is not None:
+-    attributes['gen_ai.compaction.event_retention_size'] = event_retention_size
++    attributes["gen_ai.compaction.event_retention_size"] = event_retention_size
+   if compaction_interval is not None:
+-    attributes['gen_ai.compaction.compaction_interval'] = compaction_interval
++    attributes["gen_ai.compaction.compaction_interval"] = compaction_interval
+   if overlap_size is not None:
+-    attributes['gen_ai.compaction.overlap_size'] = overlap_size
++    attributes["gen_ai.compaction.overlap_size"] = overlap_size
+   return attributes
+ 
+ 
+@@ -496,15 +484,15 @@ def _build_compaction_result_attributes(
+ 
+   attributes: dict[str, AttributeValue] = {}
+   compaction = compacted_event.actions.compaction
+-  attributes['gen_ai.compaction.result_event_id'] = compacted_event.id
++  attributes["gen_ai.compaction.result_event_id"] = compacted_event.id
+   if compaction.start_timestamp is not None:
+-    attributes['gen_ai.compaction.start_timestamp'] = compaction.start_timestamp
++    attributes["gen_ai.compaction.start_timestamp"] = compaction.start_timestamp
+   if compaction.end_timestamp is not None:
+-    attributes['gen_ai.compaction.end_timestamp'] = compaction.end_timestamp
++    attributes["gen_ai.compaction.end_timestamp"] = compaction.end_timestamp
+   return attributes
+ 
+ 
+-def _build_llm_request_for_trace(llm_request: LlmRequest) -> dict[str, Any]:
++def _build_llm_request_for_trace(llm_request: LlmRequest) -> dict[str, object]:
+   """Builds a dictionary representation of the LLM request for tracing.
+ 
+   This function prepares a dictionary representation of the LlmRequest
+@@ -519,18 +507,18 @@ def _build_llm_request_for_trace(llm_request: LlmRequest) -> dict[str, Any]:
+   """
+   # Some fields in LlmRequest are function pointers and cannot be serialized.
+   result = {
+-      'model': llm_request.model,
+-      'config': llm_request.config.model_dump(
+-          exclude_none=True, exclude='response_schema', mode='json'
++      "model": llm_request.model,
++      "config": llm_request.config.model_dump(
++          exclude_none=True, exclude="response_schema", mode="json"
+       ),
+-      'contents': [],
++      "contents": [],
+   }
+   # We do not want to send bytes data to the trace.
+   for content in llm_request.contents:
+     parts = [part for part in content.parts if not part.inline_data]
+-    result['contents'].append(
++    result["contents"].append(
+         types.Content(role=content.role, parts=parts).model_dump(
+-            exclude_none=True, mode='json'
++            exclude_none=True, mode="json"
+         )
+     )
+   return result
+@@ -538,39 +526,16 @@ def _build_llm_request_for_trace(llm_request: LlmRequest) -> dict[str, Any]:
+ 
+ def _telemetry_config_from_invocation_context(
+     invocation_context: InvocationContext | None,
+-) -> TelemetryConfig | None:
++) -> TelemetryConfig:
+   """Returns ``invocation_context.run_config.telemetry`` if reachable, else ``None``."""
+-  if invocation_context is None or invocation_context.run_config is None:
+-    return None
+-  return invocation_context.run_config.telemetry
+-
+-
+-# Defaults to true for now to preserve backward compatibility.
+-# Once prompt and response logging is well established in ADK, we might start
+-# a deprecation of request/response content in spans by switching the default
+-# to false.
+-def _should_add_request_response_to_spans(
+-    telemetry_config: TelemetryConfig | None = None,
+-) -> bool:
+-  """Returns whether to attach prompt/response content to ADK legacy spans.
+-
+-  Thin wrapper over :attr:`TelemetryConfig.should_add_content_to_legacy_spans`,
+-  which owns the precedence ladder. This is a separate knob from the OTel-spec
+-  ``OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`` path; its env fallback
+-  (``ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS``) defaults to enabled.
+-
+-  Args:
+-    telemetry_config: The per-request config, or ``None`` for the env-only path
+-      (modeled as an empty :class:`TelemetryConfig`).
+-
+-  Returns:
+-    Whether prompt/response content should be attached to ADK legacy spans.
+-  """
+-  cfg = telemetry_config if telemetry_config is not None else TelemetryConfig()
+-  return cfg.should_add_content_to_legacy_spans
++  if invocation_context is None:
++    return TelemetryConfig()
++  if (run_config := invocation_context.run_config) is None:
++    return TelemetryConfig()
++  return run_config.telemetry or TelemetryConfig()
+ 
+ 
+-@deprecated('Replaced by use_inference_span to support experimental semconv.')
++@deprecated("Replaced by use_inference_span to support experimental semconv.")
+ @contextmanager
+ def use_generate_content_span(
+     llm_request: LlmRequest,
+@@ -590,8 +555,8 @@ def use_generate_content_span(
+   common_attributes = {
+       GEN_AI_AGENT_NAME: invocation_context.agent.name,
+       GEN_AI_CONVERSATION_ID: invocation_context.session.id,
+-      'gcp.vertex.agent.event_id': model_response_event.id,
+-      'gcp.vertex.agent.invocation_id': invocation_context.invocation_id,
++      "gcp.vertex.agent.event_id": model_response_event.id,
++      "gcp.vertex.agent.invocation_id": invocation_context.invocation_id,
+   }
+   log_only_common_attributes = {}
+   if invocation_context.session.user_id is not None:
+@@ -631,8 +596,8 @@ async def use_inference_span(
+   common_attributes = {
+       GEN_AI_AGENT_NAME: invocation_context.agent.name,
+       GEN_AI_CONVERSATION_ID: invocation_context.session.id,
+-      'gcp.vertex.agent.event_id': model_response_event.id,
+-      'gcp.vertex.agent.invocation_id': invocation_context.invocation_id,
++      "gcp.vertex.agent.event_id": model_response_event.id,
++      "gcp.vertex.agent.invocation_id": invocation_context.invocation_id,
+   }
+   log_only_common_attributes = {}
+   if invocation_context.session.user_id is not None:
+@@ -644,12 +609,12 @@ async def use_inference_span(
+         log_only_common_attributes=log_only_common_attributes,
+         telemetry_config=telemetry_config,
+     ) as gc_span:
+-      if is_experimental_semconv(telemetry_config):
++      if telemetry_config.should_use_experimental_genai_semconv:
+         set_operation_details_common_attributes(
+             gc_span.operation_details_common_attributes,
++            telemetry_config,
+             common_attributes,
+             log_only_attributes=log_only_common_attributes,
+-            telemetry_config=telemetry_config,
+         )
+       try:
+         yield gc_span
+@@ -659,7 +624,7 @@ async def use_inference_span(
+             otel_logger,
+             gc_span.operation_details_attributes,
+             gc_span.operation_details_common_attributes,
+-            telemetry_config=telemetry_config,
++            telemetry_config,
+         )
+   else:
+     with _use_extra_generate_content_attributes(
+@@ -669,55 +634,11 @@ async def use_inference_span(
+       yield
+ 
+ 
+-def _should_log_prompt_response_content(
+-    telemetry_config: TelemetryConfig | None = None,
+-) -> bool:
+-  """Returns whether to emit prompt/response content on stable-semconv LogRecords.
+-
+-  Thin wrapper over :attr:`TelemetryConfig.should_add_content_to_logs`, which
+-  owns the precedence ladder. ``SPAN_ONLY`` puts content on the span, not the
+-  LogRecord, so it resolves to False here even though it is a "capture" mode.
+-
+-  Args:
+-    telemetry_config: The per-request config, or ``None`` for the env-only path
+-      (modeled as an empty :class:`TelemetryConfig`).
+-
+-  Returns:
+-    Whether prompt/response content should be emitted on stable-semconv
+-    LogRecords.
+-  """
+-  cfg = telemetry_config if telemetry_config is not None else TelemetryConfig()
+-  return cfg.should_add_content_to_logs
+-
+-
+-def _serialize_content(content: types.ContentUnion) -> AnyValue:
+-  if content is None:
+-    return None
+-  if isinstance(content, BaseModel):
+-    return content.model_dump()
+-  if isinstance(content, str):
+-    return content
+-  if isinstance(content, list):
+-    return [_serialize_content(part) for part in content]
+-  return _safe_json_serialize(content)
+-
+-
+-def _serialize_content_with_elision(
+-    content: types.ContentUnion | None,
+-    telemetry_config: TelemetryConfig | None = None,
+-) -> AnyValue:
+-  if not _should_log_prompt_response_content(telemetry_config):
+-    return USER_CONTENT_ELIDED
+-  if content is None:
+-    return None
+-  return _serialize_content(content)
+-
+-
+ def _instrumented_with_opentelemetry_instrumentation_google_genai() -> bool:
+   maybe_wrapped_function = Models.generate_content
+-  while wrapped := getattr(maybe_wrapped_function, '__wrapped__', None):
++  while wrapped := getattr(maybe_wrapped_function, "__wrapped__", None):
+     if (
+-        'opentelemetry/instrumentation/google_genai'
++        "opentelemetry/instrumentation/google_genai"
+         in maybe_wrapped_function.__code__.co_filename
+     ):
+       return True
+@@ -746,10 +667,10 @@ def _use_extra_generate_content_attributes(
+     from opentelemetry.instrumentation.google_genai import GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY
+   except (ImportError, AttributeError):
+     logger.warning(
+-        'opentelemetry-instrumentor-google-genai is installed but has'
+-        ' insufficient version,'
+-        + ' so some tracing dependent features may not work properly.'
+-        + ' Please upgrade to version to 0.6b0 or above.'
++        "opentelemetry-instrumentor-google-genai is installed but has"
++        " insufficient version,"
++        + " so some tracing dependent features may not work properly."
++        + " Please upgrade to version to 0.6b0 or above."
+     )
+     yield
+ 
+@@ -783,7 +704,7 @@ def _is_gemini_agent(agent: BaseAgent) -> bool:
+   if not isinstance(agent, LlmAgent):
+     return False
+ 
+-  model = agent.model if agent.model != '' else agent._default_model
++  model = agent.model if agent.model != "" else agent._default_model
+   model_name = model if isinstance(model, str) else model.model
+   return is_gemini_model(model_name)
+ 
+@@ -793,8 +714,8 @@ def _set_common_generate_content_attributes(
+     llm_request: LlmRequest,
+     common_attributes: Mapping[str, AttributeValue],
+ ):
+-  span.set_attribute(GEN_AI_OPERATION_NAME, 'generate_content')
+-  span.set_attribute(GEN_AI_REQUEST_MODEL, llm_request.model or '')
++  span.set_attribute(GEN_AI_OPERATION_NAME, "generate_content")
++  span.set_attribute(GEN_AI_REQUEST_MODEL, llm_request.model or "")
+   span.set_attributes(common_attributes)
+ 
+ 
+@@ -805,6 +726,7 @@ def _use_native_generate_content_span_stable_semconv(
+     log_only_common_attributes: Mapping[str, AttributeValue] | None = None,
+     telemetry_config: TelemetryConfig | None = None,
+ ) -> Iterator[GenerateContentSpan]:
++  telemetry_config = telemetry_config or TelemetryConfig()
+   with tracer.start_as_current_span(
+       f"generate_content {llm_request.model or ''}"
+   ) as span:
+@@ -816,19 +738,14 @@ def _use_native_generate_content_span_stable_semconv(
+ 
+     otel_logger.emit(
+         LogRecord(
+-            event_name='gen_ai.system.message',
+-            body={
+-                'content': _serialize_content_with_elision(
+-                    llm_request.config.system_instruction,
+-                    telemetry_config=telemetry_config,
+-                )
+-            },
++            event_name=GEN_AI_SYSTEM_MESSAGE_EVENT,
++            body=system_message_body(llm_request, telemetry_config),
+             attributes={GEN_AI_SYSTEM: _guess_gemini_system_name()},
+         )
+     )
+     user_message_attributes = {GEN_AI_SYSTEM: _guess_gemini_system_name()}
+     if (
+-        _should_log_prompt_response_content(telemetry_config)
++        telemetry_config.should_add_content_to_logs
+         and log_only_common_attributes
+     ):
+       user_id = log_only_common_attributes.get(USER_ID)
+@@ -838,12 +755,8 @@ def _use_native_generate_content_span_stable_semconv(
+     for content in llm_request.contents:
+       otel_logger.emit(
+           LogRecord(
+-              event_name='gen_ai.user.message',
+-              body={
+-                  'content': _serialize_content_with_elision(
+-                      content, telemetry_config=telemetry_config
+-                  )
+-              },
++              event_name=GEN_AI_USER_MESSAGE_EVENT,
++              body=user_message_body(content, telemetry_config),
+               attributes=user_message_attributes,
+           )
+       )
+@@ -855,10 +768,10 @@ def _use_native_generate_content_span_stable_semconv(
+ async def _use_native_generate_content_span(
+     llm_request: LlmRequest,
+     common_attributes: Mapping[str, AttributeValue],
++    telemetry_config: TelemetryConfig,
+     log_only_common_attributes: Mapping[str, AttributeValue] | None = None,
+-    telemetry_config: TelemetryConfig | None = None,
+ ) -> AsyncIterator[GenerateContentSpan]:
+-  if not is_experimental_semconv(telemetry_config):
++  if not telemetry_config.should_use_experimental_genai_semconv:
+     with _use_native_generate_content_span_stable_semconv(
+         llm_request,
+         common_attributes,
+@@ -871,7 +784,6 @@ async def _use_native_generate_content_span(
+   with tracer.start_as_current_span(
+       f"generate_content {llm_request.model or ''}"
+   ) as span:
+-
+     _set_common_generate_content_attributes(
+         span, llm_request, common_attributes
+     )
+@@ -890,13 +802,13 @@ class GenerateContentSpan:
+   """
+ 
+   def __init__(self, span: Span):
+-    self.span = span
+-    self.operation_details_attributes = {}
+-    self.operation_details_common_attributes = {}
++    self.span: Final = span
++    self.operation_details_attributes: dict[str, AttributeValue] = {}
++    self.operation_details_common_attributes: dict[str, AttributeValue] = {}
+ 
+ 
+ @deprecated(
+-    'Replaced by trace_inference_result to support experimental semconv.'
++    "Replaced by trace_inference_result to support experimental semconv."
+ )
+ def trace_generate_content_result(span: Span | None, llm_response: LlmResponse):
+   """Trace result of the inference in generate_content span."""
+@@ -913,14 +825,8 @@ def trace_generate_content_result(span: Span | None, llm_response: LlmResponse):
+ 
+   otel_logger.emit(
+       LogRecord(
+-          event_name='gen_ai.choice',
+-          body={
+-              'content': _serialize_content_with_elision(llm_response.content),
+-              'index': 0,  # ADK always returns a single candidate
+-          }
+-          | {'finish_reason': llm_response.finish_reason.value}
+-          if llm_response.finish_reason is not None
+-          else {},
++          event_name=GEN_AI_CHOICE_EVENT,
++          body=choice_body(llm_response, TelemetryConfig()),
+           attributes={GEN_AI_SYSTEM: _guess_gemini_system_name()},
+       )
+   )
+@@ -950,7 +856,7 @@ def trace_inference_result(
+     span.set_attribute(GEN_AI_RESPONSE_FINISH_REASONS, [finish_reason.lower()])
+   _set_usage_metadata_attributes(span, llm_response.usage_metadata)
+ 
+-  if is_experimental_semconv(telemetry_config) and isinstance(
++  if telemetry_config.should_use_experimental_genai_semconv and isinstance(
+       gc_span, GenerateContentSpan
+   ):
+     set_operation_details_attributes_from_response(
+@@ -962,18 +868,9 @@ def trace_inference_result(
+   else:
+     otel_logger.emit(
+         LogRecord(
+-            event_name='gen_ai.choice',
+-            body={
+-                'content': _serialize_content_with_elision(
+-                    llm_response.content,
+-                    telemetry_config=telemetry_config,
+-                ),
+-                'index': 0,  # ADK always returns a single candidate
+-            }
+-            | (
+-                {'finish_reason': llm_response.finish_reason.value}
+-                if llm_response.finish_reason is not None
+-                else {}
++            event_name=GEN_AI_CHOICE_EVENT,
++            body=choice_body(
++                llm_response, telemetry_config or TelemetryConfig()
+             ),
+             attributes={GEN_AI_SYSTEM: _guess_gemini_system_name()},
+         )
+diff --git a/tests/unittests/telemetry/test_spans.py b/tests/unittests/telemetry/test_spans.py
+index 9fe767cb..3d8ec09a 100644
+--- a/tests/unittests/telemetry/test_spans.py
++++ b/tests/unittests/telemetry/test_spans.py
+@@ -27,10 +27,10 @@ from google.adk.models.llm_request import LlmRequest
+ from google.adk.models.llm_response import LlmResponse
+ from google.adk.sessions.in_memory_session_service import InMemorySessionService
+ from google.adk.telemetry._experimental_semconv import _safe_json_serialize_no_whitespaces
+-from google.adk.telemetry.tracing import _safe_json_serialize
+ from google.adk.telemetry.tracing import _use_extra_generate_content_attributes
+ from google.adk.telemetry.tracing import ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS
+ from google.adk.telemetry.tracing import GCP_MCP_SERVER_DESTINATION_ID
++from google.adk.telemetry.tracing import safe_json_serialize
+ from google.adk.telemetry.tracing import trace_agent_invocation
+ from google.adk.telemetry.tracing import trace_call_llm
+ from google.adk.telemetry.tracing import trace_inference_result
+@@ -1485,7 +1485,7 @@ def test_trace_tool_call_with_standard_error(
+ def test_safe_json_serialize_circular_dict_returns_not_serializable():
+   obj = {}
+   obj['self'] = obj
+-  assert _safe_json_serialize(obj) == '<not serializable>'
++  assert safe_json_serialize(obj) == '<not serializable>'
+ 
+ 
+ def test_safe_json_serialize_no_whitespaces_circular_dict_returns_not_serializable():
+diff --git a/tests/unittests/telemetry/test_telemetry_context.py b/tests/unittests/telemetry/test_telemetry_context.py
+index f496b72e..b3664f1c 100644
+--- a/tests/unittests/telemetry/test_telemetry_context.py
++++ b/tests/unittests/telemetry/test_telemetry_context.py
+@@ -25,12 +25,8 @@ from google.adk.models.llm_response import LlmResponse
+ from google.adk.telemetry import ContentCapturingMode
+ from google.adk.telemetry import TelemetryConfig
+ from google.adk.telemetry import tracing
+-from google.adk.telemetry._experimental_semconv import get_content_capturing_mode
+-from google.adk.telemetry._experimental_semconv import is_experimental_semconv
+ from google.adk.telemetry._experimental_semconv import set_operation_details_common_attributes
+ from google.adk.telemetry.context import ADK_TELEMETRY_IGNORE_RUN_CONFIG
+-from google.adk.telemetry.tracing import _should_add_request_response_to_spans
+-from google.adk.telemetry.tracing import _should_log_prompt_response_content
+ from google.adk.telemetry.tracing import trace_inference_result
+ from google.genai.types import Part
+ from opentelemetry.sdk.trace import TracerProvider
+@@ -201,7 +197,7 @@ def test_capture_mode_env_invalid_values_treated_as_disabled(
+   ``test_capture_mode_env_legacy_*``.
+   """
+   monkeypatch.setenv(_ENV_CAPTURE, invalid)
+-  assert get_content_capturing_mode() == ''
++  assert TelemetryConfig().content_capturing_mode_value == ''
+ 
+ 
+ @pytest.mark.parametrize('legacy', ['true', 'TRUE', 'True', '1'])
+@@ -217,7 +213,7 @@ def test_capture_mode_env_legacy_values_coerced_to_event_only(
+   Coercion preserves observable behavior for existing deployments.
+   """
+   monkeypatch.setenv(_ENV_CAPTURE, legacy)
+-  assert get_content_capturing_mode() == 'EVENT_ONLY', (
++  assert TelemetryConfig().content_capturing_mode_value == 'EVENT_ONLY', (
+       f"legacy env value {legacy!r} should coerce to 'EVENT_ONLY' for"
+       ' back-compat'
+   )
+@@ -234,7 +230,7 @@ def test_capture_mode_env_legacy_coercion_is_silent(
+   with caplog.at_level(
+       'WARNING', logger='google.adk.telemetry._experimental_semconv'
+   ):
+-    assert get_content_capturing_mode() == 'EVENT_ONLY'
++    assert TelemetryConfig().content_capturing_mode_value == 'EVENT_ONLY'
+   assert not caplog.records, (
+       'legacy-value coercion must be silent; got log records:'
+       f' {[(r.levelname, r.message) for r in caplog.records]}'
+@@ -471,9 +467,9 @@ def _run_set_common_attrs(
+   out: dict = {}
+   set_operation_details_common_attributes(
+       out,
++      telemetry_config or TelemetryConfig(),
+       {'gen_ai.operation.name': 'chat'},
+       log_only_attributes={'gen_ai.user.id': 'user-123'},
+-      telemetry_config=telemetry_config,
+   )
+   return out
+ 
+@@ -561,12 +557,12 @@ def test_admin_lock_value_parsing(
+       genai_semconv_stability_opt_in='experimental',
+       capture_message_content=ContentCapturingMode.EVENT_ONLY,
+   )
+-  assert is_experimental_semconv(cfg) is (not locked)
+-  assert _should_log_prompt_response_content(cfg) is (not locked)
+-  assert bool(get_content_capturing_mode(cfg)) is (not locked)
++  assert cfg.should_use_experimental_genai_semconv is (not locked)
++  assert cfg.should_add_content_to_logs is (not locked)
++  assert bool(cfg.content_capturing_mode_value) is (not locked)
+   # SPAN-bearing knob: EVENT_ONLY does not enable spans, so when unlocked the
+   # cfg disables span capture; when locked the env default (on) wins.
+-  assert _should_add_request_response_to_spans(cfg) is locked
++  assert cfg.should_add_content_to_legacy_spans is locked
+ 
+ 
+ def _make_test_runner(
+@@ -1045,7 +1041,5 @@ async def test_runner_invocation_with_admin_lock_ignores_span_capture_override(
+   assert all(v == '{}' for v in llm_request_attrs), (
+       'admin lock + env=false should suppress the legacy ADK span'
+       ' content attribute regardless of per-request capture=True; some'
+-      ' call site bypassed the lock guard in'
+-      ' _should_add_request_response_to_spans. attrs='
+-      f'{llm_request_attrs}'
++      ' call site bypassed the lock guard. attrs={llm_request_attrs}'
+   )

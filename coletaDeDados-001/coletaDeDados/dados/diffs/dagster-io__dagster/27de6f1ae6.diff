@@ -1,0 +1,457 @@
+diff --git a/docs/sphinx/sections/api/apidocs/libraries/dagster-dbt.rst b/docs/sphinx/sections/api/apidocs/libraries/dagster-dbt.rst
+index d36635b988..1d07990b60 100644
+--- a/docs/sphinx/sections/api/apidocs/libraries/dagster-dbt.rst
++++ b/docs/sphinx/sections/api/apidocs/libraries/dagster-dbt.rst
+@@ -26,8 +26,6 @@ Assets (dbt Core)
+ 
+ .. autofunction:: load_assets_from_dbt_manifest
+ 
+-.. autoclass:: DbtManifestAssetSelection
+-
+ Ops (dbt Core)
+ ==============
+ 
+diff --git a/python_modules/libraries/dagster-dbt/dagster_dbt/__init__.py b/python_modules/libraries/dagster-dbt/dagster_dbt/__init__.py
+index 4960746066..97fe7887bd 100644
+--- a/python_modules/libraries/dagster-dbt/dagster_dbt/__init__.py
++++ b/python_modules/libraries/dagster-dbt/dagster_dbt/__init__.py
+@@ -2,7 +2,6 @@
+     load_assets_from_dbt_manifest as load_assets_from_dbt_manifest,
+     load_assets_from_dbt_project as load_assets_from_dbt_project,
+ )
+-from .asset_selection import DbtManifestAssetSelection as DbtManifestAssetSelection
+ from .cli import (
+     DbtCliClientResource as DbtCliClientResource,
+     DbtCliOutput as DbtCliOutput,
+diff --git a/python_modules/libraries/dagster-dbt/dagster_dbt/asset_selection.py b/python_modules/libraries/dagster-dbt/dagster_dbt/asset_selection.py
+deleted file mode 100644
+index add82806fb..0000000000
+--- a/python_modules/libraries/dagster-dbt/dagster_dbt/asset_selection.py
++++ /dev/null
+@@ -1,68 +0,0 @@
+-from typing import AbstractSet, Optional
+-
+-import dagster._check as check
+-from dagster import AssetKey, AssetSelection
+-from dagster._annotations import experimental
+-from dagster._core.definitions.asset_graph import AssetGraph
+-
+-from dagster_dbt.asset_utils import (
+-    is_non_asset_node,
+-)
+-from dagster_dbt.utils import ASSET_RESOURCE_TYPES, select_unique_ids_from_manifest
+-
+-from .cli.resources_v2 import DbtManifest
+-
+-
+-@experimental
+-class DbtManifestAssetSelection(AssetSelection):
+-    """Defines a selection of assets from a dbt manifest wrapper and a dbt selection string.
+-
+-    Args:
+-        manifest (DbtManifest): The dbt manifest wrapper.
+-        select (str): A dbt selection string to specify a set of dbt resources.
+-        exclude (Optional[str]): A dbt selection string to exclude a set of dbt resources.
+-
+-    Example:
+-        .. code-block:: python
+-
+-            manifest = DbtManifest.read("path/to/manifest.json")
+-
+-            # Build the selection from the manifest.
+-            # Select all dbt assets that have the tag "foo" and are in the path "marts/finance".
+-            my_selection = manifest.build_asset_selection(
+-                dbt_select="tag:foo,path:marts/finance",
+-            )
+-
+-            # Or, manually build the same selection.
+-            my_selection = DbtManifestAssetSelection(
+-                manifest=manifest,
+-                select="tag:foo,path:marts/finance",
+-            )
+-    """
+-
+-    def __init__(
+-        self,
+-        manifest: DbtManifest,
+-        select: str = "fqn:*",
+-        exclude: Optional[str] = None,
+-    ) -> None:
+-        self.manifest = check.inst_param(manifest, "manifest", DbtManifest)
+-        self.select = check.str_param(select, "select")
+-        self.exclude = check.opt_str_param(exclude, "exclude", default="")
+-
+-    def resolve_inner(self, asset_graph: AssetGraph) -> AbstractSet[AssetKey]:
+-        dbt_nodes = self.manifest.node_info_by_dbt_unique_id
+-
+-        keys = set()
+-        for unique_id in select_unique_ids_from_manifest(
+-            select=self.select,
+-            exclude=self.exclude,
+-            manifest_json=self.manifest.raw_manifest,
+-        ):
+-            node_info = dbt_nodes[unique_id]
+-            is_dbt_asset = node_info["resource_type"] in ASSET_RESOURCE_TYPES
+-            if is_dbt_asset and not is_non_asset_node(node_info):
+-                asset_key = self.manifest.node_info_to_asset_key(node_info)
+-                keys.add(asset_key)
+-
+-        return keys
+diff --git a/python_modules/libraries/dagster-dbt/dagster_dbt/cli/resources_v2.py b/python_modules/libraries/dagster-dbt/dagster_dbt/cli/resources_v2.py
+index 66ebb74c40..7f9c4014ed 100644
+--- a/python_modules/libraries/dagster-dbt/dagster_dbt/cli/resources_v2.py
++++ b/python_modules/libraries/dagster-dbt/dagster_dbt/cli/resources_v2.py
+@@ -6,12 +6,13 @@
+ import time
+ from dataclasses import dataclass
+ from pathlib import Path
+-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
++from typing import AbstractSet, Any, Dict, Iterator, List, Mapping, Optional, Sequence, Union
+ 
+ import dateutil.parser
+ from dagster import (
+     AssetKey,
+     AssetObservation,
++    AssetSelection,
+     ConfigurableResource,
+     OpExecutionContext,
+     Output,
+@@ -19,7 +20,7 @@
+     get_dagster_logger,
+ )
+ from dagster._annotations import experimental
+-from dagster._core.definitions.asset_selection import AssetSelection
++from dagster._core.definitions.asset_graph import AssetGraph
+ from dagster._core.errors import DagsterInvalidInvocationError
+ from dbt.contracts.results import NodeStatus
+ from dbt.node_types import NodeType
+@@ -30,8 +31,10 @@
+     default_asset_key_fn,
+     default_description_fn,
+     default_metadata_fn,
++    is_non_asset_node,
+     output_name_fn,
+ )
++from ..utils import ASSET_RESOURCE_TYPES, select_unique_ids_from_manifest
+ 
+ logger = get_dagster_logger()
+ 
+@@ -249,8 +252,6 @@ def build_asset_selection(
+         Returns:
+             AssetSelection: An asset selection for the selected dbt nodes.
+         """
+-        from ..asset_selection import DbtManifestAssetSelection
+-
+         return DbtManifestAssetSelection(
+             manifest=self,
+             select=dbt_select,
+@@ -319,6 +320,61 @@ def get_subset_selection_for_context(
+         return union_selected_dbt_resources
+ 
+ 
++@experimental
++class DbtManifestAssetSelection(AssetSelection):
++    """Defines a selection of assets from a dbt manifest wrapper and a dbt selection string.
++
++    Args:
++        manifest (DbtManifest): The dbt manifest wrapper.
++        select (str): A dbt selection string to specify a set of dbt resources.
++        exclude (Optional[str]): A dbt selection string to exclude a set of dbt resources.
++
++    Example:
++        .. code-block:: python
++
++            manifest = DbtManifest.read("path/to/manifest.json")
++
++            # Build the selection from the manifest.
++            # Select all dbt assets that have the tag "foo" and are in the path "marts/finance".
++            my_selection = manifest.build_asset_selection(
++                dbt_select="tag:foo,path:marts/finance",
++            )
++
++            # Or, manually build the same selection.
++            my_selection = DbtManifestAssetSelection(
++                manifest=manifest,
++                select="tag:foo,path:marts/finance",
++            )
++    """
++
++    def __init__(
++        self,
++        manifest: DbtManifest,
++        select: str = "fqn:*",
++        exclude: Optional[str] = None,
++    ) -> None:
++        self.manifest = check.inst_param(manifest, "manifest", DbtManifest)
++        self.select = check.str_param(select, "select")
++        self.exclude = check.opt_str_param(exclude, "exclude", default="")
++
++    def resolve_inner(self, asset_graph: AssetGraph) -> AbstractSet[AssetKey]:
++        dbt_nodes = self.manifest.node_info_by_dbt_unique_id
++
++        keys = set()
++        for unique_id in select_unique_ids_from_manifest(
++            select=self.select,
++            exclude=self.exclude,
++            manifest_json=self.manifest.raw_manifest,
++        ):
++            node_info = dbt_nodes[unique_id]
++            is_dbt_asset = node_info["resource_type"] in ASSET_RESOURCE_TYPES
++            if is_dbt_asset and not is_non_asset_node(node_info):
++                asset_key = self.manifest.node_info_to_asset_key(node_info)
++                keys.add(asset_key)
++
++        return keys
++
++
+ @dataclass
+ class DbtCliEventMessage:
+     """Represents a dbt CLI event."""
+diff --git a/python_modules/libraries/dagster-dbt/dagster_dbt_tests/cli/test_asset_selection.py b/python_modules/libraries/dagster-dbt/dagster_dbt_tests/cli/test_asset_selection.py
+new file mode 100644
+index 0000000000..9155c91453
+--- /dev/null
++++ b/python_modules/libraries/dagster-dbt/dagster_dbt_tests/cli/test_asset_selection.py
+@@ -0,0 +1,118 @@
++from typing import Optional, Set
++
++import pytest
++from dagster._core.definitions.asset_graph import AssetGraph
++from dagster._core.definitions.events import AssetKey
++from dagster._utils import file_relative_path
++from dagster_dbt.asset_decorator import dbt_assets
++from dagster_dbt.cli.resources_v2 import DbtManifest
++
++manifest_path = file_relative_path(__file__, "../sample_manifest.json")
++manifest = DbtManifest.read(path=manifest_path)
++
++
++@pytest.mark.parametrize(
++    ["select", "exclude", "expected_asset_names"],
++    [
++        (
++            "fqn:*",
++            None,
++            {
++                "sort_by_calories",
++                "cold_schema/sort_cold_cereals_by_calories",
++                "subdir_schema/least_caloric",
++                "sort_hot_cereals_by_calories",
++                "orders_snapshot",
++                "cereals",
++            },
++        ),
++        (
++            "+least_caloric",
++            None,
++            {"sort_by_calories", "subdir_schema/least_caloric", "cereals"},
++        ),
++        (
++            "sort_by_calories least_caloric",
++            None,
++            {"sort_by_calories", "subdir_schema/least_caloric"},
++        ),
++        (
++            "tag:bar+",
++            None,
++            {
++                "sort_by_calories",
++                "cold_schema/sort_cold_cereals_by_calories",
++                "subdir_schema/least_caloric",
++                "sort_hot_cereals_by_calories",
++                "orders_snapshot",
++            },
++        ),
++        (
++            "tag:foo",
++            None,
++            {"sort_by_calories", "cold_schema/sort_cold_cereals_by_calories"},
++        ),
++        (
++            "tag:foo,tag:bar",
++            None,
++            {"sort_by_calories"},
++        ),
++        (
++            None,
++            "sort_hot_cereals_by_calories",
++            {
++                "sort_by_calories",
++                "cold_schema/sort_cold_cereals_by_calories",
++                "subdir_schema/least_caloric",
++                "cereals",
++                "orders_snapshot",
++            },
++        ),
++        (
++            None,
++            "+least_caloric",
++            {
++                "cold_schema/sort_cold_cereals_by_calories",
++                "sort_hot_cereals_by_calories",
++                "orders_snapshot",
++            },
++        ),
++        (
++            None,
++            "sort_by_calories least_caloric",
++            {
++                "cold_schema/sort_cold_cereals_by_calories",
++                "sort_hot_cereals_by_calories",
++                "orders_snapshot",
++                "cereals",
++            },
++        ),
++        (
++            None,
++            "tag:foo",
++            {
++                "subdir_schema/least_caloric",
++                "sort_hot_cereals_by_calories",
++                "orders_snapshot",
++                "cereals",
++            },
++        ),
++    ],
++)
++def test_dbt_asset_selection(
++    select: Optional[str], exclude: Optional[str], expected_asset_names: Set[str]
++) -> None:
++    expected_asset_keys = {AssetKey(key.split("/")) for key in expected_asset_names}
++
++    @dbt_assets(manifest=manifest)
++    def my_dbt_assets():
++        ...
++
++    asset_graph = AssetGraph.from_assets([my_dbt_assets])
++    asset_selection = manifest.build_asset_selection(
++        dbt_select=select or "fqn:*",
++        dbt_exclude=exclude,
++    )
++    selected_asset_keys = asset_selection.resolve(all_assets=asset_graph)
++
++    assert selected_asset_keys == expected_asset_keys
+diff --git a/python_modules/libraries/dagster-dbt/dagster_dbt_tests/test_asset_selection.py b/python_modules/libraries/dagster-dbt/dagster_dbt_tests/test_asset_selection.py
+deleted file mode 100644
+index a3b1bd3ece..0000000000
+--- a/python_modules/libraries/dagster-dbt/dagster_dbt_tests/test_asset_selection.py
++++ /dev/null
+@@ -1,118 +0,0 @@
+-from typing import Optional, Set
+-
+-import pytest
+-from dagster._core.definitions.asset_graph import AssetGraph
+-from dagster._core.definitions.events import AssetKey
+-from dagster._utils import file_relative_path
+-from dagster_dbt.asset_decorator import dbt_assets
+-from dagster_dbt.cli.resources_v2 import DbtManifest
+-
+-manifest_path = file_relative_path(__file__, "sample_manifest.json")
+-manifest = DbtManifest.read(path=manifest_path)
+-
+-
+-@pytest.mark.parametrize(
+-    ["select", "exclude", "expected_asset_names"],
+-    [
+-        (
+-            "fqn:*",
+-            None,
+-            {
+-                "sort_by_calories",
+-                "cold_schema/sort_cold_cereals_by_calories",
+-                "subdir_schema/least_caloric",
+-                "sort_hot_cereals_by_calories",
+-                "orders_snapshot",
+-                "cereals",
+-            },
+-        ),
+-        (
+-            "+least_caloric",
+-            None,
+-            {"sort_by_calories", "subdir_schema/least_caloric", "cereals"},
+-        ),
+-        (
+-            "sort_by_calories least_caloric",
+-            None,
+-            {"sort_by_calories", "subdir_schema/least_caloric"},
+-        ),
+-        (
+-            "tag:bar+",
+-            None,
+-            {
+-                "sort_by_calories",
+-                "cold_schema/sort_cold_cereals_by_calories",
+-                "subdir_schema/least_caloric",
+-                "sort_hot_cereals_by_calories",
+-                "orders_snapshot",
+-            },
+-        ),
+-        (
+-            "tag:foo",
+-            None,
+-            {"sort_by_calories", "cold_schema/sort_cold_cereals_by_calories"},
+-        ),
+-        (
+-            "tag:foo,tag:bar",
+-            None,
+-            {"sort_by_calories"},
+-        ),
+-        (
+-            None,
+-            "sort_hot_cereals_by_calories",
+-            {
+-                "sort_by_calories",
+-                "cold_schema/sort_cold_cereals_by_calories",
+-                "subdir_schema/least_caloric",
+-                "cereals",
+-                "orders_snapshot",
+-            },
+-        ),
+-        (
+-            None,
+-            "+least_caloric",
+-            {
+-                "cold_schema/sort_cold_cereals_by_calories",
+-                "sort_hot_cereals_by_calories",
+-                "orders_snapshot",
+-            },
+-        ),
+-        (
+-            None,
+-            "sort_by_calories least_caloric",
+-            {
+-                "cold_schema/sort_cold_cereals_by_calories",
+-                "sort_hot_cereals_by_calories",
+-                "orders_snapshot",
+-                "cereals",
+-            },
+-        ),
+-        (
+-            None,
+-            "tag:foo",
+-            {
+-                "subdir_schema/least_caloric",
+-                "sort_hot_cereals_by_calories",
+-                "orders_snapshot",
+-                "cereals",
+-            },
+-        ),
+-    ],
+-)
+-def test_dbt_asset_selection(
+-    select: Optional[str], exclude: Optional[str], expected_asset_names: Set[str]
+-) -> None:
+-    expected_asset_keys = {AssetKey(key.split("/")) for key in expected_asset_names}
+-
+-    @dbt_assets(manifest=manifest)
+-    def my_dbt_assets():
+-        ...
+-
+-    asset_graph = AssetGraph.from_assets([my_dbt_assets])
+-    asset_selection = manifest.build_asset_selection(
+-        dbt_select=select or "fqn:*",
+-        dbt_exclude=exclude,
+-    )
+-    selected_asset_keys = asset_selection.resolve(all_assets=asset_graph)
+-
+-    assert selected_asset_keys == expected_asset_keys

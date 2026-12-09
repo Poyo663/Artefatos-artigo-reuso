@@ -1,0 +1,453 @@
+diff --git a/airflow/models/base.py b/airflow/models/base.py
+index 31b6f9538f..1cde7d7561 100644
+--- a/airflow/models/base.py
++++ b/airflow/models/base.py
+@@ -46,6 +46,7 @@ def _get_schema():
+ 
+ metadata = MetaData(schema=_get_schema(), naming_convention=naming_convention)
+ mapper_registry = registry(metadata=metadata)
++_sentinel = object()
+ 
+ Base: Any = mapper_registry.generate_base()
+ 
+diff --git a/airflow/models/baseoperator.py b/airflow/models/baseoperator.py
+index 72fa1aff26..8636dd6c2e 100644
+--- a/airflow/models/baseoperator.py
++++ b/airflow/models/baseoperator.py
+@@ -32,6 +32,7 @@ import logging
+ import sys
+ import warnings
+ from datetime import datetime, timedelta
++from functools import total_ordering, wraps
+ from inspect import signature
+ from types import FunctionType
+ from typing import (
+@@ -75,6 +76,7 @@ from airflow.models.abstractoperator import (
+     DEFAULT_WEIGHT_RULE,
+     AbstractOperator,
+ )
++from airflow.models.base import _sentinel
+ from airflow.models.mappedoperator import OperatorPartial, validate_mapping_kwargs
+ from airflow.models.param import ParamsDict
+ from airflow.models.pool import Pool
+@@ -215,6 +217,7 @@ _PARTIAL_DEFAULTS: dict[str, Any] = {
+     "weight_rule": DEFAULT_WEIGHT_RULE,
+     "inlets": [],
+     "outlets": [],
++    "allow_nested_operators": True,
+ }
+ 
+ 
+@@ -265,6 +268,7 @@ def partial(
+     doc_yaml: str | None | ArgNotSet = NOTSET,
+     doc_rst: str | None | ArgNotSet = NOTSET,
+     logger_name: str | None | ArgNotSet = NOTSET,
++    allow_nested_operators: bool = True,
+     **kwargs,
+ ) -> OperatorPartial:
+     from airflow.models.dag import DagContext
+@@ -331,6 +335,7 @@ def partial(
+         "doc_rst": doc_rst,
+         "doc_yaml": doc_yaml,
+         "logger_name": logger_name,
++        "allow_nested_operators": allow_nested_operators,
+     }
+ 
+     # Inject DAG-level default args into args provided to this function.
+@@ -365,6 +370,35 @@ def partial(
+     )
+ 
+ 
++class ExecutorSafeguard:
++    """
++    The ExecutorSafeguard decorator.
++
++    Checks if the execute method of an operator isn't manually called outside
++    the TaskInstance as we want to avoid bad mixing between decorated and
++    classic operators.
++    """
++
++    test_mode = conf.getboolean("core", "unit_test_mode")
++
++    @classmethod
++    def decorator(cls, func):
++        @wraps(func)
++        def wrapper(self, *args, **kwargs):
++            from airflow.decorators.base import DecoratedOperator
++
++            sentinel = kwargs.pop(f"{self.__class__.__name__}__sentinel", None)
++
++            if not cls.test_mode and not sentinel == _sentinel and not isinstance(self, DecoratedOperator):
++                message = f"{self.__class__.__name__}.{func.__name__} cannot be called outside TaskInstance!"
++                if not self.allow_nested_operators:
++                    raise AirflowException(message)
++                self.log.warning(message)
++            return func(self, *args, **kwargs)
++
++        return wrapper
++
++
+ class BaseOperatorMeta(abc.ABCMeta):
+     """Metaclass of BaseOperator."""
+ 
+@@ -396,7 +430,7 @@ class BaseOperatorMeta(abc.ABCMeta):
+ 
+         fixup_decorator_warning_stack(func)
+ 
+-        @functools.wraps(func)
++        @wraps(func)
+         def apply_defaults(self: BaseOperator, *args: Any, **kwargs: Any) -> Any:
+             from airflow.models.dag import DagContext
+             from airflow.utils.task_group import TaskGroupContext
+@@ -464,6 +498,9 @@ class BaseOperatorMeta(abc.ABCMeta):
+         return cast(T, apply_defaults)
+ 
+     def __new__(cls, name, bases, namespace, **kwargs):
++        execute_method = namespace.get("execute")
++        if callable(execute_method) and not getattr(execute_method, "__isabstractmethod__", False):
++            namespace["execute"] = ExecutorSafeguard().decorator(execute_method)
+         new_cls = super().__new__(cls, name, bases, namespace, **kwargs)
+         with contextlib.suppress(KeyError):
+             # Update the partial descriptor with the class method, so it calls the actual function
+@@ -475,9 +512,9 @@ class BaseOperatorMeta(abc.ABCMeta):
+         return new_cls
+ 
+ 
+-@functools.total_ordering
++@total_ordering
+ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
+-    """
++    r"""
+     Abstract base class for all operators.
+ 
+     Since operators create objects that become nodes in the DAG, BaseOperator
+@@ -672,6 +709,21 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
+         If set to `None` (default), the logger name will fall back to
+         `airflow.task.operators.{class.__module__}.{class.__name__}` (e.g. SimpleHttpOperator will have
+         *airflow.task.operators.airflow.providers.http.operators.http.SimpleHttpOperator* as logger).
++    :param allow_nested_operators: if True, when an operator is executed within another one a warning message
++        will be logged. If False, then an exception will be raised if the operator is badly used (e.g. nested
++        within another one). In future releases of Airflow this parameter will be removed and an exception
++        will always be thrown when operators are nested within each other (default is True).
++
++        **Example**: example of a bad operator mixin usage::
++
++            @task(provide_context=True)
++            def say_hello_world(**context):
++                hello_world_task = BashOperator(
++                    task_id="hello_world_task",
++                    bash_command="python -c \"print('Hello, world!')\"",
++                    dag=dag,
++                )
++                hello_world_task.execute(context)
+     """
+ 
+     # Implementing Operator.
+@@ -727,6 +779,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
+         "on_skipped_callback",
+         "do_xcom_push",
+         "multiple_outputs",
++        "allow_nested_operators",
+     }
+ 
+     # Defines if the operator supports lineage without manual definitions
+@@ -807,6 +860,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
+         doc_yaml: str | None = None,
+         doc_rst: str | None = None,
+         logger_name: str | None = None,
++        allow_nested_operators: bool = True,
+         **kwargs,
+     ):
+         from airflow.models.dag import DagContext
+@@ -956,6 +1010,7 @@ class BaseOperator(AbstractOperator, metaclass=BaseOperatorMeta):
+ 
+         self._log_config_logger_name = "airflow.task.operators"
+         self._logger_name = logger_name
++        self.allow_nested_operators: bool = allow_nested_operators
+ 
+         # Lineage
+         self.inlets: list = []
+diff --git a/airflow/models/mappedoperator.py b/airflow/models/mappedoperator.py
+index c1d75fc11e..862928d7ab 100644
+--- a/airflow/models/mappedoperator.py
++++ b/airflow/models/mappedoperator.py
+@@ -656,6 +656,10 @@ class MappedOperator(AbstractOperator):
+     def doc_rst(self) -> str | None:
+         return self.partial_kwargs.get("doc_rst")
+ 
++    @property
++    def allow_nested_operators(self) -> bool:
++        return bool(self.partial_kwargs.get("allow_nested_operators"))
++
+     def get_dag(self) -> DAG | None:
+         """Implement Operator."""
+         return self.dag
+diff --git a/airflow/models/taskinstance.py b/airflow/models/taskinstance.py
+index 696ee98d6f..7619d06989 100644
+--- a/airflow/models/taskinstance.py
++++ b/airflow/models/taskinstance.py
+@@ -86,7 +86,7 @@ from airflow.exceptions import (
+     XComForMappingNotPushed,
+ )
+ from airflow.listeners.listener import get_listener_manager
+-from airflow.models.base import Base, StringID, TaskInstanceDependencies
++from airflow.models.base import Base, StringID, TaskInstanceDependencies, _sentinel
+ from airflow.models.dagbag import DagBag
+ from airflow.models.log import Log
+ from airflow.models.mappedoperator import MappedOperator
+@@ -411,11 +411,17 @@ def _execute_task(task_instance: TaskInstance | TaskInstancePydantic, context: C
+     execute_callable_kwargs: dict[str, Any] = {}
+     execute_callable: Callable
+     if task_instance.next_method:
++        if task_instance.next_method == "execute":
++            if not task_instance.next_kwargs:
++                task_instance.next_kwargs = {}
++            task_instance.next_kwargs[f"{task_to_execute.__class__.__name__}__sentinel"] = _sentinel
+         execute_callable = task_to_execute.resume_execution
+         execute_callable_kwargs["next_method"] = task_instance.next_method
+         execute_callable_kwargs["next_kwargs"] = task_instance.next_kwargs
+     else:
+         execute_callable = task_to_execute.execute
++        if execute_callable.__name__ == "execute":
++            execute_callable_kwargs[f"{task_to_execute.__class__.__name__}__sentinel"] = _sentinel
+ 
+     def _execute_callable(context, **execute_callable_kwargs):
+         try:
+diff --git a/airflow/providers/microsoft/azure/serialization/__init__.py b/airflow/providers/microsoft/azure/serialization/__init__.py
+new file mode 100644
+index 0000000000..13a83393a9
+--- /dev/null
++++ b/airflow/providers/microsoft/azure/serialization/__init__.py
+@@ -0,0 +1,16 @@
++# Licensed to the Apache Software Foundation (ASF) under one
++# or more contributor license agreements.  See the NOTICE file
++# distributed with this work for additional information
++# regarding copyright ownership.  The ASF licenses this file
++# to you under the Apache License, Version 2.0 (the
++# "License"); you may not use this file except in compliance
++# with the License.  You may obtain a copy of the License at
++#
++#   http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing,
++# software distributed under the License is distributed on an
++# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++# KIND, either express or implied.  See the License for the
++# specific language governing permissions and limitations
++# under the License.
+diff --git a/airflow/serialization/schema.json b/airflow/serialization/schema.json
+index 744b66b9b9..31e8d58585 100644
+--- a/airflow/serialization/schema.json
++++ b/airflow/serialization/schema.json
+@@ -289,7 +289,8 @@
+         "_is_mapped": { "const": true, "$comment": "only present when True" },
+         "expand_input": { "type": "object" },
+         "partial_kwargs": { "type": "object" },
+-        "map_index_template": { "type": "string" }
++        "map_index_template": { "type": "string" },
++        "allow_nested_operators": { "type": "boolean" }
+       },
+       "dependencies": {
+         "expand_input": ["partial_kwargs", "_is_mapped"],
+diff --git a/tests/models/test_baseoperatormeta.py b/tests/models/test_baseoperatormeta.py
+new file mode 100644
+index 0000000000..3fa86cd685
+--- /dev/null
++++ b/tests/models/test_baseoperatormeta.py
+@@ -0,0 +1,184 @@
++#
++# Licensed to the Apache Software Foundation (ASF) under one
++# or more contributor license agreements.  See the NOTICE file
++# distributed with this work for additional information
++# regarding copyright ownership.  The ASF licenses this file
++# to you under the Apache License, Version 2.0 (the
++# "License"); you may not use this file except in compliance
++# with the License.  You may obtain a copy of the License at
++#
++#   http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing,
++# software distributed under the License is distributed on an
++# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++# KIND, either express or implied.  See the License for the
++# specific language governing permissions and limitations
++# under the License.
++from __future__ import annotations
++
++import datetime
++from typing import TYPE_CHECKING, Any
++from unittest.mock import patch
++
++import pytest
++
++from airflow.configuration import conf
++from airflow.exceptions import AirflowException, AirflowRescheduleException, AirflowSkipException
++from airflow.models.baseoperator import BaseOperator, ExecutorSafeguard
++from airflow.operators.python import PythonOperator, task
++from airflow.utils import timezone
++from airflow.utils.state import DagRunState, State
++
++if TYPE_CHECKING:
++    from airflow.utils.context import Context
++
++
++class HelloWorldOperator(BaseOperator):
++    def execute(self, context: Context) -> Any:
++        return f"Hello {self.owner}!"
++
++
++class TestExecutorSafeguard:
++    def setup_method(self):
++        ExecutorSafeguard.test_mode = False
++
++    def teardown_method(self, method):
++        ExecutorSafeguard.test_mode = conf.getboolean("core", "unit_test_mode")
++
++    @pytest.mark.db_test
++    def test_executor_when_classic_operator_called_from_dag(self, dag_maker):
++        with dag_maker() as dag:
++            HelloWorldOperator(task_id="hello_operator")
++
++        dag_run = dag.test()
++        assert dag_run.state == DagRunState.SUCCESS
++
++    @pytest.mark.parametrize(
++        "state, exception, retries",
++        [
++            (State.FAILED, AirflowException, 0),
++            (State.SKIPPED, AirflowSkipException, 0),
++            (State.SUCCESS, None, 0),
++            (State.UP_FOR_RESCHEDULE, AirflowRescheduleException(timezone.utcnow()), 0),
++            (State.UP_FOR_RETRY, AirflowException, 1),
++        ],
++    )
++    @pytest.mark.db_test
++    def test_executor_when_python_operator_raises_exception_called_from_dag(
++        self, session, dag_maker, state, exception, retries
++    ):
++        with dag_maker():
++
++            def _raise_if_exception():
++                if exception:
++                    raise exception
++
++            task = PythonOperator(
++                task_id="hello_operator",
++                python_callable=_raise_if_exception,
++                retries=retries,
++                retry_delay=datetime.timedelta(seconds=2),
++            )
++
++        dr = dag_maker.create_dagrun()
++        ti = dr.task_instances[0]
++        ti.next_method = "execute"
++        ti.next_kwargs = {}
++        session.merge(ti)
++        session.commit()
++
++        ti.task = task
++        if state in [State.FAILED, State.UP_FOR_RETRY]:
++            with pytest.raises(exception):
++                ti.run()
++        else:
++            ti.run()
++        ti.refresh_from_db()
++
++        assert ti.next_method is None
++        assert ti.next_kwargs is None
++        assert ti.state == state
++
++    @pytest.mark.db_test
++    def test_executor_when_classic_operator_called_from_decorated_task_with_allow_nested_operators_false(
++        self, dag_maker
++    ):
++        with dag_maker() as dag:
++
++            @task(task_id="task_id", dag=dag)
++            def say_hello(**context):
++                operator = HelloWorldOperator(task_id="hello_operator", allow_nested_operators=False)
++                return operator.execute(context=context)
++
++            say_hello()
++
++        dag_run = dag.test()
++        assert dag_run.state == DagRunState.FAILED
++
++    @pytest.mark.db_test
++    @patch.object(HelloWorldOperator, "log")
++    def test_executor_when_classic_operator_called_from_decorated_task_without_allow_nested_operators(
++        self,
++        mock_log,
++        dag_maker,
++    ):
++        with dag_maker() as dag:
++
++            @task(task_id="task_id", dag=dag)
++            def say_hello(**context):
++                operator = HelloWorldOperator(task_id="hello_operator")
++                return operator.execute(context=context)
++
++            say_hello()
++
++        dag_run = dag.test()
++        assert dag_run.state == DagRunState.SUCCESS
++        mock_log.warning.assert_called_once_with(
++            "HelloWorldOperator.execute cannot be called outside TaskInstance!"
++        )
++
++    @pytest.mark.db_test
++    def test_executor_when_classic_operator_called_from_python_operator_with_allow_nested_operators_false(
++        self,
++        dag_maker,
++    ):
++        with dag_maker() as dag:
++
++            def say_hello(**context):
++                operator = HelloWorldOperator(task_id="hello_operator", allow_nested_operators=False)
++                return operator.execute(context=context)
++
++            PythonOperator(
++                task_id="say_hello",
++                dag=dag,
++                python_callable=say_hello,
++            )
++
++        dag_run = dag.test()
++        assert dag_run.state == DagRunState.FAILED
++
++    @pytest.mark.db_test
++    @patch.object(HelloWorldOperator, "log")
++    def test_executor_when_classic_operator_called_from_python_operator_without_allow_nested_operators(
++        self,
++        mock_log,
++        dag_maker,
++    ):
++        with dag_maker() as dag:
++
++            def say_hello(**context):
++                operator = HelloWorldOperator(task_id="hello_operator")
++                return operator.execute(context=context)
++
++            PythonOperator(
++                task_id="say_hello",
++                dag=dag,
++                python_callable=say_hello,
++            )
++
++        dag_run = dag.test()
++        assert dag_run.state == DagRunState.SUCCESS
++        mock_log.warning.assert_called_once_with(
++            "HelloWorldOperator.execute cannot be called outside TaskInstance!"
++        )
+diff --git a/tests/serialization/test_dag_serialization.py b/tests/serialization/test_dag_serialization.py
+index 7fbf6c31f3..aee0cad6cf 100644
+--- a/tests/serialization/test_dag_serialization.py
++++ b/tests/serialization/test_dag_serialization.py
+@@ -1252,6 +1252,7 @@ class TestStringifiedDAGs:
+             "_log_config_logger_name": "airflow.task.operators",
+             "_post_execute_hook": None,
+             "_pre_execute_hook": None,
++            "allow_nested_operators": True,
+             "depends_on_past": False,
+             "do_xcom_push": True,
+             "doc": None,

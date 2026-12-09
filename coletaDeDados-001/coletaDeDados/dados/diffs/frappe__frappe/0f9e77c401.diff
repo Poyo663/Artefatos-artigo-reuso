@@ -1,0 +1,223 @@
+diff --git a/frappe/desk/doctype/kanban_board/kanban_board.py b/frappe/desk/doctype/kanban_board/kanban_board.py
+index f1ad41db6c..9152e952ab 100644
+--- a/frappe/desk/doctype/kanban_board/kanban_board.py
++++ b/frappe/desk/doctype/kanban_board/kanban_board.py
+@@ -17,6 +17,10 @@ class KanbanBoard(Document):
+ 	def on_update(self):
+ 		frappe.clear_cache(doctype=self.reference_doctype)
+ 
++	def before_insert(self):
++		for column in self.columns:
++			column.order = get_order_for_column(self, column.column_name)
++
+ 	def validate_column_name(self):
+ 		for column in self.columns:
+ 			if not column.column_name:
+@@ -125,6 +129,56 @@ def update_order(board_name, order):
+ 	board.save()
+ 	return board, updated_cards
+ 
++@frappe.whitelist()
++def update_order_for_single_card(board_name, docname, from_colname, to_colname, old_index, new_index):
++	'''Save the order of cards in columns'''
++	board = frappe.get_doc('Kanban Board', board_name)
++	doctype = board.reference_doctype
++	fieldname = board.field_name
++	old_index = frappe.parse_json(old_index)
++	new_index = frappe.parse_json(new_index)
++
++	# save current order and index of columns to be updated
++	for i, col in enumerate(board.columns):
++		from_col_order, from_col_idx = get_kanban_column_order_and_index(board, from_colname)
++		to_col_order, to_col_idx = get_kanban_column_order_and_index(board, to_colname)
++
++	if from_colname == to_colname:
++		from_col_order = to_col_order
++
++	to_col_order.insert(new_index, from_col_order.pop((old_index)))
++
++	# save updated order
++	board.columns[from_col_idx].order = frappe.as_json(from_col_order)
++	board.columns[to_col_idx].order = frappe.as_json(to_col_order)
++	board.save()
++
++	# update changed value in doc
++	frappe.set_value(doctype, docname, fieldname, to_colname)
++
++	return board
++
++def get_kanban_column_order_and_index(board, colname):
++	for i, col in enumerate(board.columns):
++		if col.column_name == colname:
++			col_order = frappe.parse_json(col.order)
++			col_idx = i
++
++	return col_order, col_idx
++
++@frappe.whitelist()
++def add_card(board_name, docname, colname):
++	board = frappe.get_doc('Kanban Board', board_name)
++	doctype = board.reference_doctype
++	fieldname = board.field_name
++
++	col_order, col_idx = get_kanban_column_order_and_index(board, colname)
++	col_order.insert(0, docname)
++
++	board.columns[col_idx].order = frappe.as_json(col_order)
++
++	board.save()
++	return board
+ 
+ @frappe.whitelist()
+ def quick_kanban_board(doctype, board_name, field_name, project=None):
+@@ -133,6 +187,13 @@ def quick_kanban_board(doctype, board_name, field_name, project=None):
+ 	doc = frappe.new_doc('Kanban Board')
+ 	meta = frappe.get_meta(doctype)
+ 
++	doc.kanban_board_name = board_name
++	doc.reference_doctype = doctype
++	doc.field_name = field_name
++
++	if project:
++		doc.filters = '[["Task","project","=","{0}"]]'.format(project)
++
+ 	options = ''
+ 	for field in meta.fields:
+ 		if field.fieldname == field_name:
+@@ -149,12 +210,6 @@ def quick_kanban_board(doctype, board_name, field_name, project=None):
+ 			column_name=column
+ 		))
+ 
+-	doc.kanban_board_name = board_name
+-	doc.reference_doctype = doctype
+-	doc.field_name = field_name
+-
+-	if project:
+-		doc.filters = '[["Task","project","=","{0}"]]'.format(project)
+ 
+ 	if doctype in ['Note', 'ToDo']:
+ 		doc.private = 1
+@@ -162,6 +217,12 @@ def quick_kanban_board(doctype, board_name, field_name, project=None):
+ 	doc.save()
+ 	return doc
+ 
++def get_order_for_column(board, colname):
++	filters = [[board.reference_doctype, board.field_name, '=', colname]]
++	if board.filters:
++		filters.append(frappe.parse_json(board.filters)[0])
++
++	return frappe.as_json(frappe.get_list(board.reference_doctype, filters=filters, pluck='name'))
+ 
+ @frappe.whitelist()
+ def update_column_order(board_name, order):
+diff --git a/frappe/public/js/frappe/views/kanban/kanban_board.js b/frappe/public/js/frappe/views/kanban/kanban_board.js
+index e5f28659f4..495482afd5 100644
+--- a/frappe/public/js/frappe/views/kanban/kanban_board.js
++++ b/frappe/public/js/frappe/views/kanban/kanban_board.js
+@@ -124,7 +124,12 @@ frappe.provide("frappe.views");
+ 							const new_cards = state.cards.slice();
+ 							new_cards[index] = card;
+ 							updater.set({ cards: new_cards });
+-							fluxify.doAction('update_order');
++							const args = {
++								new: 1,
++								name: card.name,
++								colname: updated_doc[state.board.field_name],
++							}
++							fluxify.doAction('update_order_for_single_card', args);
+ 						});
+ 				} else {
+ 					frappe.new_doc(this.doctype, doc);
+@@ -155,6 +160,53 @@ frappe.provide("frappe.views");
+ 					fluxify.doAction('update_card', updated_card);
+ 				});
+ 			},
++			update_order_for_single_card: function(updater, card) {
++				// cache original order
++				const _cards = this.cards.slice();
++				const _columns = this.columns.slice();
++				let args = {};
++				let method_name = "";
++
++				if (card.new) {
++					method_name = "add_card";
++					args = {
++						board_name: this.board.name,
++						docname: card.name,
++						colname: card.colname,
++					};
++				} else {
++					method_name = "update_order_for_single_card";
++					args = {
++						board_name: this.board.name,
++						docname: card.name,
++						from_colname: card.from_colname,
++						to_colname: card.to_colname,
++						old_index: card.old_index,
++						new_index: card.new_index,
++					};
++				}
++
++				frappe.call({
++					method: method_prefix + method_name,
++					args: args,
++					callback: (r) => {
++						let board = r.message;
++						let updated_cards = [{'name': card.name, 'column': card.to_colname || card.colname}];
++						let cards = update_cards_column(updated_cards);
++						let columns = prepare_columns(board.columns);
++						updater.set({
++							cards: cards,
++							columns: columns
++						});
++					}
++				}).fail(function() {
++					// revert original order
++					updater.set({
++						cards: _cards,
++						columns: _columns
++					});
++				});
++			},
+ 			update_order: function(updater) {
+ 				// cache original order
+ 				const _cards = this.cards.slice();
+@@ -447,16 +499,26 @@ frappe.provide("frappe.views");
+ 				animation: 150,
+ 				dataIdAttr: 'data-name',
+ 				forceFallback: true,
+-				onStart: function() {
++				onStart: function(e) {
+ 					wrapper.find('.kanban-card.add-card').fadeOut(200, function() {
+ 						wrapper.find('.kanban-cards').height('100vh');
+ 					});
+ 				},
+-				onEnd: function() {
++				onEnd: function(e) {
+ 					wrapper.find('.kanban-card.add-card').fadeIn(100);
+ 					wrapper.find('.kanban-cards').height('auto');
+ 					// update order
+-					fluxify.doAction('update_order');
++					let from_col = $(e.from).parents('.kanban-column').attr('data-column-value');
++					let to_col = $(e.to).parents('.kanban-column').attr('data-column-value');
++					let docname = $(e.item).attr('data-name');
++					const args = {
++						name: docname,
++						from_colname: from_col,
++						to_colname: to_col,
++						old_index: e.oldIndex,
++						new_index: e.newIndex,
++					};
++					fluxify.doAction('update_order_for_single_card', args);
+ 				},
+ 				onAdd: function() {
+ 				},
+@@ -555,6 +617,8 @@ frappe.provide("frappe.views");
+ 		}
+ 
+ 		function render_card_meta() {
++			let html = '';
++
+ 			if (card.comment_count > 0)
+ 				html +=
+ 				`<span class="list-comment-count small text-muted ">

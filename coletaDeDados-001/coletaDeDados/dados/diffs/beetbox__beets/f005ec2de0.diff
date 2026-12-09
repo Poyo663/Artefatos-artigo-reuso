@@ -1,0 +1,409 @@
+diff --git a/beets/library.py b/beets/library.py
+index 8bef98d8..936da9ad 100644
+--- a/beets/library.py
++++ b/beets/library.py
+@@ -469,12 +469,47 @@ class Query(object):
+ 
+ class FieldQuery(Query):
+     """An abstract query that searches in a specific field for a
+-    pattern.
++    pattern. Subclasses must provide a `value_match` class method, which
++    determines whether a certain pattern string matches a certain value
++    string. They may then either override the `clause` method to use
++    native SQLite functionality or get registered to use a callback into
++    Python.
+     """
+     def __init__(self, field, pattern):
+         self.field = field
+         self.pattern = pattern
+ 
++    @classmethod
++    def value_match(cls, pattern, value):
++        """Determine whether the value matches the pattern. Both
++        arguments are strings.
++        """
++        raise NotImplementedError()
++
++    @classmethod
++    def _raw_value_match(cls, pattern, value):
++        """Determine whether the value matches the pattern. The value
++        may have any type.
++        """
++        return cls.value_match(pattern, util.as_string(value))
++
++    def match(self, item):
++        return self._raw_value_match(self.pattern, getattr(item, self.field))
++
++    def clause(self):
++        # Invoke the registered SQLite function.
++        clause = "{name}(?, {field})".format(name=self.__class__.__name__,
++                                             field=self.field)
++        return clause, [self.pattern]
++
++    @classmethod
++    def register(cls, conn):
++        """Register this query's matching function with the SQLite
++        connection. This method should only be invoked when the query
++        type chooses not to override `clause`.
++        """
++        conn.create_function(cls.__name__, 2, cls._raw_value_match)
++
+ class MatchQuery(FieldQuery):
+     """A query that looks for exact matches in an item field."""
+     def clause(self):
+@@ -483,8 +518,11 @@ class MatchQuery(FieldQuery):
+             pattern = buffer(pattern)
+         return self.field + " = ?", [pattern]
+ 
+-    def match(self, item):
+-        return self.pattern == getattr(item, self.field)
++    # We override the "raw" version here as a special case because we
++    # want to compare objects before conversion.
++    @classmethod
++    def _raw_value_match(cls, pattern, value):
++        return pattern == value
+ 
+ class SubstringQuery(FieldQuery):
+     """A query that matches a substring in a specific item field."""
+@@ -495,12 +533,14 @@ class SubstringQuery(FieldQuery):
+         subvals = [search]
+         return clause, subvals
+ 
+-    def match(self, item):
+-        value = util.as_string(getattr(item, self.field))
+-        return self.pattern.lower() in value.lower()
++    @classmethod
++    def value_match(cls, pattern, value):
++        return pattern.lower() in value.lower()
+ 
+ class RegexpQuery(FieldQuery):
+-    """A query that matches a regular expression in a specific item field."""
++    """A query that matches a regular expression in a specific item
++    field.
++    """
+     def __init__(self, field, pattern):
+         super(RegexpQuery, self).__init__(field, pattern)
+         self.regexp = re.compile(pattern)
+@@ -510,30 +550,9 @@ class RegexpQuery(FieldQuery):
+         subvals = [self.pattern]
+         return clause, subvals
+ 
+-    def match(self, item):
+-        value = util.as_string(getattr(item, self.field))
+-        return self.regexp.search(value) is not None
+-
+-class PluginQuery(FieldQuery):
+-    """The base class to add queries using beets plugins. Plugins can add
+-    special queries by defining a subclass of PluginQuery and overriding
+-    the match method.
+-    """
+-    def __init__(self, field, pattern):
+-        super(PluginQuery, self).__init__(field, pattern)
+-
+-    def clause(self):
+-        # Invoke the registered SQLite function.
+-        clause = "{name}(?, {field})".format(name=self.__class__.__name__,
+-                                             field=self.field)
+-        return clause, [self.pattern]
+-
+     @classmethod
+-    def register(cls, conn):
+-        """Register this query's matching function with the SQLite
+-        connection.
+-        """
+-        conn.create_function(cls.__name__, 2, cls(None, None).match)
++    def value_match(cls, pattern, value):
++        return re.search(pattern, value)
+ 
+ class BooleanQuery(MatchQuery):
+     """Matches a boolean field. Pattern should either be a boolean or a
+@@ -605,9 +624,8 @@ class CollectionQuery(Query):
+         example, the colon prefix denotes a regular expression query.
+ 
+         The function returns a tuple of `(key, value, cls)`. `key` may
+-        be None, indicating that any field may be matched. `cls` is
+-        either a subclass of `PluginQuery` or `None` indicating a
+-        "normal" query.
++        be None, indicating that any field may be matched. `cls` is a
++        subclass of `FieldQuery`.
+ 
+         For instance,
+         parse_query('stapler') == (None, 'stapler', None)
+@@ -631,7 +649,7 @@ class CollectionQuery(Query):
+             for pre, query_class in prefixes.items():
+                 if term.startswith(pre):
+                     return key, term[len(pre):], query_class
+-            return key, term, None  # None means a normal query.
++            return key, term, SubstringQuery  # The default query type.
+ 
+     @classmethod
+     def from_strings(cls, query_parts, default_fields=None,
+@@ -656,11 +674,7 @@ class CollectionQuery(Query):
+                     subqueries.append(PathQuery(pattern))
+                 else:
+                     # Match any field.
+-                    if query_class:
+-                        subq = AnyPluginQuery(pattern, default_fields,
+-                                              cls=query_class)
+-                    else:
+-                        subq = AnySubstringQuery(pattern, default_fields)
++                    subq = AnyFieldQuery(pattern, default_fields, query_class)
+                     subqueries.append(subq)
+ 
+             # A boolean field.
+@@ -673,10 +687,7 @@ class CollectionQuery(Query):
+ 
+             # Other (recognized) field.
+             elif key.lower() in all_keys:
+-                if query_class:
+-                    subqueries.append(query_class(key.lower(), pattern))
+-                else:
+-                    subqueries.append(SubstringQuery(key.lower(), pattern))
++                subqueries.append(query_class(key.lower(), pattern))
+ 
+             # Singleton query (not a real field).
+             elif key.lower() == 'singleton':
+@@ -704,62 +715,28 @@ class CollectionQuery(Query):
+         return cls.from_strings(parts, default_fields=default_fields,
+                                 all_keys=all_keys)
+ 
+-class AnySubstringQuery(CollectionQuery):
+-    """A query that matches a substring in any of a list of metadata
+-    fields.
++class AnyFieldQuery(CollectionQuery):
++    """A query that matches if a given FieldQuery subclass matches in
++    any field. The individual field query class is provided to the
++    constructor.
+     """
+-    def __init__(self, pattern, fields=None):
+-        """Create a query for pattern over the sequence of fields
+-        given. If no fields are given, all available fields are
+-        used.
+-        """
++    def __init__(self, pattern, fields, cls):
+         self.pattern = pattern
+-        self.fields = fields or ITEM_KEYS_WRITABLE
+-
+-        subqueries = []
+-        for field in self.fields:
+-            subqueries.append(SubstringQuery(field, pattern))
+-        super(AnySubstringQuery, self).__init__(subqueries)
+-
+-    def clause(self):
+-        return self.clause_with_joiner('or')
+-
+-    def match(self, item):
+-        for fld in self.fields:
+-            try:
+-                val = getattr(item, fld)
+-            except KeyError:
+-                continue
+-            if isinstance(val, basestring) and \
+-               self.pattern.lower() in val.lower():
+-                return True
+-        return False
++        self.fields = fields
++        self.query_class = cls
+ 
+-class AnyPluginQuery(CollectionQuery):
+-    """A query that dispatch the matching function to the match method of
+-    the cls provided to the contstructor using a list of metadata fields.
+-    """
+-    def __init__(self, pattern, fields=None, cls=PluginQuery):
+         subqueries = []
+-        self.pattern = pattern
+-        self.fields = fields
+         for field in self.fields:
+             subqueries.append(cls(field, pattern))
+-        super(AnyPluginQuery, self).__init__(subqueries)
++        super(AnyFieldQuery, self).__init__(subqueries)
+ 
+     def clause(self):
+         return self.clause_with_joiner('or')
+ 
+     def match(self, item):
+-        for field in self.fields:
+-            try:
+-                val = getattr(item, field)
+-            except KeyError:
+-                continue
+-            if isinstance(val, basestring):
+-                for subq in self.subqueries:
+-                    if subq.match(self.pattern, val):
+-                        return True
++        for subq in self.subqueries:
++            if subq.match(item):
++                return True
+         return False
+     
+ class MutableCollectionQuery(CollectionQuery):
+diff --git a/beetsplug/fuzzy.py b/beetsplug/fuzzy.py
+index 2186499c..8fb7724c 100644
+--- a/beetsplug/fuzzy.py
++++ b/beetsplug/fuzzy.py
+@@ -16,40 +16,31 @@
+ """
+ 
+ from beets.plugins import BeetsPlugin
+-from beets.library import PluginQuery
+-from beets import util
++from beets.library import FieldQuery
+ import beets
+-from beets.util import confit
+ import difflib
+ 
+ 
+-class FuzzyQuery(PluginQuery):
+-    def __init__(self, field, pattern):
+-        super(FuzzyQuery, self).__init__(field, pattern)
+-        try:
+-            self.threshold = beets.config['fuzzy']['threshold'].as_number()
+-        except confit.NotFoundError:
+-            self.threshold = 0.7
+-
+-    def match(self, pattern, val):
+-        if pattern is None:
+-            return False
+-        val = util.as_string(val)
++class FuzzyQuery(FieldQuery):
++    @classmethod
++    def value_match(self, pattern, val):
+         # smartcase
+         if pattern.islower():
+             val = val.lower()
+         queryMatcher = difflib.SequenceMatcher(None, pattern, val)
+-        return queryMatcher.quick_ratio() >= self.threshold
++        threshold = beets.config['fuzzy']['threshold'].as_number()
++        return queryMatcher.quick_ratio() >= threshold
+ 
+ 
+ class FuzzyPlugin(BeetsPlugin):
+     def __init__(self):
++        super(FuzzyPlugin, self).__init__()
++        self.config.add({
++            'prefix': '~',
++            'threshold': 0.7,
++        })
+         super(FuzzyPlugin, self).__init__(self)
+ 
+     def queries(self):
+-        try:
+-            prefix = beets.config['fuzzy']['prefix'].get(basestring)
+-        except confit.NotFoundError:
+-            prefix = '~'
+-
++        prefix = beets.config['fuzzy']['prefix'].get(basestring)
+         return {prefix: FuzzyQuery}
+diff --git a/docs/plugins/writing.rst b/docs/plugins/writing.rst
+index 0e818376..fbec02ed 100644
+--- a/docs/plugins/writing.rst
++++ b/docs/plugins/writing.rst
+@@ -334,9 +334,11 @@ You can add new kinds of queries to beets' :doc:`query syntax
+ supports regular expression queries, which are indicated by a colon
+ prefix---plugins can do the same.
+ 
+-To do so, define a subclass of the ``PluginQuery`` type from the
+-``beets.library`` module. Then, in the ``queries`` method of your plugin
+-class, return a dictionary mapping prefix strings to query classes.
++To do so, define a subclass of the ``FieldQuery`` type from the
++``beets.library`` module. In this subclass, you should override the
++``value_match`` class method. (Remember the ``@classmethod`` decorator!) Then,
++in the ``queries`` method of your plugin class, return a dictionary mapping
++prefix strings to query classes.
+ 
+ The following example plugins declares a query using the ``@`` prefix. So the
+ plugin will be called if we issue a command like ``beet ls @something`` or
+@@ -346,7 +348,8 @@ plugin will be called if we issue a command like ``beet ls @something`` or
+     from beets.library import PluginQuery
+ 
+     class ExampleQuery(PluginQuery):
+-        def match(self, pattern, val):
++        @classmethod
++        def value_match(self, pattern, val):
+             return True  # This will just match everything.
+ 
+     class ExamplePlugin(BeetsPlugin):
+diff --git a/test/test_query.py b/test/test_query.py
+index 3895ba62..5c29ab03 100644
+--- a/test/test_query.py
++++ b/test/test_query.py
+@@ -27,17 +27,17 @@ some_item = _common.item()
+ class QueryParseTest(unittest.TestCase):
+     def test_one_basic_term(self):
+         q = 'test'
+-        r = (None, 'test', None)
++        r = (None, 'test', beets.library.SubstringQuery)
+         self.assertEqual(pqp(q), r)
+ 
+     def test_one_keyed_term(self):
+         q = 'test:val'
+-        r = ('test', 'val', None)
++        r = ('test', 'val', beets.library.SubstringQuery)
+         self.assertEqual(pqp(q), r)
+ 
+     def test_colon_at_end(self):
+         q = 'test:'
+-        r = (None, 'test:', None)
++        r = (None, 'test:', beets.library.SubstringQuery)
+         self.assertEqual(pqp(q), r)
+ 
+     def test_one_basic_regexp(self):
+@@ -52,7 +52,7 @@ class QueryParseTest(unittest.TestCase):
+ 
+     def test_escaped_colon(self):
+         q = r'test\:val'
+-        r = (None, 'test:val', None)
++        r = (None, 'test:val', beets.library.SubstringQuery)
+         self.assertEqual(pqp(q), r)
+ 
+     def test_escaped_colon_in_regexp(self):
+@@ -60,42 +60,24 @@ class QueryParseTest(unittest.TestCase):
+         r = (None, 'test:regexp', beets.library.RegexpQuery)
+         self.assertEqual(pqp(q), r)
+ 
+-class AnySubstringQueryTest(unittest.TestCase):
++class AnyFieldQueryTest(unittest.TestCase):
+     def setUp(self):
+         self.lib = beets.library.Library(':memory:')
+         self.lib.add(some_item)
+ 
+     def test_no_restriction(self):
+-        q = beets.library.AnySubstringQuery('title')
++        q = beets.library.AnyFieldQuery('title', beets.library.ITEM_KEYS,
++                                        beets.library.SubstringQuery)
+         self.assertEqual(self.lib.items(q).next().title, 'the title')
+ 
+     def test_restriction_completeness(self):
+-        q = beets.library.AnySubstringQuery('title', ['title'])
++        q = beets.library.AnyFieldQuery('title', ['title'],
++                                        beets.library.SubstringQuery)
+         self.assertEqual(self.lib.items(q).next().title, 'the title')
+ 
+     def test_restriction_soundness(self):
+-        q = beets.library.AnySubstringQuery('title', ['artist'])
+-        self.assertRaises(StopIteration, self.lib.items(q).next)
+-
+-class AnyRegexpQueryTest(unittest.TestCase):
+-    def setUp(self):
+-        self.lib = beets.library.Library(':memory:')
+-        self.lib.add(some_item)
+-
+-    def test_no_restriction(self):
+-        q = beets.library.AnyRegexpQuery(r'^the ti')
+-        self.assertEqual(self.lib.items(q).next().title, 'the title')
+-
+-    def test_restriction_completeness(self):
+-        q = beets.library.AnyRegexpQuery(r'^the ti', ['title'])
+-        self.assertEqual(self.lib.items(q).next().title, 'the title')
+-
+-    def test_restriction_soundness(self):
+-        q = beets.library.AnyRegexpQuery(r'^the ti', ['artist'])
+-        self.assertRaises(StopIteration, self.lib.items(q).next)
+-
+-    def test_restriction_soundness_2(self):
+-        q = beets.library.AnyRegexpQuery(r'the ti$', ['title'])
++        q = beets.library.AnyFieldQuery('title', ['artist'],
++                                        beets.library.SubstringQuery)
+         self.assertRaises(StopIteration, self.lib.items(q).next)
+ 
+ # Convenient asserts for matching items.

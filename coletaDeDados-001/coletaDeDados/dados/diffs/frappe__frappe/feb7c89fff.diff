@@ -1,0 +1,230 @@
+diff --git a/frappe/desk/doctype/dock/dock.py b/frappe/desk/doctype/dock/dock.py
+index 7b63421cf9..89c7066051 100644
+--- a/frappe/desk/doctype/dock/dock.py
++++ b/frappe/desk/doctype/dock/dock.py
+@@ -136,12 +136,7 @@ class Dock(Document):
+ 		self.clear_dock_cache()
+ 
+ 	def clear_dock_cache(self):
+-		frappe.cache.delete_value(DOCK_LAYERS_CACHE_KEY)
+-		if self.user:
+-			# a person's own arrangement only invalidates their boot
+-			frappe.cache.hdel("bootinfo", self.user)
+-		else:
+-			frappe.cache.delete_key("bootinfo")
++		drop_dock_caches(self.user)
+ 
+ 
+ # One layer per address is enforced by the schema -- `user` is `unique` and not-nullable in the
+@@ -157,16 +152,20 @@ class Dock(Document):
+ def rename_sidebar_rows(old_name: str, new_name: str) -> None:
+ 	"""Point every dock row naming a sidebar at what that sidebar is called now.
+ 
+-	A dock row *names* what it opens rather than referencing it -- `_validate_links` above is a
+-	deliberate no-op -- so nothing carries a rename across on its own, and the row would be left
+-	naming a shell that no longer answers to it.
++	Mostly a **fallback**, not the only pass. `rename_doc` runs `rename_dynamic_links` before it
++	calls `after_rename`, and `Dock Item.link_name` is a Dynamic Link, so the framework normally
++	does this already. Normally: that pass walks `get_dynamic_link_map()`, which is derived from
++	the distinct `type` values already in the table and cached for twelve hours -- so on a site
++	whose map was built before any dock row was a `Sidebar`, it does nothing at all. This is what
++	makes the outcome the same either way.
+ 
+ 	The rows are updated in place rather than through their parent. A `Dock` is the site's
+ 	arrangement or one person's own, and re-saving one to correct a name it holds would re-run
+-	validation nobody asked for. What the parent's save would have done besides is drop the
+-	caches its layer is read out of, and that is what the loop does instead: `get_dock` reads a
+-	`Dock` through `get_cached_doc`, so the document's own cache entry is the one that goes
+-	stale, and `clear_dock_cache` is what the parent would have called anyway.
++	validation nobody asked for. Invalidating is then this function's own job: `get_dock` reads
++	a `Dock` through `get_cached_doc`, so the document's cache entry is the one that goes stale.
++	`rename_doc` happens to flush the whole site cache a few lines after `after_rename` returns,
++	which would cover it -- but a helper that leaves its own writes visibly stale is only correct
++	while its one caller stays the way it is, and this one costs two queries.
+ 	"""
+ 	named = {"parenttype": "Dock", "type": "Sidebar", "link_name": old_name}
+ 	layers = frappe.get_all("Dock Item", filters=named, pluck="parent", distinct=True)
+@@ -174,9 +173,26 @@ def rename_sidebar_rows(old_name: str, new_name: str) -> None:
+ 		return
+ 
+ 	frappe.db.set_value("Dock Item", named, "link_name", new_name, update_modified=False)
+-	for layer in layers:
+-		frappe.clear_document_cache("Dock", layer)
+-		frappe.get_doc("Dock", layer).clear_dock_cache()
++	# name *and* user in one read: `drop_dock_caches` wants the user, and fetching each layer as
++	# a document to get it would pull every one of its item rows along for a single column
++	for layer in frappe.get_all("Dock", filters={"name": ["in", layers]}, fields=["name", "user"]):
++		frappe.clear_document_cache("Dock", layer.name)
++		drop_dock_caches(layer.user)
++
++
++def drop_dock_caches(user: str | None) -> None:
++	"""Drop the caches a dock layer is read out of, for whoever holds it.
++
++	A module function rather than only a method, because a rename edits the rows in place and
++	never loads the parent -- and reading a whole `Dock` to find out whose it is would be a
++	document fetch for one column.
++	"""
++	frappe.cache.delete_value(DOCK_LAYERS_CACHE_KEY)
++	if user:
++		# a person's own arrangement only invalidates their boot
++		frappe.cache.hdel("bootinfo", user)
++	else:
++		frappe.cache.delete_key("bootinfo")
+ 
+ 
+ def layer_filter(user: str | None) -> dict:
+diff --git a/frappe/desk/doctype/sidebar/convert_fixtures.py b/frappe/desk/doctype/sidebar/convert_fixtures.py
+index fbb6d3c952..d882fba5c6 100644
+--- a/frappe/desk/doctype/sidebar/convert_fixtures.py
++++ b/frappe/desk/doctype/sidebar/convert_fixtures.py
+@@ -129,7 +129,7 @@ def convert_app(app: str, dry_run: bool = False) -> list[dict]:
+ 		# A file already there is left alone, under either of the two names it could be under:
+ 		# an app that converted by hand before a sidebar was named by its title wrote its file
+ 		# under the module's name, and re-converting must not write it a second time.
+-		existing = next((p for p in (path, export_path(module, module)) if os.path.exists(p)), None)
++		existing = next((p for p in (path, export_path(module)) if os.path.exists(p)), None)
+ 		if existing:
+ 			results.append({"module": module, "path": existing, "state": "already converted"})
+ 			continue
+@@ -150,11 +150,14 @@ def convert_app(app: str, dry_run: bool = False) -> list[dict]:
+ 	return results
+ 
+ 
+-def export_path(module: str, title: str) -> str:
++def export_path(module: str, title: str | None = None) -> str:
+ 	"""Where `bench migrate` will look for this sidebar. Mirrors `Sidebar.exported_file_path`,
+ 	which is also what orphan removal derives -- both are built from the record's name, and a
+-	sidebar's name is its title."""
+-	scrubbed = frappe.scrub(title)
++	sidebar's name is its title.
++
++	`title` defaults to the module's name, which is what a sidebar's title defaults to.
++	"""
++	scrubbed = frappe.scrub(title or module)
+ 	return os.path.join(frappe.get_module_path(module), "sidebar", scrubbed, f"{scrubbed}.json")
+ 
+ 
+diff --git a/frappe/desk/doctype/sidebar/sidebar.json b/frappe/desk/doctype/sidebar/sidebar.json
+index 752b831ddf..0ee17304f0 100644
+--- a/frappe/desk/doctype/sidebar/sidebar.json
++++ b/frappe/desk/doctype/sidebar/sidebar.json
+@@ -28,7 +28,7 @@
+    "options": "Module Def"
+   },
+   {
+-   "description": "What this sidebar is called, on screen and as its record name (`autoname: field:title`). Defaults to the module's name, and the default is stored -- so a module's own sidebar keeps the name it has always had, and a second sidebar under that module is told apart by being called something else.",
++   "description": "What this sidebar is called, on screen and as its record name (`autoname: field:title`). Defaults to the module's name, and the default is stored -- so a module's own sidebar keeps the name it has always had, and a second sidebar under that module is told apart by being called something else. `unique` on top of that adds one thing the primary key does not: it refuses a second sidebar claiming the title of a row whose name has drifted away from it -- a legacy row, or one written straight to the table.",
+    "fieldname": "title",
+    "fieldtype": "Data",
+    "in_list_view": 1,
+@@ -92,7 +92,7 @@
+  "grid_page_length": 50,
+  "index_web_pages_for_search": 1,
+  "links": [],
+- "modified": "2026-08-26 12:00:00.000000",
++ "modified": "2026-08-26 13:00:00.000000",
+  "modified_by": "Administrator",
+  "module": "Desk",
+  "name": "Sidebar",
+diff --git a/frappe/desk/doctype/sidebar/sidebar.py b/frappe/desk/doctype/sidebar/sidebar.py
+index e5c294bd42..b49df8df4f 100644
+--- a/frappe/desk/doctype/sidebar/sidebar.py
++++ b/frappe/desk/doctype/sidebar/sidebar.py
+@@ -144,12 +144,10 @@ class Sidebar(Document, DeskViews):
+ 		here, which is what `rename_doc` needs, and the save that follows writes the rest of
+ 		the edit to the row the rename left behind.
+ 
+-		An import is left alone. A file carries its own `name`, and that name is the record's
+-		identity -- `set_new_name` keeps it for exactly that reason -- so a file whose `title`
+-		disagrees with it is saying two things, and the answer is the one every other
+-		`field:`-named doctype gives: `_sync_autoname_field` writes the name back over the
+-		column. Renaming instead would move a row an app is in the middle of shipping, and take
+-		the app's own folder with it.
++		`in_import` is belt-and-braces. `import_doc` is delete-then-insert and sets
++		`ignore_validate`, so an import never reaches here anyway -- but it also leaves the flag
++		set to `False` rather than restoring what it found, and what this guards is a rename
++		that takes a folder inside an app with it.
+ 		"""
+ 		if frappe.flags.in_import or self.is_new() or not self.title or self.title == self.name:
+ 			return
+diff --git a/frappe/desk/doctype/sidebar/test_sidebar.py b/frappe/desk/doctype/sidebar/test_sidebar.py
+index 5cc3611d7c..39804b7a77 100644
+--- a/frappe/desk/doctype/sidebar/test_sidebar.py
++++ b/frappe/desk/doctype/sidebar/test_sidebar.py
+@@ -445,12 +445,27 @@ class TestSidebarIsNamedByItsTitle(IntegrationTestCase):
+ 		)
+ 
+ 	def test_two_sidebars_may_not_share_a_title(self):
+-		"""What a name is: the one thing two sidebars cannot both have."""
++		"""What a name is: the one thing two sidebars cannot both have. Refused by the primary
++		key, since a sidebar's name *is* its title."""
+ 		make_sidebar(self.MODULE, title=self.LEADS)
+ 
+ 		with self.assertRaises(frappe.DuplicateEntryError):
+ 			make_sidebar(self.MODULE, title=self.LEADS)
+ 
++	def test_the_title_index_catches_a_row_whose_name_has_drifted(self):
++		"""What `unique` on `title` buys over the primary key, which already forbids two records
++		of one name.
++
++		A row written straight to the table -- a legacy row, a raw update, anything that skips
++		`_sync_autoname_field` -- can carry a title its name does not match. The index is what
++		refuses to let a second sidebar claim that title, and it is the only thing that would.
++		"""
++		drifted = make_sidebar(self.MODULE)
++		frappe.db.set_value("Sidebar", drifted.name, "title", self.LEADS, update_modified=False)
++
++		with self.assertRaises(frappe.UniqueValidationError):
++			make_sidebar(self.MODULE, title=self.LEADS)
++
+ 	def test_module_is_neither_required_nor_unique(self):
+ 		module = frappe.get_meta("Sidebar").get_field("module")
+ 		self.assertFalse(module.reqd)
+@@ -689,6 +704,46 @@ class TestSidebarStandard(IntegrationTestCase):
+ 				[item_key(row) for row in get_computed_base(MODULE).rows],
+ 			)
+ 
++	def test_renaming_a_standard_sidebar_moves_its_file(self):
++		"""The file is named after the record, so a rename has to take it along.
++
++		Left where it was, it is a file with no row behind it -- and the next `bench migrate`
++		imports it straight back as a second sidebar under the same module.
++		"""
++		import os
++
++		renamed = "Test Standard Sidebar Renamed"
++
++		with module_resolvable_on_disk(MODULE), developer_mode():
++			self.with_content()
++			doc = frappe.get_doc("Sidebar", mark_as_standard(MODULE))
++			before = doc.exported_file_path()
++			self.assertTrue(os.path.exists(before), "sanity: the mark wrote a file")
++
++			doc.title = renamed
++			doc.save(ignore_permissions=True)
++
++			self.assertEqual(doc.name, renamed)
++			after = frappe.get_doc("Sidebar", renamed).exported_file_path()
++			self.assertNotEqual(after, before, "sanity: the path is built from the name")
++			self.assertFalse(os.path.exists(os.path.dirname(before)), "the old folder is gone")
++			self.assertTrue(os.path.exists(after), f"nothing written to {after}")
++
++	def test_a_site_owned_rename_touches_no_file(self):
++		"""Only a standard sidebar has a file to keep in step, and only a developer's site has
++		one to write. A rename must not go looking for a folder that was never there."""
++		import os
++
++		with module_resolvable_on_disk(MODULE) as path, developer_mode():
++			doc = make_sidebar(MODULE)
++			self.assertEqual(doc.standard, 0)
++
++			doc.title = "Test Site Owned Sidebar Renamed"
++			doc.save(ignore_permissions=True)
++
++			self.assertEqual(doc.name, "Test Site Owned Sidebar Renamed")
++			self.assertFalse(os.path.exists(os.path.join(path, "sidebar")), "nothing was written")
++
+ 	def test_a_standard_row_whose_file_went_missing_is_written_again(self):
+ 		"""The mark reports what it verified, so being asked again to ship a sidebar that has
+ 		lost its file has to write the file rather than report the row as already done -- a

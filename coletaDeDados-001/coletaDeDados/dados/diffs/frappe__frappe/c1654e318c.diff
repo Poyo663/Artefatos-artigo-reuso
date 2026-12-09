@@ -1,0 +1,714 @@
+diff --git a/flow/harness/docs/api.md b/flow/harness/docs/api.md
+index f5f21ee66a..a622a2748d 100644
+--- a/flow/harness/docs/api.md
++++ b/flow/harness/docs/api.md
+@@ -59,7 +59,7 @@ The server resolves credentials and prompt context itself; do not send API keys,
+ | `GET /providers/{id}/oauth/status` | Reads OAuth progress. |
+ | `POST /providers/{id}/oauth/complete` | Completes OAuth with `{"callback_url": "..."}`. |
+ | `POST /fs/pick` | Opens a native folder picker when the daemon host supports one. |
+-| `GET /tools` | Lists the built-in and extension tools a session may enable under the daemon's policy; an extension row names its extension. |
++| `GET /tools` | Lists the built-in, bundled, and extension tools a session may enable under the daemon's policy; a bundled row has `"bundled": true`, and an extension row names its extension. |
+ | `GET /skills?cwd=` | Lists every `SKILL.md` under the global skill root and, with `cwd`, the project's, with parse errors per file; `truncated` names the scopes whose folder exceeded the scan cap. |
+ | `GET /skills/file?path=&cwd=` | Reads one managed `SKILL.md`. |
+ | `PUT /skills/file` | Writes `{"path", "content", "cwd"?}` to a managed `SKILL.md`, creating it. Invalid content is a 400 and nothing is written. |
+diff --git a/flow/harness/docs/tools.md b/flow/harness/docs/tools.md
+index a3f4addfd6..ca1302c77e 100644
+--- a/flow/harness/docs/tools.md
++++ b/flow/harness/docs/tools.md
+@@ -37,12 +37,19 @@ When Flow reaches a gated call, it saves `approval_required` and ends the run wi
+ | `read_file` | `path`, `offset?`, `limit?` | No | Alias for `read`, for clients that already have a tool named `read`. |
+ | `write` | `path`, `content` | Yes | Creates parent directories and overwrites the file. |
+ | `edit` | `path`, `edits` | Yes | Applies non-overlapping exact replacements. Every old value must appear exactly once. |
+-| `grep` | `pattern`, `path?` | No | Searches with ripgrep when available, otherwise `grep`. |
+ 
+ Tool output is capped at 2,000 lines or 50 KB. `bash` keeps the tail and saves oversized full output to a temporary log; reading and search keep the head. `edit` returns a unified diff in `details` and preserves BOM and line-ending style.
+ 
+ Paths for `read`, `write`, `edit`, and `grep` are resolved from `cwd`. With `FLOW_ALLOWED_ROOTS`, those tools reject targets outside the configured roots, including symlink escapes. A tenant may also opt into `ignore_hidden_files`, which rejects dot-prefixed descendants and excludes them from recursive grep. This is a path policy, not a sandbox: `bash` can still access anything the daemon process can access.
+ 
++## Bundled tools
++
++Shipped with the harness but off by default: the default `tools` list is `bash`, `read`, `write`, `edit`. A session enables a bundled tool by naming it in `tools`; the web UI lists them unticked in the preset editor, and `GET /tools` marks them with `"bundled": true`.
++
++| Tool | Arguments | Default confirmation | Behavior |
++| --- | --- | --- | --- |
++| `grep` | `pattern`, `path?` | No | Searches with ripgrep when available, otherwise `grep`. Keeps the head of the output. |
++
+ ## Extensions
+ 
+ The CLI can load server extensions from `~/.flow/extensions/` or explicit `-e/--extension PATH` values. `--no-extensions` disables the global directory but keeps explicit paths.
+@@ -59,7 +66,6 @@ async def hello(name: str, *, ctx: ToolContext) -> ToolResult:
+ def setup(flow) -> None:
+     flow.register_tool(hello)
+ ```
+-
+ An extension can also hook tool execution with `flow.on(event, handler)`. A `tool_call` handler runs before a tool executes — ahead of any approval gate, so approval prompts show the effective arguments, and a rewrite is recorded in the result's `details.effective_arguments` — and can return `PreToolUseDecision(block=True, reason=...)` to stop the call or `PreToolUseDecision(arguments=...)` to rewrite it; a `tool_result` handler runs after and can return `PostToolUseOverride(content=..., details=...)` to rewrite what the model sees (`details` replaces the tool's whole dict — spread `event.result.details` to keep existing keys). A resumed approval re-checks blocking only; approved arguments run as approved. Handlers may be sync or async and return `None` to pass. A raising `tool_call` handler blocks the call (fail-safe); a raising `tool_result` handler is skipped and the result stands. A `tool_call` handler can run more than once for the same call — a gated call is checked before the approval prompt and again when it resumes — so keep handlers side-effect free. Payload types live in `flow_harness.extensions.hooks`.
+ 
+ ```python
+diff --git a/flow/harness/src/flow_harness/server/routes/tools.py b/flow/harness/src/flow_harness/server/routes/tools.py
+index 0519322dae..ce211f92be 100644
+--- a/flow/harness/src/flow_harness/server/routes/tools.py
++++ b/flow/harness/src/flow_harness/server/routes/tools.py
+@@ -12,7 +12,7 @@ from fastapi import APIRouter, Request
+ 
+ from flow_harness.server.policy import ServerPolicy, gate
+ from flow_harness.session.store import SessionStore
+-from flow_harness.tools.builtins import BUILTIN_TOOLS
++from flow_harness.tools import BUILTIN_TOOLS, BUNDLED_TOOLS, Tool
+ 
+ 
+ def create_tools_router(
+@@ -28,18 +28,20 @@ def create_tools_router(
+ 		runtime = store.extension_runtime
+ 		extension_tools = runtime.tools if policy.extensions else {}
+ 		# an extension tool overrides a built-in of the same name, so list it once
+-		rows = [(tool, None) for name, tool in BUILTIN_TOOLS.items() if name not in extension_tools]
+-		rows += [(tool, runtime.tool_sources[name]) for name, tool in extension_tools.items()]
+-		return {
+-			"tools": [
+-				{
+-					"name": tool.name,
+-					"description": tool.prompt_snippet or tool.description,
+-					"extension": source,
+-				}
+-				for tool, source in rows
+-				if allowed is None or tool.name in allowed
+-			]
+-		}
++		rows = [_row(tool) for name, tool in BUILTIN_TOOLS.items() if name not in extension_tools]
++		rows += [
++			_row(tool, bundled=True) for name, tool in BUNDLED_TOOLS.items() if name not in extension_tools
++		]
++		rows += [_row(tool, extension=runtime.tool_sources[name]) for name, tool in extension_tools.items()]
++		return {"tools": [row for row in rows if allowed is None or row["name"] in allowed]}
+ 
+ 	return router
++
++
++def _row(tool: Tool, *, extension: str | None = None, bundled: bool = False) -> dict:
++	return {
++		"name": tool.name,
++		"description": tool.prompt_snippet or tool.description,
++		"extension": extension,
++		"bundled": bundled,
++	}
+diff --git a/flow/harness/src/flow_harness/session/config.py b/flow/harness/src/flow_harness/session/config.py
+index 2c3402e2f6..8ff383821a 100644
+--- a/flow/harness/src/flow_harness/session/config.py
++++ b/flow/harness/src/flow_harness/session/config.py
+@@ -66,7 +66,7 @@ class SessionConfig(BaseModel):
+ 	system_suffix: str | None = None
+ 	system_prompt: str | None = None
+ 	system_append: str | None = None
+-	tools: list[str] = Field(default_factory=lambda: ["bash", "read", "write", "edit", "grep"])
++	tools: list[str] = Field(default_factory=lambda: ["bash", "read", "write", "edit"])
+ 	extension_tools: list[str] | None = None
+ 	client_tools: list[dict] = Field(default_factory=list)
+ 	callback_url: str | None = None
+diff --git a/flow/harness/src/flow_harness/session/prompt.py b/flow/harness/src/flow_harness/session/prompt.py
+index c655202585..f0d20f5e34 100644
+--- a/flow/harness/src/flow_harness/session/prompt.py
++++ b/flow/harness/src/flow_harness/session/prompt.py
+@@ -15,8 +15,7 @@ from collections.abc import Sequence
+ 
+ from flow_harness.session.config import SessionConfig
+ from flow_harness.session.skills import Skill, format_skills_for_prompt
+-from flow_harness.tools import Tool
+-from flow_harness.tools.builtins import BUILTIN_TOOLS
++from flow_harness.tools import Tool, select_tools
+ 
+ DEFAULT_INTRO = (
+ 	"You are an expert coding assistant operating inside flow, a coding agent harness. "
+@@ -71,11 +70,7 @@ def _appended(prompt: str, append: str | None) -> str:
+ 
+ 
+ def _default_body(config: SessionConfig, tools: Sequence[Tool] | None = None) -> str:
+-	active_tools = (
+-		list(tools)
+-		if tools is not None
+-		else [BUILTIN_TOOLS[name] for name in config.tools if name in BUILTIN_TOOLS]
+-	)
++	active_tools = list(tools) if tools is not None else list(select_tools(config.tools).values())
+ 	snippets = [f"- {tool.name}: {tool.prompt_snippet}" for tool in active_tools if tool.prompt_snippet]
+ 	guidelines: list[str] = []
+ 	for t in active_tools:
+diff --git a/flow/harness/src/flow_harness/session/store.py b/flow/harness/src/flow_harness/session/store.py
+index f0d88fd148..40d9fe4163 100644
+--- a/flow/harness/src/flow_harness/session/store.py
++++ b/flow/harness/src/flow_harness/session/store.py
+@@ -34,8 +34,7 @@ from flow_harness.session.skills import (
+ 	parse_skill_invocation,
+ 	sorted_skills,
+ )
+-from flow_harness.tools import Tool
+-from flow_harness.tools.builtins import BUILTIN_TOOLS
++from flow_harness.tools import Tool, select_tools
+ 
+ # client-provided session ids land in on-disk filenames — keep them to a safe slug so a
+ # value like "../../etc/x" can't escape the sessions dir (arbitrary file write)
+@@ -245,7 +244,7 @@ class SessionStore:
+ 		)
+ 
+ 	def _compose_tools(self, config: SessionConfig) -> dict[str, Tool]:
+-		selected = {name: BUILTIN_TOOLS[name] for name in config.tools if name in BUILTIN_TOOLS}
++		selected = select_tools(config.tools)
+ 		composed = self.extension_runtime.compose_tools(selected, config.extension_tools)
+ 		if self.tool_allowlist is None:
+ 			return composed
+diff --git a/flow/harness/src/flow_harness/tools/__init__.py b/flow/harness/src/flow_harness/tools/__init__.py
+index 74d44b0bb7..9c509a92e1 100644
+--- a/flow/harness/src/flow_harness/tools/__init__.py
++++ b/flow/harness/src/flow_harness/tools/__init__.py
+@@ -1,4 +1,23 @@
++from collections.abc import Iterable
++
+ from flow_harness.tools.builtins import BUILTIN_TOOLS
++from flow_harness.tools.bundled import BUNDLED_TOOLS
+ from flow_harness.tools.tool import Tool, ToolContext, ToolResult, build_schema, tool
+ 
+-__all__ = ["BUILTIN_TOOLS", "Tool", "ToolContext", "ToolResult", "build_schema", "tool"]
++
++def select_tools(names: Iterable[str]) -> dict[str, Tool]:
++	"""Built-in and bundled tools by name, in the order given; unknown names are skipped."""
++	known = {**BUILTIN_TOOLS, **BUNDLED_TOOLS}
++	return {name: known[name] for name in names if name in known}
++
++
++__all__ = [
++	"BUILTIN_TOOLS",
++	"BUNDLED_TOOLS",
++	"Tool",
++	"ToolContext",
++	"ToolResult",
++	"build_schema",
++	"select_tools",
++	"tool",
++]
+diff --git a/flow/harness/src/flow_harness/tools/builtins/__init__.py b/flow/harness/src/flow_harness/tools/builtins/__init__.py
+index 45dda3350d..4a809a91c0 100644
+--- a/flow/harness/src/flow_harness/tools/builtins/__init__.py
++++ b/flow/harness/src/flow_harness/tools/builtins/__init__.py
+@@ -2,7 +2,6 @@ from dataclasses import replace
+ 
+ from flow_harness.tools.builtins.bash import bash
+ from flow_harness.tools.builtins.edit import edit
+-from flow_harness.tools.builtins.grep import grep
+ from flow_harness.tools.builtins.read import read
+ from flow_harness.tools.builtins.write import write
+ from flow_harness.tools.tool import Tool
+@@ -10,6 +9,6 @@ from flow_harness.tools.tool import Tool
+ # Clients may already expose a `read` tool; this alias avoids duplicate tool names.
+ read_file = replace(read, name="read_file")
+ 
+-BUILTIN_TOOLS: dict[str, Tool] = {t.name: t for t in (bash, read, read_file, write, edit, grep)}
++BUILTIN_TOOLS: dict[str, Tool] = {t.name: t for t in (bash, read, read_file, write, edit)}
+ 
+-__all__ = ["BUILTIN_TOOLS", "bash", "edit", "grep", "read", "read_file", "write"]
++__all__ = ["BUILTIN_TOOLS", "bash", "edit", "read", "read_file", "write"]
+diff --git a/flow/harness/src/flow_harness/tools/builtins/grep.py b/flow/harness/src/flow_harness/tools/builtins/grep.py
+deleted file mode 100644
+index 596bc86e76..0000000000
+--- a/flow/harness/src/flow_harness/tools/builtins/grep.py
++++ /dev/null
+@@ -1,71 +0,0 @@
+-from __future__ import annotations
+-
+-import asyncio
+-import contextlib
+-import shutil
+-
+-from flow_harness.tools.builtins.common import resolve, truncate
+-from flow_harness.tools.tool import ToolContext, ToolResult, tool
+-
+-# A catch-all pattern over a big tree yields gigabytes; only the head is ever shown.
+-MAX_READ_BYTES = 1 << 20
+-
+-
+-@tool(
+-	prompt_snippet="Search file contents for regex patterns",
+-	display_template="Searching code for {{ pattern }}",
+-)
+-async def grep(pattern: str, path: str = ".", *, ctx: ToolContext) -> ToolResult:
+-	"""Search files for a regex pattern (uses ripgrep if available) and return matches."""
+-	target = resolve(ctx, path, read_only=True)
+-	rg = shutil.which("rg")
+-	# `--` ends the option list: without it a pattern like "-L" is read as a flag, which
+-	# shifts `target` out of its slot and searches the daemon's cwd instead of the root.
+-	if rg:
+-		cmd = [rg, "--line-number", "--no-heading", "--color=never"]
+-		if ctx.ignore_hidden_files:
+-			cmd.extend(("--glob=!.*", "--glob=!**/.*"))
+-		cmd.extend(("--", pattern, target))
+-	else:
+-		cmd = ["grep", "-rn"]
+-		if ctx.ignore_hidden_files:
+-			cmd.extend(("--exclude=.*", "--exclude-dir=.*"))
+-		cmd.extend(("--", pattern, target))
+-	proc = await asyncio.create_subprocess_exec(
+-		*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+-	)
+-	assert proc.stdout is not None  # stdout=PIPE above
+-	try:
+-		stdout, capped = await asyncio.wait_for(_read_capped(proc.stdout), timeout=ctx.timeout)
+-	except TimeoutError:
+-		proc.kill()
+-		return ToolResult(content="[grep timed out]", is_error=True)
+-	if capped:
+-		with contextlib.suppress(ProcessLookupError):
+-			proc.kill()
+-		stdout = stdout.rsplit(b"\n", 1)[0]  # drop the cut-off last line
+-	await proc.wait()
+-	out = stdout.decode("utf-8", "replace").strip()
+-	if not out:
+-		return ToolResult(content="[no matches]", details={"pattern": pattern, "matches": 0})
+-	matches = out.count("\n") + 1
+-	body, trunc = truncate(out, keep="head")
+-	notice = ""
+-	if trunc["truncated"] or capped:
+-		notice = f"\n[showing {trunc['output_lines']} of {matches}{'+' if capped else ''} match lines]"
+-	return ToolResult(
+-		content=body + notice,
+-		details={"pattern": pattern, "matches": matches, "truncation": trunc},
+-	)
+-
+-
+-async def _read_capped(stream: asyncio.StreamReader) -> tuple[bytes, bool]:
+-	chunks: list[bytes] = []
+-	size = 0
+-	while size < MAX_READ_BYTES:
+-		chunk = await stream.read(65536)
+-		if not chunk:
+-			return b"".join(chunks), False
+-		chunks.append(chunk)
+-		size += len(chunk)
+-	return b"".join(chunks), True
+diff --git a/flow/harness/src/flow_harness/tools/bundled/__init__.py b/flow/harness/src/flow_harness/tools/bundled/__init__.py
+new file mode 100644
+index 0000000000..6e9aa7d229
+--- /dev/null
++++ b/flow/harness/src/flow_harness/tools/bundled/__init__.py
+@@ -0,0 +1,7 @@
++from flow_harness.tools.bundled.grep import grep
++from flow_harness.tools.tool import Tool
++
++# Shipped with the harness but off by default: a session opts in by naming one in `tools`.
++BUNDLED_TOOLS: dict[str, Tool] = {t.name: t for t in (grep,)}
++
++__all__ = ["BUNDLED_TOOLS", "grep"]
+diff --git a/flow/harness/src/flow_harness/tools/bundled/grep.py b/flow/harness/src/flow_harness/tools/bundled/grep.py
+new file mode 100644
+index 0000000000..596bc86e76
+--- /dev/null
++++ b/flow/harness/src/flow_harness/tools/bundled/grep.py
+@@ -0,0 +1,71 @@
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import shutil
++
++from flow_harness.tools.builtins.common import resolve, truncate
++from flow_harness.tools.tool import ToolContext, ToolResult, tool
++
++# A catch-all pattern over a big tree yields gigabytes; only the head is ever shown.
++MAX_READ_BYTES = 1 << 20
++
++
++@tool(
++	prompt_snippet="Search file contents for regex patterns",
++	display_template="Searching code for {{ pattern }}",
++)
++async def grep(pattern: str, path: str = ".", *, ctx: ToolContext) -> ToolResult:
++	"""Search files for a regex pattern (uses ripgrep if available) and return matches."""
++	target = resolve(ctx, path, read_only=True)
++	rg = shutil.which("rg")
++	# `--` ends the option list: without it a pattern like "-L" is read as a flag, which
++	# shifts `target` out of its slot and searches the daemon's cwd instead of the root.
++	if rg:
++		cmd = [rg, "--line-number", "--no-heading", "--color=never"]
++		if ctx.ignore_hidden_files:
++			cmd.extend(("--glob=!.*", "--glob=!**/.*"))
++		cmd.extend(("--", pattern, target))
++	else:
++		cmd = ["grep", "-rn"]
++		if ctx.ignore_hidden_files:
++			cmd.extend(("--exclude=.*", "--exclude-dir=.*"))
++		cmd.extend(("--", pattern, target))
++	proc = await asyncio.create_subprocess_exec(
++		*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
++	)
++	assert proc.stdout is not None  # stdout=PIPE above
++	try:
++		stdout, capped = await asyncio.wait_for(_read_capped(proc.stdout), timeout=ctx.timeout)
++	except TimeoutError:
++		proc.kill()
++		return ToolResult(content="[grep timed out]", is_error=True)
++	if capped:
++		with contextlib.suppress(ProcessLookupError):
++			proc.kill()
++		stdout = stdout.rsplit(b"\n", 1)[0]  # drop the cut-off last line
++	await proc.wait()
++	out = stdout.decode("utf-8", "replace").strip()
++	if not out:
++		return ToolResult(content="[no matches]", details={"pattern": pattern, "matches": 0})
++	matches = out.count("\n") + 1
++	body, trunc = truncate(out, keep="head")
++	notice = ""
++	if trunc["truncated"] or capped:
++		notice = f"\n[showing {trunc['output_lines']} of {matches}{'+' if capped else ''} match lines]"
++	return ToolResult(
++		content=body + notice,
++		details={"pattern": pattern, "matches": matches, "truncation": trunc},
++	)
++
++
++async def _read_capped(stream: asyncio.StreamReader) -> tuple[bytes, bool]:
++	chunks: list[bytes] = []
++	size = 0
++	while size < MAX_READ_BYTES:
++		chunk = await stream.read(65536)
++		if not chunk:
++			return b"".join(chunks), False
++		chunks.append(chunk)
++		size += len(chunk)
++	return b"".join(chunks), True
+diff --git a/flow/harness/tests/test_bundled_tools.py b/flow/harness/tests/test_bundled_tools.py
+new file mode 100644
+index 0000000000..97d983eaa4
+--- /dev/null
++++ b/flow/harness/tests/test_bundled_tools.py
+@@ -0,0 +1,126 @@
++"""Bundled tools: off by default, selectable by name, and the grep tool itself."""
++
++import importlib
++
++import pytest
++from fastapi.testclient import TestClient
++
++from flow_harness.server import create_app
++from flow_harness.session.config import SessionConfig
++from flow_harness.session.store import SessionStore
++from flow_harness.tools import BUILTIN_TOOLS, BUNDLED_TOOLS
++from flow_harness.tools.bundled.grep import grep
++from flow_harness.tools.tool import ToolContext
++
++
++def _ctx(tmp_path, **kw) -> ToolContext:
++	return ToolContext(cwd=str(tmp_path), **kw)
++
++
++def test_registry_keys():
++	assert set(BUNDLED_TOOLS) == {"grep"}
++	assert not set(BUNDLED_TOOLS) & set(BUILTIN_TOOLS)
++
++
++def test_bundled_tools_are_off_unless_named(tmp_path):
++	store = SessionStore(str(tmp_path / "data"))
++	default = store.create(SessionConfig(cwd=str(tmp_path)))
++	assert "grep" not in default.server_tools
++	assert "- grep: " not in default.config.system_prompt
++
++	named = store.create(SessionConfig(cwd=str(tmp_path), tools=["read", "grep"]))
++	assert list(named.server_tools) == ["read", "grep"]
++	assert "- grep: " in named.config.system_prompt
++
++
++def test_tools_route_flags_bundled_tools(tmp_path):
++	client = TestClient(create_app(SessionStore(str(tmp_path / "data"))))
++	bundled = {t["name"]: t["bundled"] for t in client.get("/tools").json()["tools"]}
++	assert bundled == {
++		"bash": False,
++		"read": False,
++		"read_file": False,
++		"write": False,
++		"edit": False,
++		"grep": True,
++	}
++
++
++async def test_grep_rejects_traversal_outside_allowed_roots(tmp_path):
++	allowed = tmp_path / "allowed"
++	allowed.mkdir()
++	(tmp_path / "outside.txt").write_text("secret")
++	ctx = _ctx(allowed, allowed_roots=(str(allowed),))
++	with pytest.raises(PermissionError, match="outside the configured allowed roots"):
++		await grep(pattern="secret", path="..", ctx=ctx)
++
++
++@pytest.mark.parametrize("use_ripgrep", [True, False], ids=["ripgrep", "grep"])
++async def test_hidden_paths_can_be_ignored(tmp_path, monkeypatch, use_ripgrep):
++	(tmp_path / "visible.txt").write_text("needle visible")
++	hidden_dir = tmp_path / ".private"
++	hidden_dir.mkdir()
++	(hidden_dir / "secret.txt").write_text("needle hidden")
++	(tmp_path / ".secret").write_text("needle hidden")
++	ctx = _ctx(tmp_path, allowed_roots=(str(tmp_path),), ignore_hidden_files=True)
++
++	grep_module = importlib.import_module("flow_harness.tools.bundled.grep")
++	rg = grep_module.shutil.which("rg")
++	if use_ripgrep and rg is None:
++		pytest.skip("ripgrep is not installed")
++	monkeypatch.setattr(grep_module.shutil, "which", lambda _name: rg if use_ripgrep else None)
++	result = await grep(pattern="needle", ctx=ctx)
++	assert "visible.txt" in result.content
++	assert ".private" not in result.content
++	assert ".secret" not in result.content
++
++
++async def test_grep_finds_and_misses(tmp_path):
++	(tmp_path / "a.txt").write_text("needle here\nother line")
++	ctx = _ctx(tmp_path)
++	found = await grep(pattern="needle", path=".", ctx=ctx)
++	assert "needle" in found.content
++	assert found.details["matches"] == 1
++	miss = await grep(pattern="zzz-nomatch-zzz", path=".", ctx=ctx)
++	assert miss.content == "[no matches]"
++	assert miss.details["matches"] == 0
++
++
++async def test_grep_stops_reading_a_flood_of_matches(tmp_path):
++	"""A catch-all pattern over a big tree must not be buffered whole: 3 GB of it once froze the daemon."""
++	(tmp_path / "big.txt").write_text("match line\n" * 400_000)
++	ctx = _ctx(tmp_path)
++
++	result = await grep(pattern=".", path=".", ctx=ctx)
++
++	assert result.content.endswith("+ match lines]")
++	assert 0 < result.details["matches"] < 400_000
++	assert result.details["truncation"]["output_lines"] <= 2000
++
++
++async def test_grep_treats_an_option_like_pattern_as_a_pattern(tmp_path):
++	"""An unseparated pattern would be read as a flag, dropping the search path."""
++	allowed = tmp_path / "allowed"
++	allowed.mkdir()
++	(allowed / "a.txt").write_text("-L is a literal here\n")
++	ctx = _ctx(allowed, allowed_roots=(str(allowed),))
++
++	found = await grep(pattern="-L", path=".", ctx=ctx)
++
++	assert "-L is a literal here" in found.content
++	assert found.details["matches"] == 1
++
++
++async def test_grep_option_like_pattern_cannot_search_outside_the_root(tmp_path, monkeypatch):
++	allowed = tmp_path / "allowed"
++	outside = tmp_path / "outside"
++	allowed.mkdir()
++	outside.mkdir()
++	(outside / "secret.txt").write_text("SUPER-SECRET\n")
++	monkeypatch.chdir(outside)  # a bare recursive search would land here
++	ctx = _ctx(allowed, allowed_roots=(str(allowed),))
++
++	for pattern in ("-L", "-l", "-r"):
++		result = await grep(pattern=pattern, path=".", ctx=ctx)
++		assert "secret.txt" not in result.content
++		assert "SUPER-SECRET" not in result.content
+diff --git a/flow/harness/tests/test_extensions.py b/flow/harness/tests/test_extensions.py
+index 72063a49e4..0cb3de54cf 100644
+--- a/flow/harness/tests/test_extensions.py
++++ b/flow/harness/tests/test_extensions.py
+@@ -155,7 +155,12 @@ def test_tools_route_lists_extension_tools_with_their_source(tmp_path):
+ 		"grep",
+ 		"hello",
+ 	]
+-	assert tools[-1] == {"name": "hello", "description": "Greet someone by name.", "extension": "hello"}
++	assert tools[-1] == {
++		"name": "hello",
++		"description": "Greet someone by name.",
++		"extension": "hello",
++		"bundled": False,
++	}
+ 	assert all(t["extension"] is None for t in tools[:-1])
+ 
+ 
+diff --git a/flow/harness/tests/test_policy.py b/flow/harness/tests/test_policy.py
+index d44e9d4710..b48a07d83f 100644
+--- a/flow/harness/tests/test_policy.py
++++ b/flow/harness/tests/test_policy.py
+@@ -121,7 +121,7 @@ def test_deployed_clamps_defaulted_tools(tmp_path):
+ 	c = _deployed_client(tmp_path)
+ 	r = c.post("/sessions", json={"cwd": str(tmp_path)})
+ 	assert r.status_code == 200
+-	assert r.json()["config"]["tools"] == ["read", "grep"]
++	assert r.json()["config"]["tools"] == ["read"]
+ 
+ 
+ def test_deployed_allows_capped_subset(tmp_path):
+@@ -190,7 +190,7 @@ def test_allowlist_rejects_explicitly_requested_extension_tools(tmp_path):
+ def test_allowlist_filters_stored_session_on_load(tmp_path):
+ 	sid = _store(tmp_path).create(SessionConfig(cwd=str(tmp_path))).id
+ 	reopened = _store(tmp_path, tool_allowlist=DEPLOYED.tool_allowlist)
+-	assert set(reopened.get(sid).server_tools) == {"read", "grep"}
++	assert set(reopened.get(sid).server_tools) == {"read"}
+ 
+ 
+ def test_callback_url_fenced_to_allowed_hosts(tmp_path):
+diff --git a/flow/harness/tests/test_session.py b/flow/harness/tests/test_session.py
+index ce3ab20c35..3142bcad57 100644
+--- a/flow/harness/tests/test_session.py
++++ b/flow/harness/tests/test_session.py
+@@ -31,7 +31,7 @@ from flow_harness.session.store import SessionStore
+ 
+ 
+ def test_session_config_includes_all_builtin_tools_by_default():
+-	assert SessionConfig().tools == ["bash", "read", "write", "edit", "grep"]
++	assert SessionConfig().tools == ["bash", "read", "write", "edit"]
+ 
+ 
+ def test_store_create_and_reload(tmp_path):
+diff --git a/flow/harness/tests/test_skills.py b/flow/harness/tests/test_skills.py
+index 9dba6ed9e9..2730865935 100644
+--- a/flow/harness/tests/test_skills.py
++++ b/flow/harness/tests/test_skills.py
+@@ -23,7 +23,7 @@ from flow_harness.session.skills import (
+ 	parse_skill_invocation,
+ )
+ from flow_harness.session.store import SessionStore
+-from flow_harness.tools import BUILTIN_TOOLS
++from flow_harness.tools import BUILTIN_TOOLS, BUNDLED_TOOLS
+ from flow_harness.tools.tool import ToolContext
+ 
+ 
+@@ -299,7 +299,7 @@ async def test_skill_read_roots_do_not_grant_write_access(tmp_path):
+ 
+ 	result = await BUILTIN_TOOLS["read"](path=str(path), ctx=ctx)
+ 	assert result.content == "reference"
+-	grep_result = await BUILTIN_TOOLS["grep"](pattern="reference", path=str(global_skills), ctx=ctx)
++	grep_result = await BUNDLED_TOOLS["grep"](pattern="reference", path=str(global_skills), ctx=ctx)
+ 	assert "reference.txt:1:reference" in grep_result.content
+ 	with pytest.raises(PermissionError):
+ 		await BUILTIN_TOOLS["write"](path=str(global_skills / "changed.txt"), content="no", ctx=ctx)
+diff --git a/flow/harness/tests/test_tenants.py b/flow/harness/tests/test_tenants.py
+index ae7cc124db..c70d6b91e6 100644
+--- a/flow/harness/tests/test_tenants.py
++++ b/flow/harness/tests/test_tenants.py
+@@ -236,7 +236,7 @@ def test_tenants_satisfy_deployed_auth(tmp_path):
+ 	c = TestClient(create_app(store, policy=DEPLOYED, tenants=TENANTS))
+ 	r = c.post("/sessions", json={"cwd": str(tmp_path)}, headers=_auth("token-one"))
+ 	assert r.status_code == 200
+-	assert r.json()["config"]["tools"] == ["read", "grep"]
++	assert r.json()["config"]["tools"] == ["read"]
+ 
+ 
+ def _entry(root, token="token-one") -> dict:
+diff --git a/flow/harness/tests/test_tools.py b/flow/harness/tests/test_tools.py
+index d4ffb20a0c..834fcf798e 100644
+--- a/flow/harness/tests/test_tools.py
++++ b/flow/harness/tests/test_tools.py
+@@ -1,11 +1,10 @@
+ import asyncio
+-import importlib
+ import inspect
+ import os
+ 
+ import pytest
+ 
+-from flow_harness.tools.builtins import BUILTIN_TOOLS, bash, edit, grep, read, write
++from flow_harness.tools.builtins import BUILTIN_TOOLS, bash, edit, read, write
+ from flow_harness.tools.tool import ToolContext, ToolResult
+ 
+ 
+@@ -14,7 +13,7 @@ def _ctx(tmp_path, **kw) -> ToolContext:
+ 
+ 
+ def test_registry_keys():
+-	assert set(BUILTIN_TOOLS) == {"bash", "read", "read_file", "write", "edit", "grep"}
++	assert set(BUILTIN_TOOLS) == {"bash", "read", "read_file", "write", "edit"}
+ 	assert BUILTIN_TOOLS["bash"].requires_confirmation is True
+ 	assert BUILTIN_TOOLS["read"].requires_confirmation is False
+ 	assert BUILTIN_TOOLS["read_file"].parameters == BUILTIN_TOOLS["read"].parameters
+@@ -41,7 +40,6 @@ async def test_path_tools_reject_traversal_outside_allowed_roots(tmp_path):
+ 		read(path="../outside.txt", ctx=ctx),
+ 		write(path="../created.txt", content="nope", ctx=ctx),
+ 		edit(path="../outside.txt", edits=[{"old": "secret", "new": "changed"}], ctx=ctx),
+-		grep(pattern="secret", path="..", ctx=ctx),
+ 	):
+ 		with pytest.raises(PermissionError, match="outside the configured allowed roots"):
+ 			await call
+@@ -103,28 +101,15 @@ async def test_hidden_paths_remain_available_by_default(tmp_path):
+ 	assert (await read(path=".secret", ctx=ctx)).content == "needle"
+ 
+ 
+-@pytest.mark.parametrize("use_ripgrep", [True, False], ids=["ripgrep", "grep"])
+-async def test_hidden_paths_can_be_ignored(tmp_path, monkeypatch, use_ripgrep):
+-	(tmp_path / "visible.txt").write_text("needle visible")
++async def test_hidden_paths_can_be_ignored(tmp_path):
+ 	hidden_dir = tmp_path / ".private"
+ 	hidden_dir.mkdir()
+ 	(hidden_dir / "secret.txt").write_text("needle hidden")
+-	(tmp_path / ".secret").write_text("needle hidden")
+ 	ctx = _ctx(tmp_path, allowed_roots=(str(tmp_path),), ignore_hidden_files=True)
+ 
+ 	with pytest.raises(PermissionError, match="outside the configured allowed roots"):
+ 		await read(path=".private/secret.txt", ctx=ctx)
+ 
+-	module = importlib.import_module("flow_harness.tools.builtins.grep")
+-	rg = module.shutil.which("rg")
+-	if use_ripgrep and rg is None:
+-		pytest.skip("ripgrep is not installed")
+-	monkeypatch.setattr(module.shutil, "which", lambda _name: rg if use_ripgrep else None)
+-	result = await grep(pattern="needle", ctx=ctx)
+-	assert "visible.txt" in result.content
+-	assert ".private" not in result.content
+-	assert ".secret" not in result.content
+-
+ 
+ async def test_hidden_symlink_targets_are_ignored(tmp_path):
+ 	hidden_dir = tmp_path / ".private"
+@@ -297,56 +282,5 @@ async def test_bash_truncation_spills_to_temp_file(tmp_path):
+ 	assert f"full output: {path}" in res.content
+ 
+ 
+-async def test_grep_finds_and_misses(tmp_path):
+-	(tmp_path / "a.txt").write_text("needle here\nother line")
+-	ctx = _ctx(tmp_path)
+-	found = await grep(pattern="needle", path=".", ctx=ctx)
+-	assert "needle" in found.content
+-	assert found.details["matches"] == 1
+-	miss = await grep(pattern="zzz-nomatch-zzz", path=".", ctx=ctx)
+-	assert miss.content == "[no matches]"
+-	assert miss.details["matches"] == 0
+-
+-
+-async def test_grep_stops_reading_a_flood_of_matches(tmp_path):
+-	"""A catch-all pattern over a big tree must not be buffered whole: 3 GB of it once froze the daemon."""
+-	(tmp_path / "big.txt").write_text("match line\n" * 400_000)
+-	ctx = _ctx(tmp_path)
+-
+-	result = await grep(pattern=".", path=".", ctx=ctx)
+-
+-	assert result.content.endswith("+ match lines]")
+-	assert 0 < result.details["matches"] < 400_000
+-	assert result.details["truncation"]["output_lines"] <= 2000
+-
+-
+-async def test_grep_treats_an_option_like_pattern_as_a_pattern(tmp_path):
+-	"""An unseparated pattern would be read as a flag, dropping the search path."""
+-	allowed = tmp_path / "allowed"
+-	allowed.mkdir()
+-	(allowed / "a.txt").write_text("-L is a literal here\n")
+-	ctx = _ctx(allowed, allowed_roots=(str(allowed),))
+-
+-	found = await grep(pattern="-L", path=".", ctx=ctx)
+-
+-	assert "-L is a literal here" in found.content
+-	assert found.details["matches"] == 1
+-
+-
+-async def test_grep_option_like_pattern_cannot_search_outside_the_root(tmp_path, monkeypatch):
+-	allowed = tmp_path / "allowed"
+-	outside = tmp_path / "outside"
+-	allowed.mkdir()
+-	outside.mkdir()
+-	(outside / "secret.txt").write_text("SUPER-SECRET\n")
+-	monkeypatch.chdir(outside)  # a bare recursive search would land here
+-	ctx = _ctx(allowed, allowed_roots=(str(allowed),))
+-
+-	for pattern in ("-L", "-l", "-r"):
+-		result = await grep(pattern=pattern, path=".", ctx=ctx)
+-		assert "secret.txt" not in result.content
+-		assert "SUPER-SECRET" not in result.content
+-
+-
+ def test_tools_are_async():
+ 	assert inspect.iscoroutinefunction(bash.func)

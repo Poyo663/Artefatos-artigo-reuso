@@ -1,0 +1,256 @@
+diff --git a/src/google/adk/agents/llm_agent.py b/src/google/adk/agents/llm_agent.py
+index 5080dff2..4fb2347a 100644
+--- a/src/google/adk/agents/llm_agent.py
++++ b/src/google/adk/agents/llm_agent.py
+@@ -56,6 +56,7 @@ from ..tools.tool_context import ToolContext
+ from ..utils._callback_pipeline import _normalize_callbacks
+ from ..utils._schema_utils import SchemaType
+ from ..utils._schema_utils import validate_schema
++from ..utils.content_utils import extract_text_from_content
+ from ..utils.context_utils import Aclosing
+ from ..utils.instructions_utils import InstructionProvider as InstructionProvider
+ from ..workflow._base_node import BaseNode
+@@ -1107,18 +1108,20 @@ class LlmAgent(BaseAgent, abc.ABC):
+       if not has_text_part:
+         return
+ 
+-      result = ''.join(
+-          part.text
+-          for part in event.content.parts
+-          if part.text and not part.thought
+-      )
++      result: Any = extract_text_from_content(event.content)
+       if self.output_schema:
+         # If the result from the final chunk is just whitespace or empty,
+         # it means this is an empty final chunk of a stream.
+         # Do not attempt to parse it as JSON.
+         if not result.strip():
+           return
+-        result = validate_schema(self.output_schema, result)
++        if (
++            validated_output := getattr(event, '_validated_output', None)
++        ) is not None:
++          result = validated_output
++        else:
++          result = validate_schema(self.output_schema, result)
++          object.__setattr__(event, '_validated_output', result)
+       event.actions.state_delta[self.output_key] = result
+ 
+   def __maybe_accumulate_streaming_output(
+diff --git a/src/google/adk/flows/llm_flows/_live_llm_flow.py b/src/google/adk/flows/llm_flows/_live_llm_flow.py
+index 77521578..864a0407 100644
+--- a/src/google/adk/flows/llm_flows/_live_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/_live_llm_flow.py
+@@ -622,10 +622,10 @@ async def postprocess_live_flow(
+           )
+       ):
+         # Create and yield a final model response event
+-        final_event = (
+-            _output_schema_processor.create_final_model_response_event(
+-                invocation_context, json_response
+-            )
++        final_event = _output_schema_processor.create_final_model_response_event(
++            invocation_context,
++            json_response,
++            validated_response=function_response_event.actions.set_model_response,
+         )
+         yield final_event
+ 
+diff --git a/src/google/adk/flows/llm_flows/base_llm_flow.py b/src/google/adk/flows/llm_flows/base_llm_flow.py
+index 1f97461b..350c488a 100644
+--- a/src/google/adk/flows/llm_flows/base_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/base_llm_flow.py
+@@ -712,10 +712,10 @@ class BaseLlmFlow(ABC):
+           function_response_event
+       ):
+         # Create and yield a final model response event
+-        final_event = (
+-            _output_schema_processor.create_final_model_response_event(
+-                invocation_context, json_response
+-            )
++        final_event = _output_schema_processor.create_final_model_response_event(
++            invocation_context,
++            json_response,
++            validated_response=function_response_event.actions.set_model_response,
+         )
+         yield final_event
+ 
+diff --git a/src/google/adk/flows/llm_flows/basic.py b/src/google/adk/flows/llm_flows/basic.py
+index f7ff8d7e..32136c1b 100644
+--- a/src/google/adk/flows/llm_flows/basic.py
++++ b/src/google/adk/flows/llm_flows/basic.py
+@@ -30,6 +30,7 @@ from .core._utils import as_llm_agent
+ from .core._utils import copy_http_options as _copy_http_options
+ from .core._utils import copy_or_none as _copy_or_none
+ from .core._utils import require_run_config
++from .prompt import _schema as _output_schema_processor
+ 
+ 
+ def _merge_run_config_http_options(
+@@ -133,9 +134,8 @@ def _build_basic_request(
+   # task-mode agents skip output_schema configuration in
+   # the basic flow. Structured output for tasks is collected via the
+   # finish_task tool schema instead.
+-  if getattr(agent, 'mode', None) != 'task' and agent.output_schema:
+-    if not agent.tools or model.capabilities.output_schema_and_tools:
+-      llm_request.set_output_schema(agent.output_schema)
++  if _output_schema_processor.can_set_native_output_schema(agent):
++    llm_request.set_output_schema(agent.output_schema)
+ 
+   # A live session reads `live_connect_config`, not `llm_request.config`, so
+   # the agent's sampling settings would not otherwise reach it.
+diff --git a/src/google/adk/flows/llm_flows/prompt/_schema.py b/src/google/adk/flows/llm_flows/prompt/_schema.py
+index 7ec7954d..cf3f17ec 100644
+--- a/src/google/adk/flows/llm_flows/prompt/_schema.py
++++ b/src/google/adk/flows/llm_flows/prompt/_schema.py
+@@ -17,7 +17,9 @@
+ from __future__ import annotations
+ 
+ import json
++from typing import Any
+ from typing import AsyncGenerator
++from typing import TYPE_CHECKING
+ 
+ from typing_extensions import override
+ 
+@@ -29,6 +31,18 @@ from .._base_llm_processor import BaseLlmRequestProcessor
+ from ..core._utils import as_llm_agent
+ from ..core._utils import require_agent_name
+ 
++if TYPE_CHECKING:
++  from ....agents.llm_agent import LlmAgent
++
++
++def can_set_native_output_schema(agent: LlmAgent) -> bool:
++  """Returns whether output_schema can be set natively on LlmRequest."""
++  if not agent.output_schema or agent.mode == 'task':
++    return False
++  if not agent.tools:
++    return True
++  return bool(agent.canonical_model.capabilities.output_schema_and_tools)
++
+ 
+ class _OutputSchemaRequestProcessor(BaseLlmRequestProcessor):
+   """Processor that handles output schema for agents with tools."""
+@@ -44,9 +58,8 @@ class _OutputSchemaRequestProcessor(BaseLlmRequestProcessor):
+     # schema with tools
+     if (
+         not agent.output_schema
+-        or not agent.tools
+-        or agent.canonical_model.capabilities.output_schema_and_tools
+-        or getattr(agent, 'mode', None) == 'task'
++        or agent.mode == 'task'
++        or can_set_native_output_schema(agent)
+     ):
+       return
+ 
+@@ -69,13 +82,17 @@ class _OutputSchemaRequestProcessor(BaseLlmRequestProcessor):
+ 
+ 
+ def create_final_model_response_event(
+-    invocation_context: InvocationContext, json_response: str
++    invocation_context: InvocationContext,
++    json_response: str,
++    *,
++    validated_response: Any = None,
+ ) -> Event:
+   """Create a final model response event from set_model_response JSON.
+ 
+   Args:
+     invocation_context: The invocation context.
+     json_response: The JSON response from set_model_response tool.
++    validated_response: Optional pre-validated structured response payload.
+ 
+   Returns:
+     A new Event that looks like a normal model response.
+@@ -91,6 +108,8 @@ def create_final_model_response_event(
+   final_event.content = types.Content(
+       role='model', parts=[types.Part(text=json_response)]
+   )
++  if validated_response is not None:
++    object.__setattr__(final_event, '_validated_output', validated_response)
+   return final_event
+ 
+ 
+diff --git a/src/google/adk/workflow/_llm_agent_wrapper.py b/src/google/adk/workflow/_llm_agent_wrapper.py
+index 73ae5cf9..09c306bb 100644
+--- a/src/google/adk/workflow/_llm_agent_wrapper.py
++++ b/src/google/adk/workflow/_llm_agent_wrapper.py
+@@ -31,6 +31,7 @@ from ..agents.llm.task._finish_task_tool import is_finish_task_terminal_fr
+ from ..events.event import Event
+ from ..flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+ from ..utils._schema_utils import validate_schema
++from ..utils.content_utils import extract_text_from_content
+ from ..utils.content_utils import to_user_content
+ from ._errors import WorkflowConfigurationError
+ from ._errors import WorkflowInvariantError
+@@ -370,14 +371,15 @@ def process_llm_agent_output(
+     return
+ 
+   output = None
+-  text = (
+-      ''.join(p.text for p in event.content.parts if p.text and not p.thought)
+-      if event.content.parts
+-      else ''
+-  )
++  text = extract_text_from_content(event.content)
+   if agent.output_schema:
+     if text.strip():
+-      output = validate_schema(agent.output_schema, text)
++      if (
++          validated_output := getattr(event, '_validated_output', None)
++      ) is not None:
++        output = validated_output
++      else:
++        output = validate_schema(agent.output_schema, text)
+     else:
+       output = None
+   else:
+diff --git a/tests/unittests/flows/llm_flows/prompt/test_schema.py b/tests/unittests/flows/llm_flows/prompt/test_schema.py
+index 141b4749..aed9764a 100644
+--- a/tests/unittests/flows/llm_flows/prompt/test_schema.py
++++ b/tests/unittests/flows/llm_flows/prompt/test_schema.py
+@@ -595,3 +595,43 @@ async def test_flow_yields_only_function_response_for_normal_tools():
+   assert first_event.get_function_responses()[0].response == {
+       'result': 'Searched for: test query'
+   }
++
++
++@pytest.mark.asyncio
++async def test_output_schema_validated_once_across_agent_and_workflow_node(
++    mocker,
++):
++  """Verifies output_schema is not re-validated when set_model_response or output_key already validated it."""
++  from google.adk.agents.context import Context
++  from google.adk.flows.llm_flows.prompt._schema import create_final_model_response_event
++  from google.adk.workflow._llm_agent_wrapper import process_llm_agent_output
++
++  agent = LlmAgent(
++      name='test_agent',
++      model='gemini-2.5-flash',
++      output_schema=PersonSchema,
++      output_key='person',
++  )
++  invocation_context = await _create_invocation_context(agent)
++  ctx = Context(invocation_context)
++
++  validate_spy = mocker.spy(
++      PersonSchema,
++      'model_validate_json',
++  )
++
++  final_event = create_final_model_response_event(
++      invocation_context,
++      '{"name": "Alice", "age": 30, "city": "NYC"}',
++      validated_response={'name': 'Alice', 'age': 30, 'city': 'NYC'},
++  )
++  agent._LlmAgent__maybe_save_output_to_state(final_event)
++  process_llm_agent_output(agent, ctx, final_event)
++
++  assert final_event.actions.state_delta['person'] == {
++      'name': 'Alice',
++      'age': 30,
++      'city': 'NYC',
++  }
++  assert final_event.output == {'name': 'Alice', 'age': 30, 'city': 'NYC'}
++  assert validate_spy.call_count == 0

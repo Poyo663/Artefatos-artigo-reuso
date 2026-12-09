@@ -1,0 +1,1479 @@
+diff --git a/frappe/boot.py b/frappe/boot.py
+index dad9fc1162..c9a18a201a 100644
+--- a/frappe/boot.py
++++ b/frappe/boot.py
+@@ -22,7 +22,6 @@ from frappe.desk.doctype.form_tour.form_tour import get_onboarding_ui_tours
+ from frappe.desk.doctype.route_history.route_history import frequently_visited_links
+ from frappe.desk.form.load import get_meta_bundle
+ from frappe.desk.page.setup_wizard.setup_wizard import get_setup_wizard_url
+-from frappe.desk.utils import is_item_allowed
+ from frappe.email.inbox import get_email_accounts
+ from frappe.integrations.frappe_providers.cloud_settings import (
+ 	get_boot_context as get_cloud_settings_boot_context,
+@@ -503,6 +502,8 @@ def get_standalone_modules(module_sidebars: dict) -> list[dict]:
+ 	`module_sidebars`, which has already applied the per-user module gate and already dropped
+ 	the modules whose sidebar holds nothing the user can navigate to.
+ 	"""
++	from frappe.desk.doctype.module_sidebar.module_sidebar import get_module_landing_route
++
+ 	if not module_sidebars:
+ 		return []
+ 
+@@ -527,44 +528,13 @@ def get_standalone_modules(module_sidebars: dict) -> list[dict]:
+ 				"module": module.name,
+ 				"title": sidebar["label"],
+ 				"header_icon": sidebar["header_icon"],
+-				"route": get_module_landing_route(sidebar),
++				"route": get_module_landing_route(sidebar["items"]),
+ 			}
+ 		)
+ 
+ 	return standalone
+ 
+ 
+-def get_module_landing_route(sidebar: dict) -> str | None:
+-	"""Where a module's tile leads, as far as the server can answer it.
+-
+-	The rule is the desk's own (`sidebar.module_landing_route`): a module opens on **the first
+-	navigable item in the sidebar this user resolved**. So it reads `items` -- already
+-	permission-filtered and already customized -- and not the module's workspaces, which are
+-	neither.
+-
+-	Only the workspace case is answered here, because a workspace route is a slug and nothing
+-	more, while every other item type resolves through `frappe.utils.generate_route` on the
+-	client -- doc views, report types, filters as query params. The desktop asks the client's
+-	`module_landing_route` first and falls back to this, so this is the floor a tile has before
+-	the sidebar object exists, not a second implementation of routing.
+-
+-	It stops at the *first* navigable item rather than scanning on for a workspace it can
+-	answer. A tile is a link with a click handler, and the two have to lead to the same place:
+-	a route found further down the sidebar would send a middle-click somewhere the ordinary
+-	click never goes.
+-	"""
+-	item = next((item for item in sidebar.get("items") or [] if item.get("type") == "Link"), None)
+-	if not item or item.get("link_type") != "Workspace" or not item.get("link_to"):
+-		return None
+-
+-	public = frappe.db.get_value("Workspace", item["link_to"], "public")
+-	if public is None:
+-		return None
+-
+-	prefix = "/desk/" if public else "/desk/private/"
+-	return prefix + frappe.utils.slug(item["link_to"])
+-
+-
+ def load_translations(bootinfo):
+ 	from frappe.translate import get_translation_version
+ 
+@@ -762,373 +732,41 @@ def get_sentry_dsn():
+ 	return os.getenv("FRAPPE_SENTRY_DSN")
+ 
+ 
+-def get_navigable_modules() -> list[str]:
+-	"""The site's modules, minus the ones this user may not navigate to.
+-
+-	This is the set `get_module_sidebars` walks. It is deliberately *every* `Module Def` and
+-	not "every module that has a `Module Sidebar` row": a module the walk never enumerates can
+-	never be handed a sidebar, however that sidebar might be produced.
+-
+-	Ordered by name. The row-driven walk it replaces inherited `get_all`'s default
+-	`modified desc`, so the payload reshuffled whenever anyone edited any sidebar -- an order
+-	nothing could have been relying on. Consumers that iterate the payload
+-	(`build_entity_module_map`, the desk's `get_modules_linking`) now get a stable one.
+-	"""
+-	from frappe.utils.modules import get_code_only_modules, get_visible_modules
+-
+-	# Three independent gates, each answering a different question:
+-	# `get_visible_modules` is per-user (the user's own blocks); `get_disabled_modules` is
+-	# site-level -- the module's app is turned off, so nobody navigates to it regardless of
+-	# permissions; `get_code_only_modules` is app-level -- the app that owns the module says it
+-	# ships no navigation at all, having put its navigation in other modules.
+-	#
+-	# The code-only gate stops here rather than living in `is_module_visible`, which is the gate
+-	# a module's *contents* are behind. A code-only module keeps its workspaces, charts and
+-	# cards reachable; it just is not somewhere the dock can take you.
+-	disabled = get_disabled_modules()
+-	code_only = get_code_only_modules()
+-	visible = get_visible_modules(frappe.get_all("Module Def", pluck="name", order_by="name asc"))
+-
+-	return [module for module in visible if module not in disabled and module not in code_only]
+-
+-
+-def get_sidebar_bases(modules: list[str]) -> dict[str, frappe._dict]:
+-	"""The sidebar base for each of `modules`, keyed by module, its item rows included.
+-
+-	Two origins and only two, per D4: an app shipped a `Module Sidebar` document, or the system
+-	computed one from the module's own contents. A module with no document is therefore not
+-	baseless -- it is computed and site-cached, in the same shape, so the resolution below
+-	cannot tell which route a base arrived by.
+-
+-	**A document with no items falls back the same way**, because a sidebar with nothing in it
+-	is not navigation -- the module would be dropped from the payload entirely, which is
+-	indistinguishable from having no sidebar at all. Only its *rows* are computed: whatever the
+-	document says about itself (title, icon, app) is authored content and stands, so a stub
+-	someone created to name a module keeps its name and gains contents.
+-
+-	Consequence worth knowing: emptying a sidebar's items is no longer a way to hide a module.
+-	Hiding belongs to the customization layers and to `User.block_modules`, which run later and
+-	are per-user; an empty base reads as unfinished, not as intent.
+-
+-	The documents come back in one query for the whole set, and the computed route costs a site
+-	whose modules all ship a populated document nothing at all: it runs only for the modules
+-	that query did not return, and for the ones it returned empty.
+-	"""
+-	from frappe.desk.doctype.module_sidebar.module_sidebar import get_computed_base
+-
+-	bases = frappe.get_all(
+-		"Module Sidebar",
+-		filters={"module": ["in", modules]},
+-		fields=[
+-			"name",
+-			"module",
+-			"title",
+-			"app",
+-			"header_icon",
+-		],
+-	)
+-
+-	items_by_sidebar = get_module_sidebar_items([base.name for base in bases])
+-	for base in bases:
+-		# not `items`: `frappe._dict` inherits `dict.items()`, so that attribute is the method
+-		base.rows = items_by_sidebar.get(base.name, [])
+-
+-	resolved = {base.module: base for base in bases}
+-	for module in modules:
+-		base = resolved.get(module)
+-		if base is None:
+-			resolved[module] = get_computed_base(module)
+-		elif not base.rows:
+-			base.rows = get_computed_base(module).rows
+-
+-	return resolved
+-
+-
+ def get_module_sidebars():
+ 	"""Build `bootinfo.module_sidebars` by resolving each of the site's modules to its sidebar.
+ 
+ 	Resolution walks **modules**, not `Module Sidebar` rows (see `get_navigable_modules`), and
+-	each module's base comes from `get_sidebar_bases` -- shipped as a document, or computed
+-	from the module's own contents. Every module therefore has a base; what still drops one
+-	from the payload is having nothing in it the user can navigate to.
++	each one is handed to `resolve_sidebar`, which is where every rule that shapes an answer
++	lives. This function chooses the set and assembles the payload; it decides nothing about
++	what a module resolves to.
+ 
+ 	Keyed by **exact-case module name**, which is the fix for the desk's long-standing
+ 	keyspace problem: `app_data[].modules` is already a list of exact Module Def names, so it
+ 	now indexes straight in. The legacy payload is keyed by `title.lower()`, a third keyspace
+ 	alongside `router.slug(name)` and the exact Workspace name.
+ 	"""
+-	from frappe import _
+-	from frappe.desk.doctype.module_onboarding.module_onboarding import get_permitted_onboardings
+-	from frappe.utils.modules import get_module_placement
++	from frappe.desk.doctype.module_sidebar.module_sidebar import (
++		SidebarContext,
++		get_navigable_modules,
++		resolve_sidebar,
++	)
+ 
+ 	modules = get_navigable_modules()
+ 	if not modules:
+ 		return {}
+ 
+-	bases = get_sidebar_bases(modules)
+-	workspaces_by_module = get_module_workspaces()
+-	private_rows = get_private_workspace_rows(frappe.session.user)
+-	onboardings = get_permitted_onboardings()
+-
+-	from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
+-		apply_customizations,
+-		get_customization,
+-	)
+-
+-	# `is_item_allowed` lives on `DeskViews`; one throwaway instance is the shared context.
+-	perm_ctx = frappe.new_doc("Workspace")
+ 	user = frappe.session.user
++	context = SidebarContext.for_modules(modules, user)
++
+ 	payload = {}
+ 	for module in modules:
+-		base = bases[module]
+-		filtered = filter_sidebar_items(base.rows, perm_ctx)
+-
+-		# Deltas are applied *after* the permission filter, so a customization can never
+-		# resurface an item the user may not see, and an added item has already been checked.
+-		filtered, customized = apply_customizations(module, filtered, user)
+-
+-		# ...and the user's own private pages after *that*, which is what keeps them out of
+-		# every stored arrangement: a layer can only name what it was shown when it was saved,
+-		# and these arrive later than any of it.
+-		filtered = append_derived_items(filtered, private_rows.get(module), perm_ctx)
+-
+-		# Same rule as the legacy builder: a sidebar with nothing but Section Breaks left is
+-		# a sidebar the user cannot use. Mirrored by `is_icon_permitted`; must not drift.
+-		# Runs after the deltas, so hiding every item genuinely hides the module.
+-		if not any(i["type"] != "Section Break" for i in filtered):
+-			continue
+-
+-		label = base.title or module
+-		header_icon = base.header_icon
+-		if customized:
+-			for layer in (get_customization(module, None), get_customization(module, user)):
+-				if layer and layer.label:
+-					label = layer.label
+-				if layer and layer.header_icon:
+-					header_icon = layer.header_icon
+-
+-		payload[module] = {
+-			"module": module,
+-			"label": _(label),
+-			# The desk's whole notion of app context: the rail asks this one question and lists
+-			# that app's other modules, or nothing at all when there is no answer. So it has to
+-			# agree with the placement `get_standalone_modules` reads a few lines down -- a module
+-			# both surfaces call placed elsewhere would have no rail *and* no tile. A shipped
+-			# document declares its app and that stands; a document that doesn't (an authored stub,
+-			# a custom module's) falls back to the module's placement, exactly as a computed base
+-			# already does.
+-			"app": base.app or get_module_placement(module),
+-			"header_icon": header_icon,
+-			# Derived, never stored: the onboarding this module offers *this user*, which is the
+-			# only form of the question the desk ever asks. A module opens on the first item of
+-			# the list below for the same reason -- both used to be pointers on the base, and a
+-			# pointer resolved before permission filtering can name something the reader cannot
+-			# open.
+-			"module_onboarding": onboardings.get(module),
+-			"customized": 1 if customized else 0,
+-			"workspaces": workspaces_by_module.get(module, []),
+-			"items": filtered,
+-		}
++		resolved = resolve_sidebar(module, user, context)
++		if resolved:
++			payload[module] = resolved.as_boot_entry()
+ 
+ 	return payload
+ 
+ 
+-def get_module_sidebar_items(sidebar_names):
+-	"""Every `Module Sidebar Item` row for the given sidebars, grouped by parent."""
+-	if not sidebar_names:
+-		return {}
+-
+-	items = {}
+-	for item in frappe.get_all(
+-		"Module Sidebar Item",
+-		filters={"parenttype": "Module Sidebar", "parent": ["in", sidebar_names]},
+-		fields=[
+-			"parent",
+-			"idx",
+-			# no `key`: a base row's identity is derived from the columns below, and a value
+-			# stored in that column by an older derivation must not out-rank them. Rows written
+-			# before the change still hold one until their app next re-imports the sidebar.
+-			"type",
+-			"label",
+-			"link_type",
+-			"link_to",
+-			"icon",
+-			"child",
+-			"indent",
+-			"collapsible",
+-			"keep_closed",
+-			"url",
+-			"show_arrow",
+-			"filters",
+-			"route_options",
+-			"navigate_to_tab",
+-			"open_in_new_tab",
+-			"is_default_module",
+-		],
+-		order_by="idx asc",
+-	):
+-		items.setdefault(item.parent, []).append(item)
+-
+-	return items
+-
+-
+-def get_module_workspaces():
+-	"""The workspaces of each module this user may see, in `sequence_id` order.
+-
+-	Reachability, not publicness: `get_workspaces` has already answered which workspaces this
+-	user may open -- every public one they reach plus their own private ones -- so the filter
+-	is membership of that set. A private page belongs to a module like any other page, and the
+-	desk reads this to answer "which module does this workspace belong to" when a route names
+-	one; answering `None` for a private page left its owner's shell on whatever module it
+-	happened to be showing.
+-
+-	Replaces `Workspace.get_module_wise_workspaces()`, which ordered by `creation` and was
+-	not permission-filtered.
+-	"""
+-	from frappe.desk.desktop import get_workspaces
+-
+-	workspaces = {}
+-	allowed = {p.name for p in get_workspaces()["pages"]}
+-
+-	for row in frappe.get_all(
+-		"Workspace",
+-		filters={"module": ["is", "set"]},
+-		fields=["name", "module"],
+-		order_by="sequence_id asc, creation asc",
+-	):
+-		if row.name in allowed:
+-			workspaces.setdefault(row.module, []).append(row.name)
+-
+-	return workspaces
+-
+-
+-def get_private_workspace_rows(user: str) -> dict[str, list[frappe._dict]]:
+-	"""`user`'s own private workspaces, per module, shaped as sidebar item rows.
+-
+-	A private page's sidebar link is **derived, never stored** (D3). Everything a link needs
+-	is already on the workspace -- its module, its owner, its title and its icon -- so a stored
+-	one was a second copy of all four, and it went into the *shared* document: the site layer
+-	accumulated a row per private page, so an admin curating the site's sidebar found
+-	strangers' pages in the document they were editing, and every one of those rows had to be
+-	kept in step with a workspace that could be renamed or deleted at any time.
+-
+-	Read off the enumeration the payload is already built from rather than queried for, so the
+-	derivation costs a boot nothing -- and, more to the point, it can only ever offer a page
+-	`get_workspaces` has already said this user may open. Owner-scoped on top of that, which is
+-	what makes it safe to append after the permission filter has run.
+-
+-	Pages only, mirroring the write path this replaces: a Link or a URL workspace is a shortcut
+-	to somewhere the sidebar already lists, and has never had a way in from here.
+-	"""
+-	from frappe.desk.desktop import get_workspaces
+-
+-	rows = {}
+-	for page in get_workspaces()["pages"]:
+-		if page.public or not page.module or page.for_user != user:
+-			continue
+-		# `type` is empty on pages that predate the field, and those are ordinary workspaces
+-		if page.type and page.type != "Workspace":
+-			continue
+-
+-		rows.setdefault(page.module, []).append(
+-			frappe._dict(
+-				{
+-					"type": "Link",
+-					"link_type": "Workspace",
+-					"link_to": page.name,
+-					"label": page.title,
+-					"icon": page.icon,
+-				}
+-			)
+-		)
+-
+-	return rows
+-
+-
+-def append_derived_items(items, rows, perm_ctx):
+-	"""Add `rows` to an already-resolved sidebar, skipping anything it already holds.
+-
+-	Derived items go through the same shaping and the same permission check as a base row --
+-	they are items like any other once they are in the payload, and the only thing that makes
+-	them different is that no document anywhere holds them.
+-
+-	The skip is what keeps a site that stored these rows before they were derived rendering one
+-	link rather than two: the stored row is already in `items`, in whatever position its layer
+-	put it, and the derived one is the duplicate.
+-	"""
+-	if not rows:
+-		return items
+-
+-	seen = {item["key"] for item in items}
+-	for entry in filter_sidebar_items(rows, perm_ctx):
+-		if entry["key"] in seen:
+-			continue
+-		seen.add(entry["key"])
+-		# Says why it cannot be arranged or hidden: it is in no document, so no arrangement
+-		# can name it. The desk offers it as a link and nothing else.
+-		entry["derived"] = 1
+-		items.append(entry)
+-
+-	return items
+-
+-
+-def filter_sidebar_items(items, perm_ctx):
+-	"""Shape, de-duplicate and permission-filter sidebar item rows for the boot payload.
+-
+-	The dedupe is what the deleted uniqueness validator used to promise, moved to the one place
+-	that can keep the promise: rows reach here from a shipped document, a computed base and a
+-	customization's added rows alike, so no single writer could have guaranteed it. Two rows
+-	sharing an identity *are* the same item -- there is nothing a customization could say about
+-	one and not the other -- and the first position wins, which is what the desk rendered
+-	before.
+-	"""
+-	from frappe import _
+-	from frappe.desk.doctype.module_sidebar.module_sidebar import item_key
+-
+-	filtered = []
+-	seen = set()
+-	for item in items:
+-		key = item_key(item)
+-		if key in seen:
+-			continue
+-		seen.add(key)
+-
+-		entry = {
+-			"key": key,
+-			"label": _(item.label),
+-			"link_to": item.link_to,
+-			"link_type": item.link_type,
+-			"type": item.type,
+-			"icon": item.icon,
+-			"child": item.child,
+-			"collapsible": item.collapsible,
+-			"indent": item.indent,
+-			"keep_closed": item.keep_closed,
+-			"url": item.url,
+-			"show_arrow": item.show_arrow,
+-			"filters": item.filters,
+-			"route_options": item.route_options,
+-			"tab": item.navigate_to_tab,
+-			"open_in_new_tab": item.open_in_new_tab,
+-			"is_default_module": item.is_default_module,
+-		}
+-		if (
+-			item.link_type == "Report"
+-			and item.link_to
+-			and frappe.db.exists("Report", item.link_to)
+-			and not frappe.db.get_value("Report", item.link_to, "disabled")
+-		):
+-			report_type, ref_doctype = frappe.db.get_value(
+-				"Report", item.link_to, ["report_type", "ref_doctype"]
+-			)
+-			entry["report"] = {"report_type": report_type, "ref_doctype": ref_doctype}
+-
+-		if item.type == "Section Break" or is_item_allowed(item.link_to, item.link_type, perm_ctx):
+-			filtered.append(entry)
+-
+-	return filtered
+-
+-
+ def build_entity_module_map(module_sidebars):
+ 	"""Map each entity (`link_to`) to the module whose sidebar owns it.
+ 
+diff --git a/frappe/core/doctype/module_def/test_module_def.py b/frappe/core/doctype/module_def/test_module_def.py
+index 1f4fb64167..0ea37a27e6 100644
+--- a/frappe/core/doctype/module_def/test_module_def.py
++++ b/frappe/core/doctype/module_def/test_module_def.py
+@@ -5,9 +5,9 @@ from unittest.mock import patch
+ 
+ import frappe
+ from frappe.app_state import get_disabled_modules
+-from frappe.boot import get_app_modules, get_module_sidebars
++from frappe.boot import get_app_modules
+ from frappe.core.doctype.doctype.test_doctype import new_doctype
+-from frappe.desk.doctype.module_sidebar.module_sidebar import clear_computed_base_cache
++from frappe.desk.doctype.module_sidebar.module_sidebar import clear_computed_base_cache, resolve_sidebar
+ from frappe.desk.doctype.module_sidebar.test_module_sidebar import make_report, make_sidebar
+ from frappe.installer import (
+ 	get_app_owned_modules,
+@@ -84,10 +84,10 @@ class TestCustomModuleIsSiteOwned(IntegrationTestCase):
+ 			self.assertIsNone(get_module_placement(module))
+ 
+ 			make_report(module, "Test Unresolvable Module Report")
+-			sidebar = get_module_sidebars().get(module)
++			sidebar = resolve_sidebar(module, frappe.session.user)
+ 
+ 			self.assertIsNotNone(sidebar, "an unplaced module must still resolve to a sidebar")
+-			self.assertIsNone(sidebar["app"])
++			self.assertIsNone(sidebar.app)
+ 
+ 	def test_a_placed_custom_module_is_listed_in_the_dock_of_the_app_it_names(self):
+ 		"""Creating it is the whole of the work: the module appears in the desk with no sidebar
+@@ -97,10 +97,10 @@ class TestCustomModuleIsSiteOwned(IntegrationTestCase):
+ 
+ 			self.assertIn(module, get_app_modules("frappe"))
+ 
+-			sidebar = get_module_sidebars().get(module)
++			sidebar = resolve_sidebar(module, frappe.session.user)
+ 			self.assertIsNotNone(sidebar)
+-			self.assertEqual(sidebar["app"], "frappe")
+-			self.assertIn("Test Placed Module Report", [item["link_to"] for item in sidebar["items"]])
++			self.assertEqual(sidebar.app, "frappe")
++			self.assertIn("Test Placed Module Report", [item["link_to"] for item in sidebar.items])
+ 
+ 	def test_a_custom_module_can_own_doctypes(self):
+ 		"""Owning doctypes is *why* custom modules exist -- `DocType.module` has always been
+diff --git a/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.py b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.py
+index 4fd44c380f..2af73ed206 100644
+--- a/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.py
++++ b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.py
+@@ -98,7 +98,7 @@ class CustomModuleSidebar(Document):
+ 	def drop_private_workspaces(self):
+ 		"""No layer stores a row naming a private workspace -- not the site's, not a user's own.
+ 
+-		A private page's link is derived on read (`boot.get_private_workspace_rows`), and the
++		A private page's link is derived on read (`module_sidebar.get_private_workspaces`), and the
+ 		derivation is appended to the arrangement the client is shown, so it comes back with
+ 		that arrangement on the next save. Kept, it would be exactly the pollution D3 removes:
+ 		a row per private page in the document the whole site shares, or -- in the owner's own
+@@ -528,7 +528,7 @@ def base_items(module: str) -> list[dict]:
+ 	Not permission-filtered, and not meant to be: this is only ever compared against, so an
+ 	item the saver cannot see simply never matches a row they sent.
+ 	"""
+-	from frappe.boot import get_sidebar_bases
++	from frappe.desk.doctype.module_sidebar.module_sidebar import get_sidebar_bases
+ 
+ 	return [dict(row) for row in get_sidebar_bases([module])[module].rows]
+ 
+diff --git a/frappe/desk/doctype/custom_module_sidebar/test_custom_module_sidebar.py b/frappe/desk/doctype/custom_module_sidebar/test_custom_module_sidebar.py
+index 93d7a45185..2cb798beee 100644
+--- a/frappe/desk/doctype/custom_module_sidebar/test_custom_module_sidebar.py
++++ b/frappe/desk/doctype/custom_module_sidebar/test_custom_module_sidebar.py
+@@ -4,7 +4,6 @@
+ import json
+ 
+ import frappe
+-from frappe.boot import get_module_sidebars
+ from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
+ 	CUSTOMIZED_KEYS_CACHE_KEY,
+ 	get_customization,
+@@ -13,6 +12,7 @@ from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
+ 	save_sidebar_customization,
+ 	save_site_sidebar,
+ )
++from frappe.desk.doctype.module_sidebar.module_sidebar import resolve_sidebar
+ from frappe.desk.doctype.module_sidebar.test_module_sidebar import (
+ 	delete_page,
+ 	make_page,
+@@ -61,12 +61,16 @@ class CustomizationTestCase(IntegrationTestCase):
+ 		frappe.cache.delete_value(CUSTOMIZED_KEYS_CACHE_KEY)
+ 		frappe.clear_cache(user=USER)
+ 
++	def resolved(self, module: str = MODULE):
++		"""What `module` resolves to for the session user -- the seam every layer lands in."""
++		return resolve_sidebar(module, frappe.session.user)
++
+ 	def base_items(self, module: str = MODULE):
+ 		frappe.set_user("Administrator")
+-		return get_module_sidebars()[module]["items"]
++		return self.resolved(module).items
+ 
+ 	def items(self, module: str = MODULE):
+-		return get_module_sidebars()[module]["items"]
++		return self.resolved(module).items
+ 
+ 	def keys(self, module: str = MODULE):
+ 		return [item["key"] for item in self.items(module)]
+@@ -80,8 +84,7 @@ class TestModuleSidebarCustomization(CustomizationTestCase):
+ 		"""The cost-control story: an uncustomized site pays one redis read, not a query per
+ 		module."""
+ 		self.assertEqual(get_customized_keys(), set())
+-		sidebars = get_module_sidebars()
+-		self.assertEqual(sidebars[MODULE].get("customized"), 0)
++		self.assertFalse(self.resolved().customized)
+ 
+ 	def test_hidden_item_disappears(self):
+ 		items = self.base_items()
+@@ -132,7 +135,7 @@ class TestModuleSidebarCustomization(CustomizationTestCase):
+ 		self.as_user()
+ 		save_sidebar_customization(MODULE, json.dumps(rows))
+ 
+-		self.assertNotIn(MODULE, get_module_sidebars())
++		self.assertIsNone(self.resolved())
+ 
+ 	def test_user_layer_overrides_site_layer(self):
+ 		"""A user's `hidden: 0` un-hides what the site hid -- which is the whole reason `hidden`
+@@ -216,12 +219,12 @@ class TestModuleSidebarCustomization(CustomizationTestCase):
+ 		save_site_sidebar(MODULE, label="Site Label", header_icon="star")
+ 
+ 		self.as_user()
+-		sidebar = get_module_sidebars()[MODULE]
+-		self.assertEqual(sidebar["label"], "Site Label")
+-		self.assertEqual(sidebar["header_icon"], "star")
++		sidebar = self.resolved()
++		self.assertEqual(sidebar.label, "Site Label")
++		self.assertEqual(sidebar.header_icon, "star")
+ 
+ 		save_sidebar_customization(MODULE, label="My Label")
+-		self.assertEqual(get_module_sidebars()[MODULE]["label"], "My Label")
++		self.assertEqual(self.resolved().label, "My Label")
+ 
+ 
+ class TestAReorderIsNotAnOpinionAboutEverything(CustomizationTestCase):
+@@ -372,7 +375,7 @@ class TestIdentityIsMadeOfRealColumns(CustomizationTestCase):
+ 			# an unrelated write to the same layer, which saves the stale row along with it
+ 			save_site_sidebar(module, label="Renamed Module")
+ 
+-			self.assertEqual(get_module_sidebars()[module]["label"], "Renamed Module")
++			self.assertEqual(self.resolved(module).label, "Renamed Module")
+ 
+ 	def test_inserting_an_item_does_not_re_anchor_other_deltas(self):
+ 		"""The ordinal is gone, and with it the thing that made an insertion move every anchor
+diff --git a/frappe/desk/doctype/module_sidebar/module_sidebar.py b/frappe/desk/doctype/module_sidebar/module_sidebar.py
+index cb527f7525..6dfe2162e4 100644
+--- a/frappe/desk/doctype/module_sidebar/module_sidebar.py
++++ b/frappe/desk/doctype/module_sidebar/module_sidebar.py
+@@ -4,12 +4,16 @@
+ import hashlib
+ import json
+ from collections import Counter, defaultdict
++from dataclasses import dataclass, field
++from functools import cached_property
+ 
+ import click
+ 
+ import frappe
+ from frappe import _
++from frappe.app_state import get_disabled_modules
+ from frappe.desk.desk_views import DeskViews
++from frappe.desk.utils import is_item_allowed
+ from frappe.model.document import Document
+ from frappe.utils.modules import get_module_placement
+ 
+@@ -61,7 +65,7 @@ ARCHIVE_ITEM_DOCTYPE = "Workspace Sidebar Item"
+ 
+ # v16 gave a user's *private* workspaces a sidebar of their own to hang off, titled "My
+ # Workspaces". Nothing in it was authored -- every row was a link to a page the user owns -- and
+-# those links are derived on read now (`boot.get_private_workspace_rows`), so the container is
++# those links are derived on read now (`get_private_workspaces`), so the container is
+ # discarded rather than converted. Matched on the title because that is all it ever had.
+ PRIVATE_CONTAINER_TITLE = "my workspaces"
+ 
+@@ -345,7 +349,7 @@ def ship_dock_order(modules: list | str) -> list[str]:
+ 	Deliberately not `materialize_base`, which is `mark_as_standard`'s job: that one fills in the
+ 	computed items because adopting a sidebar means shipping the navigation it renders, whereas
+ 	stating a position should not quietly freeze a module's contents into a file as well. An
+-	itemless document is a supported shape -- `boot.get_sidebar_bases` computes the rows of one
++	itemless document is a supported shape -- `get_sidebar_bases` computes the rows of one
+ 	and keeps whatever the document says about itself.
+ 
+ 	Sequences are `1..n`, always below `DEFAULT_MODULE_SEQUENCE_ID`, so an arranged module leads
+@@ -474,7 +478,7 @@ def materialize_base(module: str) -> "ModuleSidebar":
+ 
+ 	A document with items of its own is authored content and is returned as it stands. Anything
+ 	else -- no document, or one with an empty items table -- is filled from the computed base,
+-	because that is exactly what the desk renders for it (see `boot.get_sidebar_bases`) and
++	because that is exactly what the desk renders for it (see `get_sidebar_bases`) and
+ 	shipping it empty would ship a file that does not match the navigation it came from.
+ 
+ 	The base carries over verbatim, which is all it takes to keep existing customization deltas
+@@ -925,7 +929,7 @@ def get_computed_base(module: str) -> frappe._dict:
+ 	sidebar falls back here in the same request instead of leaving its module un-navigable
+ 	until the next migrate.
+ 
+-	Shaped exactly like a row read by `boot.get_sidebar_bases`, item rows included, so the
++	Shaped exactly like a row read by `get_sidebar_bases`, item rows included, so the
+ 	resolution cannot tell which route a base arrived by.
+ 
+ 	Site-cached, because it is a handful of queries per module and the contents change far
+@@ -977,6 +981,470 @@ def clear_computed_base_for(doc: Document) -> None:
+ 			clear_computed_base_cache(module)
+ 
+ 
++# ---------------------------------------------------------------------------------------
++# Resolution -- what a Scope resolves to, for one person
++# ---------------------------------------------------------------------------------------
++
++
++@dataclass
++class SidebarContext:
++	"""The site-wide reads a resolution needs, gathered once for a set of Scopes.
++
++	`resolve_sidebar` answers for one Scope, but three of the four things it reads --
++	the user's workspaces, their private pages, the onboardings their roles allow -- are
++	answered for the whole site in one go or not at all. Handing the resolver a context is
++	what keeps resolving 70 modules the same handful of queries as resolving one, without
++	the resolver itself having to know it is being called in a loop.
++
++	Built for exactly the modules *and the person* it will be asked about: `bases` is keyed by
++	module, so resolving a module the context was not built for is a caller error rather than
++	a silently missing base, and `user` is checked rather than trusted -- half of what is
++	batched here (the private pages, the onboardings) is one person's, and lending it to
++	another reader would be handing out somebody else's private workspaces.
++	"""
++
++	user: str
++	bases: dict[str, frappe._dict] = field(default_factory=dict)
++	workspaces: dict[str, list[str]] = field(default_factory=dict)
++	private_rows: dict[str, list[frappe._dict]] = field(default_factory=dict)
++	onboardings: dict[str, str] = field(default_factory=dict)
++	perm_ctx: DeskViews | None = None
++
++	@classmethod
++	def for_modules(cls, modules: list[str], user: str) -> "SidebarContext":
++		from frappe.desk.doctype.module_onboarding.module_onboarding import get_permitted_onboardings
++
++		return cls(
++			user=user,
++			bases=get_sidebar_bases(modules),
++			workspaces=get_module_workspaces(),
++			private_rows=get_private_workspaces(user),
++			onboardings=get_permitted_onboardings(),
++			# `is_item_allowed` lives on `DeskViews`; one throwaway instance is the shared context.
++			perm_ctx=frappe.new_doc("Workspace"),
++		)
++
++
++@dataclass
++class ResolvedSidebar:
++	"""What one Scope resolves to for one person: a label, an icon, a Landing, and entries.
++
++	The arrangement itself, not the boot payload's shape -- `as_boot_entry` is one consumer of
++	it and the desk will grow others. Everything on it has already been resolved *for this
++	reader*: the entries are permission-filtered, layered and appended to, and the label and
++	icon are whatever the layers left standing.
++	"""
++
++	module: str
++	label: str
++	app: str | None
++	header_icon: str | None
++	module_onboarding: str | None
++	customized: bool
++	workspaces: list[str]
++	items: list[dict]
++
++	@cached_property
++	def landing(self) -> str | None:
++		"""Where this arrangement opens -- the first entry that leads anywhere.
++
++		Derived rather than stored, and derived *here* rather than by the caller, because the
++		only list it can honestly be derived from is the one this reader resolved. Lazy
++		because boot never asks: the payload it builds carries no landing, and the tile list
++		asks for a handful of modules out of seventy.
++		"""
++		return get_module_landing_route(self.items)
++
++	def as_boot_entry(self) -> dict:
++		"""This arrangement as `bootinfo.module_sidebars[module]`."""
++		return {
++			"module": self.module,
++			"label": self.label,
++			"app": self.app,
++			"header_icon": self.header_icon,
++			"module_onboarding": self.module_onboarding,
++			"customized": 1 if self.customized else 0,
++			"workspaces": self.workspaces,
++			"items": self.items,
++		}
++
++
++def resolve_sidebar(module: str, user: str, context: SidebarContext | None = None) -> ResolvedSidebar | None:
++	"""What `module`'s sidebar resolves to for `user`, or `None` if it resolves to nothing.
++
++	The seam. One question -- *what does this Scope resolve to, for this person* -- answered
++	in one place, so that everything which shapes an answer (the permission filter, the
++	customization merge, the private-page append, and the rule that drops a Scope holding
++	nothing navigable) is applied in one order by one reader. The boot payload is then
++	assembly and nothing more.
++
++	`context` is a batching detail: pass one when resolving many Scopes, leave it out and the
++	Scope is resolved on its own. The answer is the same either way.
++	"""
++	from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
++		apply_customizations,
++		get_customization,
++	)
++
++	if context is None:
++		context = SidebarContext.for_modules([module], user)
++	elif context.user != user:
++		raise ValueError(f"sidebar context is {context.user}'s, and cannot answer for {user}")
++
++	base = context.bases[module]
++	filtered = filter_sidebar_items(base.rows, context.perm_ctx)
++
++	# Deltas are applied *after* the permission filter, so a customization can never
++	# resurface an item the user may not see, and an added item has already been checked.
++	filtered, customized = apply_customizations(module, filtered, user)
++
++	# ...and the user's own private pages after *that*, which is what keeps them out of
++	# every stored arrangement: a layer can only name what it was shown when it was saved,
++	# and these arrive later than any of it.
++	filtered = append_derived_items(filtered, context.private_rows.get(module), context.perm_ctx)
++
++	# Same rule as the legacy builder: a sidebar with nothing but Section Breaks left is
++	# a sidebar the user cannot use. Mirrored by `is_icon_permitted`; must not drift.
++	# Runs after the deltas, so hiding every item genuinely hides the module.
++	if not any(i["type"] != "Section Break" for i in filtered):
++		return None
++
++	label = base.title or module
++	header_icon = base.header_icon
++	if customized:
++		for layer in (get_customization(module, None), get_customization(module, user)):
++			if layer and layer.label:
++				label = layer.label
++			if layer and layer.header_icon:
++				header_icon = layer.header_icon
++
++	return ResolvedSidebar(
++		module=module,
++		label=_(label),
++		# The desk's whole notion of app context: the rail asks this one question and lists
++		# that app's other modules, or nothing at all when there is no answer. So it has to
++		# agree with the placement `get_standalone_modules` reads -- a module both surfaces
++		# call placed elsewhere would have no rail *and* no tile. A shipped document declares
++		# its app and that stands; a document that doesn't (an authored stub, a custom
++		# module's) falls back to the module's placement, exactly as a computed base already
++		# does.
++		app=base.app or get_module_placement(module),
++		header_icon=header_icon,
++		# Derived, never stored: the onboarding this module offers *this user*, which is the
++		# only form of the question the desk ever asks. `landing` is derived for the same
++		# reason -- both used to be pointers on the base, and a pointer resolved before
++		# permission filtering can name something the reader cannot open.
++		module_onboarding=context.onboardings.get(module),
++		customized=customized,
++		workspaces=context.workspaces.get(module, []),
++		items=filtered,
++	)
++
++
++def get_navigable_modules() -> list[str]:
++	"""The site's modules, minus the ones this user may not navigate to.
++
++	This is the set `get_module_sidebars` walks. It is deliberately *every* `Module Def` and
++	not "every module that has a `Module Sidebar` row": a module the walk never enumerates can
++	never be handed a sidebar, however that sidebar might be produced.
++
++	Ordered by name. The row-driven walk it replaces inherited `get_all`'s default
++	`modified desc`, so the payload reshuffled whenever anyone edited any sidebar -- an order
++	nothing could have been relying on. Consumers that iterate the payload
++	(`build_entity_module_map`, the desk's `get_modules_linking`) now get a stable one.
++	"""
++	from frappe.utils.modules import get_code_only_modules, get_visible_modules
++
++	# Three independent gates, each answering a different question:
++	# `get_visible_modules` is per-user (the user's own blocks); `get_disabled_modules` is
++	# site-level -- the module's app is turned off, so nobody navigates to it regardless of
++	# permissions; `get_code_only_modules` is app-level -- the app that owns the module says it
++	# ships no navigation at all, having put its navigation in other modules.
++	#
++	# The code-only gate stops here rather than living in `is_module_visible`, which is the gate
++	# a module's *contents* are behind. A code-only module keeps its workspaces, charts and
++	# cards reachable; it just is not somewhere the dock can take you.
++	disabled = get_disabled_modules()
++	code_only = get_code_only_modules()
++	visible = get_visible_modules(frappe.get_all("Module Def", pluck="name", order_by="name asc"))
++
++	return [module for module in visible if module not in disabled and module not in code_only]
++
++
++def get_sidebar_bases(modules: list[str]) -> dict[str, frappe._dict]:
++	"""The sidebar base for each of `modules`, keyed by module, its item rows included.
++
++	Two origins and only two, per D4: an app shipped a `Module Sidebar` document, or the system
++	computed one from the module's own contents. A module with no document is therefore not
++	baseless -- it is computed and site-cached, in the same shape, so the resolution below
++	cannot tell which route a base arrived by.
++
++	**A document with no items falls back the same way**, because a sidebar with nothing in it
++	is not navigation -- the module would be dropped from the payload entirely, which is
++	indistinguishable from having no sidebar at all. Only its *rows* are computed: whatever the
++	document says about itself (title, icon, app) is authored content and stands, so a stub
++	someone created to name a module keeps its name and gains contents.
++
++	Consequence worth knowing: emptying a sidebar's items is no longer a way to hide a module.
++	Hiding belongs to the customization layers and to `User.block_modules`, which run later and
++	are per-user; an empty base reads as unfinished, not as intent.
++
++	The documents come back in one query for the whole set, and the computed route costs a site
++	whose modules all ship a populated document nothing at all: it runs only for the modules
++	that query did not return, and for the ones it returned empty.
++	"""
++	bases = frappe.get_all(
++		"Module Sidebar",
++		filters={"module": ["in", modules]},
++		fields=[
++			"name",
++			"module",
++			"title",
++			"app",
++			"header_icon",
++		],
++	)
++
++	items_by_sidebar = get_module_sidebar_items([base.name for base in bases])
++	for base in bases:
++		# not `items`: `frappe._dict` inherits `dict.items()`, so that attribute is the method
++		base.rows = items_by_sidebar.get(base.name, [])
++
++	resolved = {base.module: base for base in bases}
++	for module in modules:
++		base = resolved.get(module)
++		if base is None:
++			resolved[module] = get_computed_base(module)
++		elif not base.rows:
++			base.rows = get_computed_base(module).rows
++
++	return resolved
++
++
++def get_module_sidebar_items(sidebar_names):
++	"""Every `Module Sidebar Item` row for the given sidebars, grouped by parent."""
++	if not sidebar_names:
++		return {}
++
++	items = {}
++	for item in frappe.get_all(
++		"Module Sidebar Item",
++		filters={"parenttype": "Module Sidebar", "parent": ["in", sidebar_names]},
++		fields=[
++			"parent",
++			"idx",
++			# no `key`: a base row's identity is derived from the columns below, and a value
++			# stored in that column by an older derivation must not out-rank them. Rows written
++			# before the change still hold one until their app next re-imports the sidebar.
++			"type",
++			"label",
++			"link_type",
++			"link_to",
++			"icon",
++			"child",
++			"indent",
++			"collapsible",
++			"keep_closed",
++			"url",
++			"show_arrow",
++			"filters",
++			"route_options",
++			"navigate_to_tab",
++			"open_in_new_tab",
++			"is_default_module",
++		],
++		order_by="idx asc",
++	):
++		items.setdefault(item.parent, []).append(item)
++
++	return items
++
++
++def get_module_workspaces():
++	"""The workspaces of each module this user may see, in `sequence_id` order.
++
++	Reachability, not publicness: `get_workspaces` has already answered which workspaces this
++	user may open -- every public one they reach plus their own private ones -- so the filter
++	is membership of that set. A private page belongs to a module like any other page, and the
++	desk reads this to answer "which module does this workspace belong to" when a route names
++	one; answering `None` for a private page left its owner's shell on whatever module it
++	happened to be showing.
++
++	Replaces `Workspace.get_module_wise_workspaces()`, which ordered by `creation` and was
++	not permission-filtered.
++	"""
++	from frappe.desk.desktop import get_workspaces
++
++	workspaces = {}
++	allowed = {p.name for p in get_workspaces()["pages"]}
++
++	for row in frappe.get_all(
++		"Workspace",
++		filters={"module": ["is", "set"]},
++		fields=["name", "module"],
++		order_by="sequence_id asc, creation asc",
++	):
++		if row.name in allowed:
++			workspaces.setdefault(row.module, []).append(row.name)
++
++	return workspaces
++
++
++def get_private_workspaces(user: str) -> dict[str, list[frappe._dict]]:
++	"""`user`'s own private workspaces, per module, shaped as sidebar item rows.
++
++	A private page's sidebar link is **derived, never stored** (D3). Everything a link needs
++	is already on the workspace -- its module, its owner, its title and its icon -- so a stored
++	one was a second copy of all four, and it went into the *shared* document: the site layer
++	accumulated a row per private page, so an admin curating the site's sidebar found
++	strangers' pages in the document they were editing, and every one of those rows had to be
++	kept in step with a workspace that could be renamed or deleted at any time.
++
++	Read off the enumeration the payload is already built from rather than queried for, so the
++	derivation costs a boot nothing -- and, more to the point, it can only ever offer a page
++	`get_workspaces` has already said this user may open. Owner-scoped on top of that, which is
++	what makes it safe to append after the permission filter has run.
++
++	Pages only, mirroring the write path this replaces: a Link or a URL workspace is a shortcut
++	to somewhere the sidebar already lists, and has never had a way in from here.
++	"""
++	from frappe.desk.desktop import get_workspaces
++
++	rows = {}
++	for page in get_workspaces()["pages"]:
++		if page.public or not page.module or page.for_user != user:
++			continue
++		# `type` is empty on pages that predate the field, and those are ordinary workspaces
++		if page.type and page.type != "Workspace":
++			continue
++
++		rows.setdefault(page.module, []).append(
++			frappe._dict(
++				{
++					"type": "Link",
++					"link_type": "Workspace",
++					"link_to": page.name,
++					"label": page.title,
++					"icon": page.icon,
++				}
++			)
++		)
++
++	return rows
++
++
++def filter_sidebar_items(items, perm_ctx):
++	"""Shape, de-duplicate and permission-filter sidebar item rows for the boot payload.
++
++	The dedupe is what the deleted uniqueness validator used to promise, moved to the one place
++	that can keep the promise: rows reach here from a shipped document, a computed base and a
++	customization's added rows alike, so no single writer could have guaranteed it. Two rows
++	sharing an identity *are* the same item -- there is nothing a customization could say about
++	one and not the other -- and the first position wins, which is what the desk rendered
++	before.
++	"""
++	filtered = []
++	seen = set()
++	for item in items:
++		key = item_key(item)
++		if key in seen:
++			continue
++		seen.add(key)
++
++		entry = {
++			"key": key,
++			"label": _(item.label),
++			"link_to": item.link_to,
++			"link_type": item.link_type,
++			"type": item.type,
++			"icon": item.icon,
++			"child": item.child,
++			"collapsible": item.collapsible,
++			"indent": item.indent,
++			"keep_closed": item.keep_closed,
++			"url": item.url,
++			"show_arrow": item.show_arrow,
++			"filters": item.filters,
++			"route_options": item.route_options,
++			"tab": item.navigate_to_tab,
++			"open_in_new_tab": item.open_in_new_tab,
++			"is_default_module": item.is_default_module,
++		}
++		if (
++			item.link_type == "Report"
++			and item.link_to
++			and frappe.db.exists("Report", item.link_to)
++			and not frappe.db.get_value("Report", item.link_to, "disabled")
++		):
++			report_type, ref_doctype = frappe.db.get_value(
++				"Report", item.link_to, ["report_type", "ref_doctype"]
++			)
++			entry["report"] = {"report_type": report_type, "ref_doctype": ref_doctype}
++
++		if item.type == "Section Break" or is_item_allowed(item.link_to, item.link_type, perm_ctx):
++			filtered.append(entry)
++
++	return filtered
++
++
++def append_derived_items(items, rows, perm_ctx):
++	"""Add `rows` to an already-resolved sidebar, skipping anything it already holds.
++
++	Derived items go through the same shaping and the same permission check as a base row --
++	they are items like any other once they are in the payload, and the only thing that makes
++	them different is that no document anywhere holds them.
++
++	The skip is what keeps a site that stored these rows before they were derived rendering one
++	link rather than two: the stored row is already in `items`, in whatever position its layer
++	put it, and the derived one is the duplicate.
++	"""
++	if not rows:
++		return items
++
++	seen = {item["key"] for item in items}
++	for entry in filter_sidebar_items(rows, perm_ctx):
++		if entry["key"] in seen:
++			continue
++		seen.add(entry["key"])
++		# Says why it cannot be arranged or hidden: it is in no document, so no arrangement
++		# can name it. The desk offers it as a link and nothing else.
++		entry["derived"] = 1
++		items.append(entry)
++
++	return items
++
++
++def get_module_landing_route(items: list[dict]) -> str | None:
++	"""Where a module's tile leads, as far as the server can answer it.
++
++	The rule is the desk's own (`sidebar.module_landing_route`): a module opens on **the first
++	navigable item in the sidebar this user resolved**. So it is handed the resolved entries --
++	already permission-filtered and already customized -- and not the module's workspaces,
++	which are neither.
++
++	Only the workspace case is answered here, because a workspace route is a slug and nothing
++	more, while every other item type resolves through `frappe.utils.generate_route` on the
++	client -- doc views, report types, filters as query params. The desktop asks the client's
++	`module_landing_route` first and falls back to this, so this is the floor a tile has before
++	the sidebar object exists, not a second implementation of routing.
++
++	It stops at the *first* navigable item rather than scanning on for a workspace it can
++	answer. A tile is a link with a click handler, and the two have to lead to the same place:
++	a route found further down the sidebar would send a middle-click somewhere the ordinary
++	click never goes.
++	"""
++	item = next((item for item in items or [] if item.get("type") == "Link"), None)
++	if not item or item.get("link_type") != "Workspace" or not item.get("link_to"):
++		return None
++
++	public = frappe.db.get_value("Workspace", item["link_to"], "public")
++	if public is None:
++		return None
++
++	prefix = "/desk/" if public else "/desk/private/"
++	return prefix + frappe.utils.slug(item["link_to"])
++
++
+ # ---------------------------------------------------------------------------------------
+ # Build entry point -- shared by the patch, migrate, and the dry run
+ # ---------------------------------------------------------------------------------------
+diff --git a/frappe/desk/doctype/module_sidebar/test_module_sidebar.py b/frappe/desk/doctype/module_sidebar/test_module_sidebar.py
+index 9f0719a5eb..b5e6cd54b0 100644
+--- a/frappe/desk/doctype/module_sidebar/test_module_sidebar.py
++++ b/frappe/desk/doctype/module_sidebar/test_module_sidebar.py
+@@ -257,7 +257,7 @@ class TestItemIdentity(IntegrationTestCase):
+ 	def test_boot_does_not_read_a_stale_key_off_a_base_row(self):
+ 		"""Clearing on save retires them as each app re-imports its sidebar; until then the
+ 		rows are still in the database, and the resolution must not pick them up."""
+-		from frappe.boot import get_sidebar_bases
++		from frappe.desk.doctype.module_sidebar.module_sidebar import get_sidebar_bases
+ 
+ 		with sidebarless_module("Test Stale Key Module") as module:
+ 			doc = make_sidebar(module)
+@@ -823,7 +823,7 @@ class TestModuleSidebarStandard(IntegrationTestCase):
+ 	def test_un_marking_returns_the_module_to_its_computed_base(self):
+ 		"""In the same request. The document going away is not the module losing its
+ 		navigation -- the base is computed from the module's contents on read."""
+-		from frappe.boot import get_sidebar_bases
++		from frappe.desk.doctype.module_sidebar.module_sidebar import get_sidebar_bases
+ 
+ 		with module_resolvable_on_disk(MODULE), developer_mode():
+ 			self.with_content()
+diff --git a/frappe/desk/doctype/workspace/workspace.py b/frappe/desk/doctype/workspace/workspace.py
+index eaf7c3b392..b6e5f38809 100644
+--- a/frappe/desk/doctype/workspace/workspace.py
++++ b/frappe/desk/doctype/workspace/workspace.py
+@@ -503,7 +503,7 @@ def add_to_module_sidebar(workspace):
+ 	**A private workspace gets nothing written for it.** This is the branch D3 asks for: the
+ 	shared branch writes a link, the private branch writes none, because a private page's link
+ 	is derived on read from the workspace itself -- module, owner, title and icon are all
+-	already on it (`boot.get_private_workspace_rows`). Writing one put a row per private page
++	already on it (`module_sidebar.get_private_workspaces`). Writing one put a row per private page
+ 	into the document the whole site shares, and every one of those rows was a second copy of
+ 	four columns that could change underneath it.
+ 
+@@ -521,7 +521,7 @@ def add_to_module_sidebar(workspace):
+ 	# A Link or a URL workspace is a shortcut to somewhere else, and the sidebar already lists
+ 	# that somewhere else; only a page of its own earns a way in. `type` is empty on pages that
+ 	# predate the field, and those are ordinary workspaces -- the same reading
+-	# `boot.get_private_workspace_rows` gives them.
++	# `module_sidebar.get_private_workspaces` gives them.
+ 	if not workspace.public or (workspace.type and workspace.type != "Workspace"):
+ 		return
+ 
+diff --git a/frappe/tests/test_module_home_and_onboarding.py b/frappe/tests/test_module_home_and_onboarding.py
+index e8cd6e594a..032df535ff 100644
+--- a/frappe/tests/test_module_home_and_onboarding.py
++++ b/frappe/tests/test_module_home_and_onboarding.py
+@@ -4,9 +4,9 @@
+ from contextlib import contextmanager
+ 
+ import frappe
+-from frappe.boot import get_module_landing_route, get_module_sidebars
+ from frappe.core.doctype.module_def.test_module_def import custom_module
+ from frappe.desk.doctype.module_onboarding.module_onboarding import get_permitted_onboardings
++from frappe.desk.doctype.module_sidebar.module_sidebar import resolve_sidebar
+ from frappe.desk.doctype.module_sidebar.test_module_sidebar import (
+ 	make_sidebar,
+ 	no_developer_mode,
+@@ -100,13 +100,17 @@ class DerivedHomeTestCase(IntegrationTestCase):
+ 			"label": workspace.title,
+ 		}
+ 
++	def resolved(self, module: str):
++		"""What `module` resolves to for the session user -- label, icon, Landing, entries."""
++		return resolve_sidebar(module, frappe.session.user)
++
+ 	def home(self, module: str) -> str | None:
+ 		"""Where `module` opens for the session user, by the rule the desk navigates by."""
+-		sidebar = get_module_sidebars().get(module)
+-		return get_module_landing_route(sidebar) if sidebar else None
++		resolved = self.resolved(module)
++		return resolved.landing if resolved else None
+ 
+ 	def item_keys(self, module: str) -> list[str]:
+-		return [item["key"] for item in get_module_sidebars()[module]["items"]]
++		return [item["key"] for item in self.resolved(module).items]
+ 
+ 	def reorder(self, module: str, keys: list[str], user: str | None = None):
+ 		"""A sidebar arrangement, at the site layer or one user's own."""
+@@ -244,7 +248,8 @@ class TestOnboardingIsOfferedByRole(DerivedHomeTestCase):
+ 		frappe.db.set_value("Module Onboarding", name, "creation", creation, update_modified=False)
+ 
+ 	def onboarding_of(self, module: str) -> str | None:
+-		return get_module_sidebars().get(module, {}).get("module_onboarding")
++		resolved = self.resolved(module)
++		return resolved.module_onboarding if resolved else None
+ 
+ 	def test_a_module_with_no_onboarding_offers_none(self):
+ 		with custom_module("Test No Onboarding Module") as module:
+diff --git a/frappe/tests/test_module_sidebar_boot.py b/frappe/tests/test_module_sidebar_boot.py
+index 43296d4677..5b9f033a34 100644
+--- a/frappe/tests/test_module_sidebar_boot.py
++++ b/frappe/tests/test_module_sidebar_boot.py
+@@ -4,14 +4,16 @@
+ from unittest.mock import patch
+ 
+ import frappe
+-from frappe.boot import (
+-	build_entity_module_map,
++from frappe.boot import build_entity_module_map, get_module_sidebars
++from frappe.desk.doctype.custom_module_sidebar.test_custom_module_sidebar import make_user
++from frappe.desk.doctype.module_sidebar.module_sidebar import (
++	SidebarContext,
+ 	filter_sidebar_items,
+-	get_module_sidebars,
++	get_module_landing_route,
+ 	get_navigable_modules,
+ 	get_sidebar_bases,
++	resolve_sidebar,
+ )
+-from frappe.desk.doctype.custom_module_sidebar.test_custom_module_sidebar import make_user
+ from frappe.desk.doctype.module_sidebar.test_module_sidebar import (
+ 	make_report,
+ 	no_developer_mode,
+@@ -22,6 +24,98 @@ from frappe.tests import IntegrationTestCase
+ from frappe.utils.modules import get_visible_modules
+ 
+ 
++class TestTheResolverSeam(IntegrationTestCase):
++	"""`resolve_sidebar` -- what a Scope resolves to, for one person.
++
++	Everything that shapes an answer lives behind this one call: the permission filter, the
++	layers, the private-page append, and the rule that drops a Scope holding nothing
++	navigable. The boot payload is then assembly, and every other reader of a resolved
++	arrangement -- the desktop tile, a Scope fetched on arrival -- asks the same question the
++	same way instead of reaching into a payload built for somebody else.
++	"""
++
++	def setUp(self):
++		frappe.set_user("Administrator")
++
++	def test_the_payload_is_the_seams_answers_and_nothing_else(self):
++		"""The builder chooses the set and assembles; it decides nothing. So every key in the
++		payload is one resolution, and every module missing from it resolved to `None`."""
++		user = frappe.session.user
++		payload = get_module_sidebars()
++
++		for module in get_navigable_modules():
++			resolved = resolve_sidebar(module, user)
++			if resolved is None:
++				self.assertNotIn(module, payload, f"{module} resolved to nothing but is in the payload")
++			else:
++				self.assertEqual(payload[module], resolved.as_boot_entry())
++
++	def test_a_scope_resolves_the_same_alone_as_it_does_in_a_batch(self):
++		"""The context is a batching detail and nothing more -- resolving seventy Scopes must
++		not be able to answer differently from resolving one."""
++		with sidebarless_module("Test Seam Batching Module") as module:
++			make_report(module, "Test Seam Batching Report")
++			user = frappe.session.user
++
++			batched = resolve_sidebar(module, user, SidebarContext.for_modules([module], user))
++			alone = resolve_sidebar(module, user)
++
++			self.assertEqual(alone.as_boot_entry(), batched.as_boot_entry())
++
++	def test_a_context_cannot_answer_for_a_second_reader(self):
++		"""Half of what a context batches is one person's -- their private pages, the
++		onboardings their roles allow -- so lending it to another reader would hand out
++		somebody else's private workspaces. Checked rather than documented."""
++		with sidebarless_module("Test Seam Borrowed Context Module") as module:
++			make_report(module, "Test Seam Borrowed Context Report")
++			context = SidebarContext.for_modules([module], "Administrator")
++
++			with self.assertRaises(ValueError):
++				resolve_sidebar(module, "somebody-else@example.com", context)
++
++	def test_a_scope_holding_nothing_navigable_resolves_to_nothing(self):
++		"""`None` is the seam's way of saying "dropped", which is what the payload's missing
++		key means. Stated once, here, rather than by each reader re-checking the items."""
++		with sidebarless_module("Test Seam Empty Module") as module:
++			self.assertIsNone(resolve_sidebar(module, frappe.session.user))
++
++	def test_the_seam_answers_where_the_scope_opens(self):
++		"""Landing is part of the arrangement, not something a caller derives afterwards: it
++		can only honestly be read off the list *this* reader resolved."""
++		with sidebarless_module("Test Seam Landing Module") as module:
++			workspace = frappe.get_doc(
++				{
++					"doctype": "Workspace",
++					"title": "Test Seam Landing Page",
++					"label": "Test Seam Landing Page",
++					"module": module,
++					"public": 1,
++					"content": "[]",
++				}
++			).insert(ignore_permissions=True)
++			self.addCleanup(frappe.delete_doc, "Workspace", workspace.name, force=True, ignore_missing=True)
++
++			doc = frappe.get_doc({"doctype": "Module Sidebar", "module": module})
++			doc.append(
++				"items",
++				{"type": "Link", "link_type": "Workspace", "link_to": workspace.name, "label": "Home"},
++			)
++			with system_write():
++				doc.insert(ignore_permissions=True)
++
++			resolved = resolve_sidebar(module, frappe.session.user)
++
++			self.assertEqual(resolved.landing, "/desk/test-seam-landing-page")
++			self.assertEqual(resolved.landing, get_module_landing_route(resolved.items))
++
++	def test_the_landing_is_derived_rather_than_carried(self):
++		"""Boot never asks for it -- seventy modules would be seventy lookups to answer a
++		question the desk asks about the one it is opening -- so it is not in the payload and
++		the tile list derives it for the handful of modules it lists."""
++		for entry in get_module_sidebars().values():
++			self.assertNotIn("landing", entry)
++
++
+ class TestModuleSidebarBoot(IntegrationTestCase):
+ 	"""The module-keyed boot payload -- now the only navigation payload."""
+ 
+@@ -277,7 +371,7 @@ class TestModuleSidebarBoot(IntegrationTestCase):
+ 		"""`workspaces` is the workspaces of a module this *reader* may open, which is what the
+ 		desk asks it: given a route naming a workspace, which module's shell does it belong to?
+ 		The reader's own private pages answer that question; nobody else's do."""
+-		from frappe.boot import get_module_workspaces
++		from frappe.desk.doctype.module_sidebar.module_sidebar import get_module_workspaces
+ 
+ 		for module, names in get_module_workspaces().items():
+ 			for name in names:
+diff --git a/frappe/tests/test_standalone_modules.py b/frappe/tests/test_standalone_modules.py
+index 5579a88a2e..d4c38242af 100644
+--- a/frappe/tests/test_standalone_modules.py
++++ b/frappe/tests/test_standalone_modules.py
+@@ -4,6 +4,7 @@
+ import frappe
+ from frappe.boot import get_bootinfo, get_module_sidebars, get_standalone_modules
+ from frappe.core.doctype.module_def.test_module_def import custom_module
++from frappe.desk.doctype.module_sidebar.module_sidebar import resolve_sidebar
+ from frappe.desk.doctype.module_sidebar.test_module_sidebar import (
+ 	make_report,
+ 	make_sidebar,
+@@ -244,7 +245,7 @@ class TestNoAppContextInsideAStandaloneModule(StandaloneModuleTestCase):
+ 	"""
+ 
+ 	def sidebar(self, module: str):
+-		return get_module_sidebars()[module]
++		return resolve_sidebar(module, frappe.session.user)
+ 
+ 	def app_entry(self, app_name: str):
+ 		return next(app for app in get_bootinfo()["app_data"] if app["app_name"] == app_name)
+@@ -255,7 +256,7 @@ class TestNoAppContextInsideAStandaloneModule(StandaloneModuleTestCase):
+ 		with custom_module("Test Placed Rail Module", app="frappe") as module:
+ 			make_sidebar(module)
+ 
+-			self.assertEqual(self.sidebar(module)["app"], "frappe")
++			self.assertEqual(self.sidebar(module).app, "frappe")
+ 			self.assertIn(module, self.app_entry("frappe")["modules"])
+ 
+ 	def test_the_rail_and_the_desktop_agree_about_what_placed_means(self):
+@@ -268,7 +269,7 @@ class TestNoAppContextInsideAStandaloneModule(StandaloneModuleTestCase):
+ 			sidebar = make_sidebar(module)
+ 			self.assertFalse(sidebar.app, "sanity: the document declares no app")
+ 
+-			self.assertEqual(self.sidebar(module)["app"], "frappe", "placed -> it has a rail")
++			self.assertEqual(self.sidebar(module).app, "frappe", "placed -> it has a rail")
+ 			self.assertIsNone(self.entry(module), "placed -> it has no tile of its own")
+ 
+ 	def test_an_authored_app_declaration_wins_over_placement(self):
+@@ -277,13 +278,13 @@ class TestNoAppContextInsideAStandaloneModule(StandaloneModuleTestCase):
+ 		with custom_module("Test Declared App Module", app="frappe") as module:
+ 			make_sidebar(module, app="some_other_app")
+ 
+-			self.assertEqual(self.sidebar(module)["app"], "some_other_app")
++			self.assertEqual(self.sidebar(module).app, "some_other_app")
+ 
+ 	def test_a_standalone_module_names_no_app(self):
+ 		with custom_module("Test Appless Rail Module") as module:
+ 			make_sidebar(module, title="Field Service", header_icon="tool")
+ 
+-			self.assertFalse(self.sidebar(module)["app"])
++			self.assertFalse(self.sidebar(module).app)
+ 
+ 	def test_nothing_supplies_a_standalone_modules_rail_items(self):
+ 		"""The empty items region is a consequence of the data, not a special case in the
+@@ -304,8 +305,8 @@ class TestNoAppContextInsideAStandaloneModule(StandaloneModuleTestCase):
+ 
+ 			sidebar = self.sidebar(module)
+ 
+-			self.assertEqual(sidebar["header_icon"], "tool")
+-			self.assertEqual(sidebar["label"], "Field Service")
++			self.assertEqual(sidebar.header_icon, "tool")
++			self.assertEqual(sidebar.label, "Field Service")
+ 
+ 	def test_a_module_with_no_authored_icon_still_carries_the_label_one_is_built_from(self):
+ 		"""The letter-icon fallback has nothing to fall back to without a label, so the
+@@ -315,5 +316,5 @@ class TestNoAppContextInsideAStandaloneModule(StandaloneModuleTestCase):
+ 
+ 			sidebar = self.sidebar(module)
+ 
+-			self.assertFalse(sidebar["header_icon"])
+-			self.assertEqual(sidebar["label"], module)
++			self.assertFalse(sidebar.header_icon)
++			self.assertEqual(sidebar.label, module)
+diff --git a/frappe/tests/test_v16_upgrade.py b/frappe/tests/test_v16_upgrade.py
+index 71de56590d..57cfe07aab 100644
+--- a/frappe/tests/test_v16_upgrade.py
++++ b/frappe/tests/test_v16_upgrade.py
+@@ -180,9 +180,9 @@ class TestV16Upgrade(IntegrationTestCase):
+ 	# -- what the customer sees ----------------------------------------------------------
+ 
+ 	def test_the_sidebar_carries_the_same_items(self):
+-		payload = self.payload()
+-		self.assertIsNotNone(payload)
+-		links = [item["link_to"] for item in payload["items"]]
++		resolved = self.resolved()
++		self.assertIsNotNone(resolved)
++		links = [item["link_to"] for item in resolved.items]
+ 		for expected in (self.REPORT, self.OTHER_REPORT, "ToDo"):
+ 			self.assertIn(expected, links)
+ 
+@@ -214,15 +214,16 @@ class TestV16Upgrade(IntegrationTestCase):
+ 		self.assertFalse(frappe.db.exists("Custom Module Sidebar", {"module": self.QUIET_MODULE}))
+ 		self.assertFalse(frappe.db.exists("Module Sidebar", {"module": self.QUIET_MODULE}))
+ 
+-		from frappe.boot import get_sidebar_bases
++		from frappe.desk.doctype.module_sidebar.module_sidebar import get_sidebar_bases
+ 
+ 		base = get_sidebar_bases([self.QUIET_MODULE])[self.QUIET_MODULE]
+ 		self.assertEqual(base.module, self.QUIET_MODULE)
+ 
+-	def payload(self):
+-		from frappe.boot import get_module_sidebars
++	def resolved(self):
++		"""What the module resolves to for the session user, asked of the resolver itself."""
++		from frappe.desk.doctype.module_sidebar.module_sidebar import resolve_sidebar
+ 
+-		return get_module_sidebars().get(self.MODULE)
++		return resolve_sidebar(self.MODULE, frappe.session.user)
+ 
+ 	# -- asking what it will do, and what it did ----------------------------------------
+ 	#
+diff --git a/frappe/utils/modules.py b/frappe/utils/modules.py
+index 8d24e3ce21..177237babc 100644
+--- a/frappe/utils/modules.py
++++ b/frappe/utils/modules.py
+@@ -79,7 +79,7 @@ def get_code_only_modules() -> set[str]:
+ 	whether a module's *contents* may be reached -- `Workspace.is_permitted` falls back to it, as
+ 	do the module-scoped chart and card pickers -- so folding this in would make Core's workspaces
+ 	and dashboard records unreachable rather than merely unlisted. This is only about the dock;
+-	see `frappe.boot.get_navigable_modules`, its one caller.
++	see `frappe.desk.doctype.module_sidebar.module_sidebar.get_navigable_modules`, its one caller.
+ 
+ 	Uncached on purpose: `get_hooks` already caches the merged hook map per site and busts it on
+ 	migrate, so a second cache here would only add a copy nothing invalidates.

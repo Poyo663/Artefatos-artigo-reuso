@@ -1,0 +1,452 @@
+diff --git a/src/google/adk/flows/llm_flows/functions.py b/src/google/adk/flows/llm_flows/functions.py
+index ea3b3e76..3c61c15f 100644
+--- a/src/google/adk/flows/llm_flows/functions.py
++++ b/src/google/adk/flows/llm_flows/functions.py
+@@ -593,7 +593,7 @@ async def _execute_single_function_call_async(
+     return function_response_event
+ 
+   async with _instrumentation.record_tool_execution(
+-      tool, agent, invocation_context, function_args
++      tool, agent, function_args
+   ) as tel_ctx:
+     tel_ctx.function_response_event = await _run_with_trace()
+     return tel_ctx.function_response_event
+@@ -828,7 +828,7 @@ async def _execute_single_function_call_live(
+     return function_response_event
+ 
+   async with _instrumentation.record_tool_execution(
+-      tool, agent, invocation_context, function_args
++      tool, agent, function_args
+   ) as tel_ctx:
+     tel_ctx.function_response_event = await _run_with_trace()
+     return tel_ctx.function_response_event
+diff --git a/src/google/adk/telemetry/_instrumentation.py b/src/google/adk/telemetry/_instrumentation.py
+index b79a02f4..d0f2bf9c 100644
+--- a/src/google/adk/telemetry/_instrumentation.py
++++ b/src/google/adk/telemetry/_instrumentation.py
+@@ -17,7 +17,6 @@ from __future__ import annotations
+ import contextlib
+ import dataclasses
+ import logging
+-import sys
+ import time
+ from typing import Any
+ from typing import AsyncIterator
+@@ -94,8 +93,6 @@ async def record_agent_invocation(
+       _metrics.record_agent_invocation_duration(
+           agent.name,
+           elapsed_ms,
+-          ctx.user_content,
+-          ctx.session.events,
+           caught_error,
+       )
+       _metrics.record_agent_request_size(agent.name, ctx.user_content)
+@@ -111,14 +108,12 @@ async def record_agent_invocation(
+ async def record_tool_execution(
+     tool: BaseTool,
+     agent: BaseAgent,
+-    invocation_context: InvocationContext,
+     function_args: dict[str, Any],
+ ) -> AsyncIterator[TelemetryContext]:
+   """Unified context manager for consolidated tool execution telemetry."""
+   start_time = time.monotonic()
+   caught_error: Exception | None = None
+   span: trace.Span | None = None
+-  tel_ctx: TelemetryContext | None = None
+   span_name = f"execute_tool {tool.name}"
+   try:
+     with tracing.tracer.start_as_current_span(span_name) as s:
+@@ -140,22 +135,11 @@ async def record_tool_execution(
+             error=caught_error,
+         )
+   finally:
+-    elapsed_ms = _get_elapsed_ms(span, start_time)
+-    result_event = (
+-        tel_ctx.function_response_event if tel_ctx is not None else None
+-    )
+-    output_content = (
+-        result_event.content
+-        if isinstance(result_event, event_lib.Event)
+-        else None
+-    )
+     try:
+       _metrics.record_tool_execution_duration(
+           tool_name=tool.name,
+           agent_name=agent.name,
+-          elapsed_ms=elapsed_ms,
+-          input_content=invocation_context.user_content,
+-          output_content=output_content,
++          elapsed_ms=_get_elapsed_ms(span, start_time),
+           error=caught_error,
+       )
+     except Exception:  # pylint: disable=broad-exception-caught
+diff --git a/src/google/adk/telemetry/_metrics.py b/src/google/adk/telemetry/_metrics.py
+index 1172bfc1..70d3d047 100644
+--- a/src/google/adk/telemetry/_metrics.py
++++ b/src/google/adk/telemetry/_metrics.py
+@@ -27,7 +27,6 @@ logger = logging.getLogger("google_adk." + __name__)
+ 
+ # TODO(b/477553411): add these attributes to Otel semconv.
+ GEN_AI_AGENT_VERSION = "gen_ai.agent.version"
+-GEN_AI_INPUT_TYPE = "gen_ai.input.type"
+ GEN_AI_TOOL_VERSION = "gen_ai.tool.version"
+ 
+ # Initialize meter
+@@ -65,60 +64,37 @@ _agent_workflow_steps = meter.create_histogram(
+ )
+ 
+ 
+-def record_agent_request_size(
+-    agent_name: str, user_content: types.Content | None
+-):
+-  """Records the size of the agent request."""
+-  size = _get_content_size(user_content)
+-  attrs = {
+-      gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+-      GEN_AI_INPUT_TYPE: _get_modality_from_content(user_content),
+-  }
+-  _agent_request_size.record(size, attributes=attrs)
+-
+-
+ def record_agent_invocation_duration(
+     agent_name: str,
+     elapsed_ms: float,
+-    user_content: types.Content | None,
+-    events: list[Event],
+     error: Exception | None = None,
+ ):
+   """Records the duration of the agent invocation."""
+-  response_content: types.Content | None = None
+-  for event in reversed(events):
+-    if event.author == agent_name and event.content:
+-      response_content = event.content
+-      break
+-
+-  attrs = {
+-      gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+-      GEN_AI_INPUT_TYPE: _get_modality_from_content(user_content),
+-      gen_ai_attributes.GEN_AI_OUTPUT_TYPE: _get_modality_from_content(
+-          response_content
+-      ),
+-  }
++  attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
+   if error is not None:
+     attrs[error_attributes.ERROR_TYPE] = type(error).__name__
+   _agent_invocation_duration.record(elapsed_ms, attributes=attrs)
+ 
+ 
++def record_agent_request_size(
++    agent_name: str, user_content: types.Content | None
++):
++  """Records the size of the agent request."""
++  size = _get_content_size(user_content)
++  attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
++  _agent_request_size.record(size, attributes=attrs)
++
++
+ def record_agent_response_size(agent_name: str, events: list[Event]):
+   """Records the size of the agent response by extracting content from events."""
+   response_content: types.Content | None = None
+   for event in reversed(events):
+-    # Need to look for author matching agent_name and having content
+     if event.author == agent_name and event.content:
+       response_content = event.content
+       break
+ 
+   size = _get_content_size(response_content)
+-  attrs = {
+-      gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+-      gen_ai_attributes.GEN_AI_OUTPUT_TYPE: _get_modality_from_content(
+-          response_content
+-      ),
+-  }
++  attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
+   _agent_response_size.record(size, attributes=attrs)
+ 
+ 
+@@ -134,52 +110,18 @@ def record_tool_execution_duration(
+     tool_name: str,
+     agent_name: str,
+     elapsed_ms: float,
+-    input_content: types.Content | None,
+-    output_content: types.Content | None,
+     error: Exception | None = None,
+ ):
+   """Records the duration of the tool execution."""
+   attrs = {
+       gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+       gen_ai_attributes.GEN_AI_TOOL_NAME: tool_name,
+-      GEN_AI_INPUT_TYPE: _get_modality_from_content(input_content),
+   }
+   if error is not None:
+     attrs[error_attributes.ERROR_TYPE] = type(error).__name__
+-  else:
+-    attrs[gen_ai_attributes.GEN_AI_OUTPUT_TYPE] = _get_modality_from_content(
+-        output_content
+-    )
+   _tool_execution_duration.record(elapsed_ms, attributes=attrs)
+ 
+ 
+-# Helper functions copied from metrics_plugin.py
+-
+-
+-def _get_modality_from_content(
+-    content: types.Content | None,
+-) -> str:
+-  if content is None or not content.parts:
+-    return "unknown"
+-  modalities = set()
+-  for part in content.parts:
+-    if part.text is not None:
+-      modalities.add("text")
+-    inline_data = part.inline_data
+-    if inline_data and inline_data.mime_type:
+-      mime = inline_data.mime_type
+-      if "/" in mime:
+-        modalities.add(mime.split("/")[0])
+-    file_data = part.file_data
+-    if file_data and file_data.mime_type:
+-      mime = file_data.mime_type
+-      if "/" in mime:
+-        modalities.add(mime.split("/")[0])
+-  if not modalities:
+-    return "text"
+-  return ",".join(sorted(modalities))
+-
+-
+ def _get_content_size(
+     content: types.Content | None,
+ ) -> int:
+diff --git a/tests/unittests/telemetry/test_functional.py b/tests/unittests/telemetry/test_functional.py
+index 879bfa01..1a490e47 100644
+--- a/tests/unittests/telemetry/test_functional.py
++++ b/tests/unittests/telemetry/test_functional.py
+@@ -316,8 +316,6 @@ async def test_metrics(monkeypatch):
+       MetricPoint(
+           attributes={
+               "gen_ai.agent.name": "complex_agent",
+-              "gen_ai.input.type": "text",
+-              "gen_ai.output.type": "text",
+           },
+           value=None,
+       )
+@@ -334,8 +332,6 @@ async def test_metrics(monkeypatch):
+           attributes={
+               "gen_ai.agent.name": "complex_agent",
+               "gen_ai.tool.name": "generate_random_number",
+-              "gen_ai.input.type": "text",
+-              "gen_ai.output.type": "text",
+           },
+           value=None,
+       ),
+@@ -343,8 +339,6 @@ async def test_metrics(monkeypatch):
+           attributes={
+               "gen_ai.agent.name": "complex_agent",
+               "gen_ai.tool.name": "get_current_time",
+-              "gen_ai.input.type": "text",
+-              "gen_ai.output.type": "text",
+           },
+           value=None,
+       ),
+@@ -401,7 +395,6 @@ async def test_metrics_tool_error(monkeypatch):
+           attributes={
+               "gen_ai.agent.name": "error_agent",
+               "gen_ai.tool.name": "failing_tool",
+-              "gen_ai.input.type": "text",
+               "error.type": "ValueError",
+           },
+           value=None,
+@@ -410,8 +403,6 @@ async def test_metrics_tool_error(monkeypatch):
+           attributes={
+               "gen_ai.agent.name": "error_agent",
+               "gen_ai.tool.name": "get_current_time",
+-              "gen_ai.input.type": "text",
+-              "gen_ai.output.type": "text",
+           },
+           value=None,
+       ),
+diff --git a/tests/unittests/telemetry/test_metrics.py b/tests/unittests/telemetry/test_metrics.py
+index 90357271..5a4ecbe8 100644
+--- a/tests/unittests/telemetry/test_metrics.py
++++ b/tests/unittests/telemetry/test_metrics.py
+@@ -84,58 +84,41 @@ def test_record_agent_request_size(mock_meter_setup):
+   assert args[0] == 5  # len('hello')
+   want_attributes = {
+       "gen_ai.agent.name": "test_agent",
+-      "gen_ai.input.type": "text",
+   }
+   assert kwargs["attributes"] == want_attributes
+ 
+ 
+ def test_record_agent_invocation_duration(mock_meter_setup):
+   """Tests record_agent_invocation_duration records correctly."""
+-  event = mock.MagicMock(
+-      author="test_agent",
+-      content=types.Content(parts=[types.Part(text="hello response")]),
+-  )
+   _metrics.record_agent_invocation_duration(
+       "test_agent",
+       1000.0,
+-      types.Content(parts=[types.Part(text="hello")]),
+-      [event],
+   )
+   agent_duration_hist = mock_meter_setup["agent_duration"]
+   agent_duration_hist.record.assert_called_once()
+   args, kwargs = agent_duration_hist.record.call_args
+   assert args[0] == 1000.0
+-  want_attributes = {
+-      "gen_ai.agent.name": "test_agent",
+-      "gen_ai.input.type": "text",
+-      "gen_ai.output.type": "text",
+-  }
++  want_attributes = {"gen_ai.agent.name": "test_agent"}
+   assert kwargs["attributes"] == want_attributes
+ 
+ 
+ def test_record_agent_invocation_duration_with_error(mock_meter_setup):
+   """Tests record_agent_invocation_duration records error correctly."""
+   test_error = ValueError("agent failed")
+-  event = mock.MagicMock(
+-      author="test_agent",
+-      content=types.Content(parts=[types.Part(text="hello response")]),
+-  )
+   _metrics.record_agent_invocation_duration(
+       "test_agent",
+       1000.0,
+-      types.Content(parts=[types.Part(text="hello")]),
+-      [event],
+       error=test_error,
+   )
+   agent_duration_hist = mock_meter_setup["agent_duration"]
+   agent_duration_hist.record.assert_called_once()
+   _, kwargs = agent_duration_hist.record.call_args
+   assert kwargs["attributes"]["error.type"] == "ValueError"
+-  assert kwargs["attributes"]["gen_ai.output.type"] == "text"
+ 
+ 
+ def test_record_agent_response_size(mock_meter_setup):
+   """Tests record_agent_response_size records correctly."""
++  response_text = "response"
+   event = mock.MagicMock(
+       author="test_agent",
+       content=types.Content(parts=[types.Part(text="response")]),
+@@ -144,11 +127,8 @@ def test_record_agent_response_size(mock_meter_setup):
+   response_size_hist = mock_meter_setup["response_size"]
+   response_size_hist.record.assert_called_once()
+   args, kwargs = response_size_hist.record.call_args
+-  assert args[0] == 8  # len('response')
+-  want_attributes = {
+-      "gen_ai.agent.name": "test_agent",
+-      "gen_ai.output.type": "text",
+-  }
++  assert args[0] == len(response_text)
++  want_attributes = {"gen_ai.agent.name": "test_agent"}
+   assert kwargs["attributes"] == want_attributes
+ 
+ 
+@@ -171,8 +151,6 @@ def test_record_tool_execution_duration(mock_meter_setup):
+       "test_tool",
+       "test_agent",
+       500.0,
+-      types.Content(parts=[types.Part(text="input")]),
+-      types.Content(parts=[types.Part(text="result")]),
+   )
+   tool_duration_hist = mock_meter_setup["tool_duration"]
+   tool_duration_hist.record.assert_called_once()
+@@ -181,8 +159,6 @@ def test_record_tool_execution_duration(mock_meter_setup):
+   want_attributes = {
+       "gen_ai.agent.name": "test_agent",
+       "gen_ai.tool.name": "test_tool",
+-      "gen_ai.input.type": "text",
+-      "gen_ai.output.type": "text",
+   }
+   assert kwargs["attributes"] == want_attributes
+ 
+@@ -194,8 +170,6 @@ def test_record_tool_execution_duration_with_error(mock_meter_setup):
+       "test_tool",
+       "test_agent",
+       500.0,
+-      types.Content(parts=[types.Part(text="input")]),
+-      None,
+       error=test_error,
+   )
+   tool_duration_hist = mock_meter_setup["tool_duration"]
+@@ -204,78 +178,6 @@ def test_record_tool_execution_duration_with_error(mock_meter_setup):
+   assert kwargs["attributes"]["error.type"] == "ValueError"
+ 
+ 
+-@pytest.mark.parametrize(
+-    "content,expected",
+-    [
+-        (None, "unknown"),
+-        (types.Content(parts=[types.Part(text="hello")]), "text"),
+-        (
+-            types.Content(
+-                parts=[
+-                    types.Part(
+-                        inline_data=types.Blob(mime_type="image/jpeg", data=b"")
+-                    )
+-                ]
+-            ),
+-            "image",
+-        ),
+-        (
+-            types.Content(
+-                parts=[
+-                    types.Part(
+-                        file_data=types.FileData(
+-                            mime_type="video/mp4", file_uri=""
+-                        )
+-                    )
+-                ]
+-            ),
+-            "video",
+-        ),
+-        (
+-            types.Content(
+-                parts=[
+-                    types.Part(text="hello"),
+-                    types.Part(
+-                        inline_data=types.Blob(mime_type="image/png", data=b"")
+-                    ),
+-                ]
+-            ),
+-            "image,text",
+-        ),
+-        (
+-            types.Content(
+-                parts=[types.Part(text="hello"), types.Part(text="world")]
+-            ),
+-            "text",
+-        ),
+-        (
+-            types.Content(
+-                parts=[
+-                    types.Part(
+-                        inline_data=types.Blob(mime_type="invalid", data=b"")
+-                    )
+-                ]
+-            ),
+-            "text",
+-        ),
+-        (types.Content(parts=[]), "unknown"),
+-    ],
+-    ids=[
+-        "none_content",
+-        "simple_text",
+-        "inline_image",
+-        "file_video",
+-        "combo",
+-        "deduplication",
+-        "invalid_mime",
+-        "empty_parts",
+-    ],
+-)
+-def test_get_modality_from_content_parameterized(content, expected):
+-  """Tests _get_modality_from_content with various inputs."""
+-  assert _metrics._get_modality_from_content(content) == expected
+-
+-
+ @pytest.mark.parametrize(
+     "content,expected_size",
+     [

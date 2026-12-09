@@ -1,0 +1,1384 @@
+diff --git a/src/google/adk/telemetry/_experimental_semconv.py b/src/google/adk/telemetry/_experimental_semconv.py
+index e70f87af..894715ec 100644
+--- a/src/google/adk/telemetry/_experimental_semconv.py
++++ b/src/google/adk/telemetry/_experimental_semconv.py
+@@ -601,7 +601,11 @@ def _build_response_common_attributes(
+   if finish_reason := _to_finish_reason(llm_response.finish_reason):
+     attributes[GEN_AI_RESPONSE_FINISH_REASONS] = [finish_reason]
+   if llm_response.usage_metadata:
+-    attributes.update(TokenUsage(llm_response.usage_metadata).to_attributes())
++    attributes.update(
++        TokenUsage.from_usage_metadata(
++            llm_response.usage_metadata
++        ).to_attributes()
++    )
+   return attributes
+ 
+ 
+diff --git a/src/google/adk/telemetry/_instrumentation.py b/src/google/adk/telemetry/_instrumentation.py
+index 880a9b37..39d26f6a 100644
+--- a/src/google/adk/telemetry/_instrumentation.py
++++ b/src/google/adk/telemetry/_instrumentation.py
+@@ -54,15 +54,46 @@ if TYPE_CHECKING:
+ 
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+-_INVOKE_AGENT_TELEMETRY_KEY = context_api.create_key("invoke_agent_telemetry")
++_AGENT_INVOCATION_SCOPE_KEY = context_api.create_key("agent_invocation_scope")
+ _TOOL_EXECUTION_TELEMETRY_KEY = context_api.create_key(
+     "tool_execution_telemetry"
+ )
+ _WORKFLOW_SCOPE_KEY = context_api.create_key("adk_workflow_scope")
+ 
+ 
+-@dataclasses.dataclass
+-class _WorkflowScope:
++@dataclasses.dataclass(kw_only=True)
++class _Accumulator:
++  """Accumulates telemetry data for one active scope (e.g. a workflow).
++
++  Inherited by every scope that accumulates, whether its totals cover only its
++  own work or everything nested inside it too. Keyword-only so a subclass can
++  still declare fields of its own without a default.
++  """
++
++  token_totals: _token_usage.TokenUsage | None = None
++  """Token spend, None until a model call reports usage."""
++
++  inference_call_count: int = 0
++  """Model calls counted against this scope."""
++
++  tool_call_count: int = 0
++  """Tool calls counted against this scope, including the `transfer_to_agent`
++  calls that route between agents."""
++
++  skill_load_count: int = 0
++  """Skill loads counted against this scope."""
++
++
++@dataclasses.dataclass(kw_only=True)
++class _AgentInvocationScope(_Accumulator):
++  """State accumulated across one agent invocation."""
++
++  agent_name: str
++  """The agent these totals are exclusive to."""
++
++
++@dataclasses.dataclass(kw_only=True)
++class _WorkflowScope(_Accumulator):
+   """State accumulated across one `invoke_workflow`, root or nested.
+ 
+   Exactly one `invoke_workflow` per turn is unnested, so the root instance is
+@@ -86,19 +117,6 @@ class _WorkflowScope:
+   """The enclosing scope, None on the root. Its presence is what
+   `gen_ai.workflow.nested` reports."""
+ 
+-  token_totals: _token_usage.InvocationTokenTotals | None = None
+-  """The accumulator, empty to begin with unlike the fields above."""
+-
+-  inference_call_count: int = 0
+-  """Model calls made anywhere inside this workflow."""
+-
+-  tool_call_count: int = 0
+-  """Tool calls made anywhere inside this workflow, including the
+-  `transfer_to_agent` calls that route between its agents."""
+-
+-  skill_load_count: int = 0
+-  """Skill loads made anywhere inside this workflow."""
+-
+   def self_and_enclosing(self) -> Iterator[_WorkflowScope]:
+     """Yields this scope, then each one enclosing it, outermost last.
+ 
+@@ -227,41 +245,26 @@ SkillTelemetry = (
+ 
+ 
+ @dataclasses.dataclass
+-class TelemetryContext:
+-  """Stores all telemetry related state."""
++class ToolScope:
++  """What one tool call reports back while its `execute_tool` span is open.
++
++  Handed to its caller by yield and also published on the OTel context, so a
++  tool running underneath can report back without reaching for the ambient
++  span. Read back in the `finally` that closes the span.
++  """
+ 
+-  otel_context: context_api.Context | None = None
+   function_response_event: event_lib.Event | None = None
+   error_type: str | None = None
+-  span: tracing.GenerateContentSpan | trace.Span | None = None
+   skill_telemetry: SkillTelemetry | None = None
+-  token_totals: _token_usage.InvocationTokenTotals | None = None
+-  _llm_responses: list[LlmResponse] = dataclasses.field(default_factory=list)
+-  _inference_span_ended: bool = False
+-  _inference_call_count: int = 0
+-  _tool_call_count: int = 0
+-  _skill_load_count: int = 0
+-
+-  @property
+-  def inference_call_count(self) -> int:
+-    return self._inference_call_count
+-
+-  def increment_inference_calls(self) -> None:
+-    self._inference_call_count += 1
+-
+-  @property
+-  def tool_call_count(self) -> int:
+-    return self._tool_call_count
+ 
+-  def increment_tool_calls(self) -> None:
+-    self._tool_call_count += 1
+ 
+-  @property
+-  def skill_load_count(self) -> int:
+-    return self._skill_load_count
++@dataclasses.dataclass
++class InferenceScope:
++  """What one model call collects while its inference span is open."""
+ 
+-  def increment_skill_loads(self) -> None:
+-    self._skill_load_count += 1
++  span: tracing.GenerateContentSpan | trace.Span | None = None
++  _llm_responses: list[LlmResponse] = dataclasses.field(default_factory=list)
++  _inference_span_ended: bool = False
+ 
+   @property
+   def llm_responses(self) -> list[LlmResponse]:
+@@ -311,21 +314,28 @@ def _record_agent_metrics(
+ 
+ 
+ def _flush_invoke_agent_metrics(
+-    tel_ctx: TelemetryContext,
+-    agent_name: str,
+-    tel_cfg: TelemetryConfig,
++    scope: _AgentInvocationScope, tel_cfg: TelemetryConfig
+ ) -> None:
+-  """Flushes this span's accumulated inference/tool-call and token metrics."""
+-  if tel_ctx.token_totals is not None:
+-    _metrics.record_invoke_agent_token_usage(agent_name, tel_ctx.token_totals)
++  """Flushes one agent invocation's accumulated metrics.
++
++  Args:
++    scope: The invocation's totals.
++    tel_cfg: The config the invocation ran under, for the experimental gate.
++  """
++  # `token_totals` is only set under opt-in, so it carries the gate already.
++  if scope.token_totals is not None:
++    _metrics.record_invoke_agent_token_usage(
++        scope.agent_name, scope.token_totals
++    )
+   _metrics.record_invoke_agent_inference_calls(
+-      agent_name, tel_ctx.inference_call_count
++      scope.agent_name, scope.inference_call_count
++  )
++  _metrics.record_invoke_agent_tool_calls(
++      scope.agent_name, scope.tool_call_count
+   )
+-  _metrics.record_invoke_agent_tool_calls(agent_name, tel_ctx.tool_call_count)
+-
+   if tel_cfg.should_emit_experimental_telemetry:
+     _metrics.record_invoke_agent_skill_loads(
+-        agent_name, tel_ctx.skill_load_count
++        scope.agent_name, scope.skill_load_count
+     )
+ 
+ 
+@@ -335,9 +345,8 @@ def _flush_workflow_metrics(scope: _WorkflowScope) -> None:
+     return
+   nested = scope.parent is not None
+   # We always record call counts because a count of 0 is a valid, accurate
+-  # measurement. For tokens, `None` means usage just wasn't reported, which
+-  # isn't the same as knowing the spend was exactly zero. So we skip tokens if
+-  # they are `None`.
++  # measurement. For tokens, nothing having reported usage isn't the same as
++  # knowing the spend was exactly zero. So we skip tokens in that case.
+   if scope.token_totals is not None:
+     _metrics.record_invoke_workflow_token_usage(
+         root_agent_name=scope.root_agent_name,
+@@ -365,10 +374,10 @@ def _flush_workflow_metrics(scope: _WorkflowScope) -> None:
+   )
+ 
+ 
+-def _invoke_agent_tel_ctx() -> TelemetryContext | None:
+-  """Returns the invoke_agent span's TelemetryContext."""
+-  value = context_api.get_value(_INVOKE_AGENT_TELEMETRY_KEY)
+-  return value if isinstance(value, TelemetryContext) else None
++def _agent_invocation_scope() -> _AgentInvocationScope | None:
++  """Returns the agent invocation's scope."""
++  value = context_api.get_value(_AGENT_INVOCATION_SCOPE_KEY)
++  return value if isinstance(value, _AgentInvocationScope) else None
+ 
+ 
+ def _workflow_scope(
+@@ -383,71 +392,66 @@ def _workflow_scope(
+   return value if isinstance(value, _WorkflowScope) else None
+ 
+ 
+-def _accumulate_invoke_agent_tool_call() -> None:
+-  """Counts one tool call against the invoke_agent span."""
+-  span_tel_ctx = _invoke_agent_tel_ctx()
+-  if span_tel_ctx is not None:
+-    span_tel_ctx.increment_tool_calls()
+-
++def _accumulating_scopes(
++    workflow_scope: _WorkflowScope | None,
++) -> tuple[_Accumulator, ...]:
++  """Returns every accumulating scope this call belongs to, outermost last.
+ 
+-def _accumulate_invoke_agent_inference_call() -> None:
+-  """Counts one model call against the invoke_agent span."""
+-  span_tel_ctx = _invoke_agent_tel_ctx()
+-  if span_tel_ctx is not None:
+-    span_tel_ctx.increment_inference_calls()
++  One call belongs to all of them at once: the per-agent totals are exclusive
++  to that agent, every workflow total inclusive of what ran inside it. The
++  workflow scopes form a chain, so a call three workflows deep belongs to all
++  three and the turn is the last link.
+ 
++  Every scope is returned even if the invocation has not finished, so that
++  every token spent is recorded.
+ 
+-def _accumulate_invoke_agent_skill_load() -> None:
+-  """Counts one skill load against the active invoke_agent span."""
+-  span_tel_ctx = _invoke_agent_tel_ctx()
+-  if span_tel_ctx is not None:
+-    span_tel_ctx.increment_skill_loads()
++  Args:
++    workflow_scope: The innermost workflow the call ran inside, read when the
++      call started rather than here.
++  """
++  scopes: list[_Accumulator] = []
++  agent_scope = _agent_invocation_scope()
++  if agent_scope is not None:
++    scopes.append(agent_scope)
++  if workflow_scope is not None:
++    scopes.extend(workflow_scope.self_and_enclosing())
++  return tuple(scopes)
+ 
+ 
+-def _accumulate_invoke_workflow_tool_call(scope: _WorkflowScope | None) -> None:
+-  """Counts one tool call against every workflow enclosing it.
++def _accumulate_tool_call(workflow_scope: _WorkflowScope | None) -> None:
++  """Counts one tool call against every scope it belongs to.
+ 
+   Args:
+-    scope: The workflow the call ran inside.
++    workflow_scope: The workflow the call ran inside.
+   """
+-  if scope is None:
+-    return
+-  for enclosing in scope.self_and_enclosing():
+-    enclosing.tool_call_count += 1
++  for scope in _accumulating_scopes(workflow_scope):
++    scope.tool_call_count += 1
+ 
+ 
+-def _accumulate_invoke_workflow_inference_call(
+-    scope: _WorkflowScope | None,
+-) -> None:
+-  """Counts one model call against every workflow enclosing it.
++def _accumulate_inference_call(workflow_scope: _WorkflowScope | None) -> None:
++  """Counts one model call against every scope it belongs to.
+ 
+   Args:
+-    scope: The workflow the call ran inside.
++    workflow_scope: The workflow the call ran inside.
+   """
+-  if scope is None:
+-    return
+-  for enclosing in scope.self_and_enclosing():
+-    enclosing.inference_call_count += 1
++  for scope in _accumulating_scopes(workflow_scope):
++    scope.inference_call_count += 1
+ 
+ 
+-def _accumulate_invoke_workflow_skill_load(
+-    scope: _WorkflowScope | None,
+-) -> None:
+-  """Counts one skill load against every workflow enclosing it.
++def _accumulate_skill_load(workflow_scope: _WorkflowScope | None) -> None:
++  """Counts one skill load against every scope it belongs to.
+ 
+   Args:
+-    scope: The workflow the call ran inside.
++    workflow_scope: The workflow the load ran inside.
+   """
+-  if scope is None:
+-    return
+-  for enclosing in scope.self_and_enclosing():
+-    enclosing.skill_load_count += 1
++  for scope in _accumulating_scopes(workflow_scope):
++    scope.skill_load_count += 1
+ 
+ 
+-def _active_tool_execution_tel_ctx() -> TelemetryContext | None:
+-  """Returns the TelemetryContext of the active execute_tool span."""
++def _active_tool_execution_tel_ctx() -> ToolScope | None:
++  """Returns the scope of the active execute_tool span."""
+   value = context_api.get_value(_TOOL_EXECUTION_TELEMETRY_KEY)
+-  return value if isinstance(value, TelemetryContext) else None
++  return value if isinstance(value, ToolScope) else None
+ 
+ 
+ def track_skill_load(
+@@ -516,21 +520,11 @@ def attach_skill_telemetry(
+   tel_ctx.skill_telemetry = skill_telemetry
+ 
+ 
+-def _accumulate_invoke_agent_tokens(usage: _token_usage.TokenUsage) -> None:
+-  """Adds one model call's token usage to the active invoke_agent span."""
+-  span_tel_ctx = _invoke_agent_tel_ctx()
+-  if span_tel_ctx is None:
+-    return
+-  if span_tel_ctx.token_totals is None:
+-    span_tel_ctx.token_totals = _token_usage.InvocationTokenTotals()
+-  span_tel_ctx.token_totals.add(usage)
+-
+-
+-def _accumulate_invoke_workflow_tokens(
++def _accumulate_tokens(
+     usage: _token_usage.TokenUsage,
+-    scope: _WorkflowScope | None,
++    workflow_scope: _WorkflowScope | None,
+ ) -> None:
+-  """Adds one model call's token usage to every workflow enclosing the call.
++  """Adds one model call's token usage to every scope it belongs to.
+ 
+   The turn included: several aggregations of one call, not double counting.
+   Where an agent's total is exclusive to that agent, a workflow's is inclusive
+@@ -538,35 +532,32 @@ def _accumulate_invoke_workflow_tokens(
+ 
+   Args:
+     usage: What the call spent.
+-    scope: The workflow the call ran inside.
++    workflow_scope: The workflow the call ran inside.
+   """
+-  if scope is None:
+-    return
+-  for enclosing in scope.self_and_enclosing():
+-    if enclosing.token_totals is None:
+-      enclosing.token_totals = _token_usage.InvocationTokenTotals()
+-    enclosing.token_totals.add(usage)
++  for scope in _accumulating_scopes(workflow_scope):
++    if scope.token_totals is None:
++      scope.token_totals = _token_usage.TokenUsage()
++    scope.token_totals.add(usage)
+ 
+ 
+ @contextlib.asynccontextmanager
+ async def record_agent_invocation(
+     ctx: InvocationContext, agent: BaseAgent
+-) -> AsyncIterator[TelemetryContext]:
++) -> AsyncIterator[_AgentInvocationScope]:
+   """Unified context manager for consolidated agent invocation telemetry."""
+   start_time = time.monotonic()
+   caught_error: Exception | None = None
+   span: trace.Span | None = None
+   span_name = f"invoke_agent {agent.name}"
+-  tel_ctx = TelemetryContext()
++  scope = _AgentInvocationScope(agent_name=agent.name)
+   token = context_api.attach(
+-      context_api.set_value(_INVOKE_AGENT_TELEMETRY_KEY, tel_ctx)
++      context_api.set_value(_AGENT_INVOCATION_SCOPE_KEY, scope)
+   )
+   try:
+     with tracing.tracer.start_as_current_span(span_name) as s:
+       span = s
+       tracing.trace_agent_invocation(span, agent, ctx)
+-      tel_ctx.otel_context = context_api.get_current()
+-      yield tel_ctx
++      yield scope
+   except Exception as e:
+     caught_error = e
+     raise
+@@ -578,7 +569,7 @@ async def record_agent_invocation(
+         caught_error,
+     )
+     tel_cfg = tracing._telemetry_config_from_invocation_context(ctx)
+-    _flush_invoke_agent_metrics(tel_ctx, agent.name, tel_cfg)
++    _flush_invoke_agent_metrics(scope, tel_cfg)
+ 
+ 
+ @contextlib.asynccontextmanager
+@@ -587,7 +578,7 @@ async def record_tool_execution(
+     agent: BaseAgent,
+     function_args: dict[str, object],
+     invocation_context: InvocationContext,
+-) -> AsyncIterator[TelemetryContext]:
++) -> AsyncIterator[ToolScope]:
+   """Unified context manager for consolidated tool execution telemetry."""
+   start_time = time.monotonic()
+   workflow_scope = _workflow_scope()
+@@ -598,10 +589,10 @@ async def record_tool_execution(
+   try:
+     with tracing.tracer.start_as_current_span(span_name) as s:
+       span = s
+-      tel_ctx = TelemetryContext(otel_context=context_api.get_current())
+-      # Published so the running tool can report telemetry back to this span
+-      # (see `record_skill_telemetry`) without reaching for the ambient span
+-      # itself.
++      tel_ctx = ToolScope()
++      # Published so the running tool can report telemetry back to this
++      # span (see `record_skill_telemetry`) without reaching for the
++      # ambient span itself.
+       token = context_api.attach(
+           context_api.set_value(_TOOL_EXECUTION_TELEMETRY_KEY, tel_ctx)
+       )
+@@ -634,12 +625,7 @@ async def record_tool_execution(
+               error_type=tel_ctx.error_type,
+           )
+   finally:
+-    _accumulate_invoke_agent_tool_call()
+-    # Workflow-grain metrics are experimental, skip counting if not opted-in.
+-    if tracing._telemetry_config_from_invocation_context(
+-        invocation_context
+-    ).should_emit_experimental_telemetry:
+-      _accumulate_invoke_workflow_tool_call(workflow_scope)
++    _accumulate_tool_call(workflow_scope)
+     try:
+       _metrics.record_tool_execution_duration(
+           tool_name=tool.name,
+@@ -660,11 +646,11 @@ async def record_inference_telemetry(
+     llm_request: LlmRequest,
+     invocation_context: InvocationContext,
+     model_response_event: event_lib.Event,
+-) -> AsyncIterator[TelemetryContext]:
++) -> AsyncIterator[InferenceScope]:
+   """Unified async context manager for consolidated inference metrics."""
+   start_time = time.monotonic()
+   workflow_scope = _workflow_scope()
+-  tel_ctx: TelemetryContext = TelemetryContext()
++  tel_ctx = InferenceScope()
+   try:
+     async with tracing.use_inference_span(
+         llm_request,
+@@ -675,17 +661,16 @@ async def record_inference_telemetry(
+       yield tel_ctx
+   finally:
+     inference_error = sys.exc_info()[1]
+-    _accumulate_invoke_agent_inference_call()
+-    # Skipped when not opted in: the token metrics keyed on it are experimental,
+-    # so a run without the opt-in does no bookkeeping and flushes nothing.
++    _accumulate_inference_call(workflow_scope)
++    # Tokens only: the metrics keyed on them are experimental, so a run without
++    # the opt-in never builds the totals. The counts above accumulate either
++    # way, and each flush gates what it emits.
+     if tracing._telemetry_config_from_invocation_context(
+         invocation_context
+     ).should_emit_experimental_telemetry:
+-      _accumulate_invoke_workflow_inference_call(workflow_scope)
+       usage = _token_usage.TokenUsage.from_llm_responses(tel_ctx.llm_responses)
+       if usage is not None:
+-        _accumulate_invoke_agent_tokens(usage)
+-        _accumulate_invoke_workflow_tokens(usage, workflow_scope)
++        _accumulate_tokens(usage, workflow_scope)
+     agent = invocation_context.agent
+     elapsed_s = _metrics.get_elapsed_s(tel_ctx.span, start_time)
+     try:
+@@ -744,8 +729,7 @@ def _dispatch_skill_telemetry(
+ 
+   match skill_telemetry:
+     case SkillLoadTelemetry():
+-      _accumulate_invoke_agent_skill_load()
+-      _accumulate_invoke_workflow_skill_load(workflow_scope)
++      _accumulate_skill_load(workflow_scope)
+       _trace_skill_load(span, skill_telemetry)
+       if invocation_context.agent is None:
+         return
+diff --git a/src/google/adk/telemetry/_metrics.py b/src/google/adk/telemetry/_metrics.py
+index 9a1b8b3a..645e0039 100644
+--- a/src/google/adk/telemetry/_metrics.py
++++ b/src/google/adk/telemetry/_metrics.py
+@@ -24,7 +24,6 @@ from google.adk.telemetry import _hallucination
+ from google.adk.telemetry import tracing
+ from google.adk.telemetry._token_usage import CACHE_READ_INPUT_TOKENS_MEANING
+ from google.adk.telemetry._token_usage import INPUT_TOKENS_MEANING
+-from google.adk.telemetry._token_usage import InvocationTokenTotals
+ from google.adk.telemetry._token_usage import OUTPUT_TOKENS_MEANING
+ from google.adk.telemetry._token_usage import REASONING_OUTPUT_TOKENS_MEANING
+ from google.adk.telemetry._token_usage import TokenUsage
+@@ -365,7 +364,7 @@ def record_invoke_agent_tool_calls(agent_name: str, count: int) -> None:
+ 
+ def record_invoke_agent_token_usage(
+     agent_name: str,
+-    totals: InvocationTokenTotals,
++    totals: TokenUsage,
+ ) -> None:
+   """Records the token spend accumulated over one agent invocation.
+ 
+@@ -374,17 +373,19 @@ def record_invoke_agent_token_usage(
+     totals: Token counts summed over the invocation's model calls.
+   """
+   attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
+-  _invoke_agent_input_tokens.record(totals.input_tokens, attributes=attrs)
+-  _invoke_agent_output_tokens.record(totals.output_tokens, attributes=attrs)
++  _invoke_agent_input_tokens.record(totals.input_tokens or 0, attributes=attrs)
++  _invoke_agent_output_tokens.record(
++      totals.output_tokens or 0, attributes=attrs
++  )
+   _invoke_agent_total_tokens.record(totals.total_tokens, attributes=attrs)
+   _invoke_agent_cache_read_input_tokens.record(
+-      totals.cache_read_input_tokens, attributes=attrs
++      totals.cache_read_input_tokens or 0, attributes=attrs
+   )
+   _invoke_agent_reasoning_output_tokens.record(
+-      totals.reasoning_output_tokens, attributes=attrs
++      totals.reasoning_output_tokens or 0, attributes=attrs
+   )
+   _invoke_agent_tool_input_tokens.record(
+-      totals.tool_input_tokens, attributes=attrs
++      totals.tool_input_tokens or 0, attributes=attrs
+   )
+ 
+ 
+@@ -420,7 +421,7 @@ def record_invoke_workflow_token_usage(
+     *,
+     root_agent_name: str,
+     workflow_name: str | None,
+-    totals: InvocationTokenTotals,
++    totals: TokenUsage,
+     nested: bool,
+ ) -> None:
+   """Records the token spend of one workflow, across every agent in it.
+@@ -435,17 +436,21 @@ def record_invoke_workflow_token_usage(
+     nested: Whether another workflow enclosed this one.
+   """
+   attrs = _invoke_workflow_attrs(root_agent_name, workflow_name, nested)
+-  _invoke_workflow_input_tokens.record(totals.input_tokens, attributes=attrs)
+-  _invoke_workflow_output_tokens.record(totals.output_tokens, attributes=attrs)
++  _invoke_workflow_input_tokens.record(
++      totals.input_tokens or 0, attributes=attrs
++  )
++  _invoke_workflow_output_tokens.record(
++      totals.output_tokens or 0, attributes=attrs
++  )
+   _invoke_workflow_total_tokens.record(totals.total_tokens, attributes=attrs)
+   _invoke_workflow_cache_read_input_tokens.record(
+-      totals.cache_read_input_tokens, attributes=attrs
++      totals.cache_read_input_tokens or 0, attributes=attrs
+   )
+   _invoke_workflow_reasoning_output_tokens.record(
+-      totals.reasoning_output_tokens, attributes=attrs
++      totals.reasoning_output_tokens or 0, attributes=attrs
+   )
+   _invoke_workflow_tool_input_tokens.record(
+-      totals.tool_input_tokens, attributes=attrs
++      totals.tool_input_tokens or 0, attributes=attrs
+   )
+ 
+ 
+@@ -576,9 +581,9 @@ def record_client_token_usage(
+   # thoughts tokens for "output".
+   # `cached_content_token_count` is omitted as it's already included in prompt tokens.
+   # `total_token_count` is omitted as SemConv expects input/output breakdown.
+-  token_usage = TokenUsage(last_response.usage_metadata)
+-  input_token_count = token_usage.input_token_count or 0
+-  output_token_count = token_usage.output_token_count or 0
++  token_usage = TokenUsage.from_usage_metadata(last_response.usage_metadata)
++  input_token_count = token_usage.input_tokens or 0
++  output_token_count = token_usage.output_tokens or 0
+   response_model = last_response.model_version or llm_request.model
+   base_attrs = {
+       gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+diff --git a/src/google/adk/telemetry/_token_usage.py b/src/google/adk/telemetry/_token_usage.py
+index b33fb594..c2d12340 100644
+--- a/src/google/adk/telemetry/_token_usage.py
++++ b/src/google/adk/telemetry/_token_usage.py
+@@ -72,11 +72,76 @@ TOOL_INPUT_TOKENS_MEANING = (
+ )
+ 
+ 
++def _merge(current: int | None, incoming: int | None) -> int | None:
++  """Sums two counts, staying None for a bucket neither side reported."""
++  if current is None:
++    return incoming
++  if incoming is None:
++    return current
++  return current + incoming
++
++
+ @dataclasses.dataclass
+ class TokenUsage:
+-  """Centralized representation and processing of GenAI token usage metadata."""
++  """GenAI token usage, either one model call's or a sum over several.
++
++  A bucket is None when nothing reported it, which is not the same as a
++  reported zero: `to_attributes` omits the former and emits the latter. `add`
++  preserves that, so a sum reports only the buckets something reported.
++
++  `cache_read_input_tokens` and `tool_input_tokens` are subsets of
++  `input_tokens`; `reasoning_output_tokens` is a subset of `output_tokens`.
++  `cache_creation_input_tokens` and `system_instruction_tokens` reach spans
++  only; no metric reads them.
++  """
+ 
+-  usage_metadata: types.GenerateContentResponseUsageMetadata | None
++  input_tokens: int | None = None
++  output_tokens: int | None = None
++  cache_read_input_tokens: int | None = None
++  reasoning_output_tokens: int | None = None
++  tool_input_tokens: int | None = None
++  cache_creation_input_tokens: int | None = None
++  system_instruction_tokens: int | None = None
++
++  @classmethod
++  def from_usage_metadata(
++      cls, usage_metadata: types.GenerateContentResponseUsageMetadata | None
++  ) -> TokenUsage:
++    """Reads one model call's buckets out of its reported usage metadata."""
++    if usage_metadata is None:
++      return cls()
++
++    # OTel semconv for `gen_ai.client.token.usage` states that token counts
++    # should be categorized under `gen_ai.token.type` as either "input" or
++    # "output". We aggregate prompt and tool use tokens for "input", and
++    # candidates and thoughts tokens for "output":
++    # https://github.com/open-telemetry/semantic-conventions/blob/v1.41.0/docs/registry/attributes/gen-ai.md
++    prompt_tokens = usage_metadata.prompt_token_count
++    tool_tokens = usage_metadata.tool_use_prompt_token_count
++    candidates_tokens = usage_metadata.candidates_token_count
++    thoughts_tokens = usage_metadata.thoughts_token_count
++    return cls(
++        input_tokens=(
++            None
++            if prompt_tokens is None and tool_tokens is None
++            else (prompt_tokens or 0) + (tool_tokens or 0)
++        ),
++        output_tokens=(
++            None
++            if candidates_tokens is None and thoughts_tokens is None
++            else (candidates_tokens or 0) + (thoughts_tokens or 0)
++        ),
++        cache_read_input_tokens=usage_metadata.cached_content_token_count,
++        reasoning_output_tokens=thoughts_tokens,
++        tool_input_tokens=tool_tokens,
++        # Absent from Gemini's type; the Anthropic paths set them by hand.
++        cache_creation_input_tokens=getattr(
++            usage_metadata, 'cache_creation_input_tokens', None
++        ),
++        system_instruction_tokens=getattr(
++            usage_metadata, 'system_instruction_tokens', None
++        ),
++    )
+ 
+   @classmethod
+   def from_llm_responses(
+@@ -99,121 +164,56 @@ class TokenUsage:
+     ]
+     if not reported:
+       return None
+-    usage = cls(reported[-1])
+-    if usage.input_token_count is None and usage.output_token_count is None:
++    usage = cls.from_usage_metadata(reported[-1])
++    if usage.input_tokens is None and usage.output_tokens is None:
+       return None
+     return usage
+ 
+   @property
+-  def input_token_count(self) -> int | None:
+-    if self.usage_metadata is None:
+-      return None
+-    # OTel semconv for `gen_ai.client.token.usage` states that token counts should
+-    # be categorized under `gen_ai.token.type` as either "input" or "output".
+-    # We aggregate prompt and tool use tokens for "input".
+-    prompt_tokens = self.usage_metadata.prompt_token_count
+-    tool_tokens = self.usage_metadata.tool_use_prompt_token_count
+-    if prompt_tokens is None and tool_tokens is None:
+-      return None
+-    return (prompt_tokens or 0) + (tool_tokens or 0)
+-
+-  @property
+-  def output_token_count(self) -> int | None:
+-    if self.usage_metadata is None:
+-      return None
+-    # According to OpenTelemetry Semantic Conventions:
+-    # https://github.com/open-telemetry/semantic-conventions/blob/v1.41.0/docs/registry/attributes/gen-ai.md
+-    # gen_ai.usage.reasoning.output_tokens (thoughts_token_count) SHOULD be included in gen_ai.usage.output_tokens.
+-    candidates_tokens = self.usage_metadata.candidates_token_count
+-    thoughts_tokens = self.usage_metadata.thoughts_token_count
+-    if candidates_tokens is None and thoughts_tokens is None:
+-      return None
+-    return (candidates_tokens or 0) + (thoughts_tokens or 0)
+-
+-  @property
+-  def cache_read_input_token_count(self) -> int | None:
+-    """Subset of `input_token_count`; see `CACHE_READ_INPUT_TOKENS_MEANING`."""
+-    if self.usage_metadata is None:
+-      return None
+-    return self.usage_metadata.cached_content_token_count
++  def total_tokens(self) -> int:
++    """Derived, so it always agrees with the two directions it sums.
+ 
+-  @property
+-  def tool_input_token_count(self) -> int | None:
+-    """Subset of `input_token_count`; see `TOOL_INPUT_TOKENS_MEANING`."""
+-    if self.usage_metadata is None:
+-      return None
+-    return self.usage_metadata.tool_use_prompt_token_count
++    The model's own reported total is deliberately not used.
++    """
++    return (self.input_tokens or 0) + (self.output_tokens or 0)
+ 
+-  @property
+-  def reasoning_output_token_count(self) -> int | None:
+-    """Subset of `output_token_count`; see `REASONING_OUTPUT_TOKENS_MEANING`."""
+-    if self.usage_metadata is None:
+-      return None
+-    return self.usage_metadata.thoughts_token_count
++  def add(self, usage: TokenUsage) -> None:
++    """Folds another call's usage into these totals, bucket by bucket."""
++    self.input_tokens = _merge(self.input_tokens, usage.input_tokens)
++    self.output_tokens = _merge(self.output_tokens, usage.output_tokens)
++    self.cache_read_input_tokens = _merge(
++        self.cache_read_input_tokens, usage.cache_read_input_tokens
++    )
++    self.reasoning_output_tokens = _merge(
++        self.reasoning_output_tokens, usage.reasoning_output_tokens
++    )
++    self.tool_input_tokens = _merge(
++        self.tool_input_tokens, usage.tool_input_tokens
++    )
++    self.cache_creation_input_tokens = _merge(
++        self.cache_creation_input_tokens, usage.cache_creation_input_tokens
++    )
++    self.system_instruction_tokens = _merge(
++        self.system_instruction_tokens, usage.system_instruction_tokens
++    )
+ 
+   def to_attributes(self) -> dict[str, AttributeValue]:
+     """Returns a dictionary of OpenTelemetry token usage attributes."""
+     attrs: dict[str, AttributeValue] = {}
+-    if self.input_token_count is not None:
+-      attrs[GEN_AI_USAGE_INPUT_TOKENS] = self.input_token_count
+-    if self.output_token_count is not None:
+-      attrs[GEN_AI_USAGE_OUTPUT_TOKENS] = self.output_token_count
+-
+-    if self.usage_metadata is not None:
+-      cached_tokens = self.usage_metadata.cached_content_token_count
+-      if cached_tokens is not None:
+-        attrs[GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] = cached_tokens
+-
+-      cache_creation_tokens = getattr(
+-          self.usage_metadata, 'cache_creation_input_tokens', None
++    if self.input_tokens is not None:
++      attrs[GEN_AI_USAGE_INPUT_TOKENS] = self.input_tokens
++    if self.output_tokens is not None:
++      attrs[GEN_AI_USAGE_OUTPUT_TOKENS] = self.output_tokens
++    if self.cache_read_input_tokens is not None:
++      attrs[GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS] = self.cache_read_input_tokens
++    if self.cache_creation_input_tokens is not None:
++      attrs[GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS] = (
++          self.cache_creation_input_tokens
+       )
+-      if cache_creation_tokens is not None:
+-        attrs[GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS] = cache_creation_tokens
+-
+-      thoughts_tokens = self.usage_metadata.thoughts_token_count
+-      if thoughts_tokens is not None:
+-        attrs[GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] = thoughts_tokens
+-
+-      system_instruction_tokens = getattr(
+-          self.usage_metadata, 'system_instruction_tokens', None
++    if self.reasoning_output_tokens is not None:
++      attrs[GEN_AI_USAGE_REASONING_OUTPUT_TOKENS] = self.reasoning_output_tokens
++    if self.system_instruction_tokens is not None:
++      attrs['gen_ai.usage.experimental.system_instruction_tokens'] = (
++          self.system_instruction_tokens
+       )
+-      if system_instruction_tokens is not None:
+-        attrs['gen_ai.usage.experimental.system_instruction_tokens'] = (
+-            system_instruction_tokens
+-        )
+-
+     return attrs
+-
+-
+-@dataclasses.dataclass
+-class InvocationTokenTotals:
+-  """Token usage summed over the model calls of one accumulation scope.
+-
+-  An `invoke_agent` span counts the calls that agent made itself. An
+-  `invoke_workflow` scope counts every call made inside it, across agents.
+-
+-  `cache_read_input_tokens` and `tool_input_tokens` are subsets of
+-  `input_tokens`; `reasoning_output_tokens` is a subset of `output_tokens`.
+-  """
+-
+-  input_tokens: int = 0
+-  output_tokens: int = 0
+-  cache_read_input_tokens: int = 0
+-  reasoning_output_tokens: int = 0
+-  tool_input_tokens: int = 0
+-
+-  @property
+-  def total_tokens(self) -> int:
+-    """Derived, so it always agrees with the two directions it sums.
+-
+-    The model's own reported total is deliberately not used.
+-    """
+-    return self.input_tokens + self.output_tokens
+-
+-  def add(self, usage: TokenUsage) -> None:
+-    """Folds one model call's usage into the running invocation totals."""
+-    self.input_tokens += usage.input_token_count or 0
+-    self.output_tokens += usage.output_token_count or 0
+-    self.cache_read_input_tokens += usage.cache_read_input_token_count or 0
+-    self.reasoning_output_tokens += usage.reasoning_output_token_count or 0
+-    self.tool_input_tokens += usage.tool_input_token_count or 0
+diff --git a/src/google/adk/telemetry/tracing.py b/src/google/adk/telemetry/tracing.py
+index df718bbd..41c92906 100644
+--- a/src/google/adk/telemetry/tracing.py
++++ b/src/google/adk/telemetry/tracing.py
+@@ -560,7 +560,9 @@ def _set_usage_metadata_attributes(
+   """Records usage metadata attributes on the given span."""
+   if usage_metadata is None:
+     return
+-  span.set_attributes(TokenUsage(usage_metadata).to_attributes())
++  span.set_attributes(
++      TokenUsage.from_usage_metadata(usage_metadata).to_attributes()
++  )
+ 
+ 
+ def _set_context_cache_attributes(
+diff --git a/tests/unittests/models/test_anthropic_llm.py b/tests/unittests/models/test_anthropic_llm.py
+index 37dbfb12..f480e54d 100644
+--- a/tests/unittests/models/test_anthropic_llm.py
++++ b/tests/unittests/models/test_anthropic_llm.py
+@@ -2077,8 +2077,8 @@ def test_message_to_generate_content_response_thinking_tokens_not_double_counted
+   # total nor the downstream output aggregation may count those 60 twice.
+   assert usage_metadata.thoughts_token_count == 60
+   assert usage_metadata.total_token_count == 110
+-  assert TokenUsage(usage_metadata).output_token_count == 100
+-  assert TokenUsage(usage_metadata).input_token_count == 10
++  assert TokenUsage.from_usage_metadata(usage_metadata).output_tokens == 100
++  assert TokenUsage.from_usage_metadata(usage_metadata).input_tokens == 10
+ 
+ 
+ def test_message_to_generate_content_response_prompt_count_includes_cache_tokens():
+diff --git a/tests/unittests/telemetry/test_instrumentation.py b/tests/unittests/telemetry/test_instrumentation.py
+index 4983bb37..be7f9eef 100644
+--- a/tests/unittests/telemetry/test_instrumentation.py
++++ b/tests/unittests/telemetry/test_instrumentation.py
+@@ -255,6 +255,7 @@ def test_record_skill_script_execution_outside_tool_execution_is_a_noop():
+ _TELEMETRY_ENV_VARS = (
+     "ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN",
+     "ADK_TELEMETRY_IGNORE_RUN_CONFIG",
++    "ADK_EXPERIMENTAL_TELEMETRY",
+     "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS",
+     "OTEL_SEMCONV_STABILITY_OPT_IN",
+     "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT",
+@@ -442,10 +443,9 @@ async def test_record_agent_invocation_flushes_inference_and_tool_counts(
+   agent = _agent()
+   ctx = await _invocation_context(agent)
+ 
+-  async with _instrumentation.record_agent_invocation(ctx, agent) as tel_ctx:
+-    tel_ctx.increment_inference_calls()
+-    tel_ctx.increment_inference_calls()
+-    tel_ctx.increment_tool_calls()
++  async with _instrumentation.record_agent_invocation(ctx, agent) as scope:
++    scope.inference_call_count += 2
++    scope.tool_call_count += 1
+ 
+   assert telemetry.points("gen_ai.invoke_agent.inference_calls") == [
+       ({"gen_ai.agent.name": "root_agent"}, 2)
+@@ -464,8 +464,8 @@ async def test_record_agent_invocation_flushes_counts_even_when_body_fails(
+   ctx = await _invocation_context(agent)
+ 
+   with pytest.raises(ValueError):
+-    async with _instrumentation.record_agent_invocation(ctx, agent) as tel_ctx:
+-      tel_ctx.increment_tool_calls()
++    async with _instrumentation.record_agent_invocation(ctx, agent) as scope:
++      scope.tool_call_count += 1
+       raise ValueError("agent blew up")
+ 
+   assert telemetry.points("gen_ai.invoke_agent.tool_calls") == [
+@@ -473,6 +473,43 @@ async def test_record_agent_invocation_flushes_counts_even_when_body_fails(
+   ]
+ 
+ 
++@pytest.mark.asyncio
++async def test_record_agent_invocation_without_the_opt_in_emits_no_tokens(
++    telemetry: _Telemetry,
++):
++  """A run that never opted in sees no token metrics, not even a zero one."""
++  agent = _agent()
++  ctx = await _invocation_context(agent)
++
++  async with _instrumentation.record_agent_invocation(ctx, agent):
++    pass
++
++  assert not telemetry.points("adk.experimental.invoke_agent.total_tokens")
++  # The call counts are stable, so they report regardless.
++  assert telemetry.points("gen_ai.invoke_agent.inference_calls") == [
++      ({"gen_ai.agent.name": "root_agent"}, 0)
++  ]
++
++
++@pytest.mark.asyncio
++async def test_record_agent_invocation_that_reported_no_usage_emits_no_tokens(
++    telemetry: _Telemetry, monkeypatch: pytest.MonkeyPatch
++):
++  """An opted-in invocation no model reported usage for emits no token metrics.
++
++  Nothing reported and a reported zero are different answers, and the totals
++  sit at zero for both, so the flush goes by whether usage ever arrived.
++  """
++  monkeypatch.setenv("ADK_EXPERIMENTAL_TELEMETRY", "true")
++  agent = _agent()
++  ctx = await _invocation_context(agent)
++
++  async with _instrumentation.record_agent_invocation(ctx, agent):
++    pass
++
++  assert not telemetry.points("adk.experimental.invoke_agent.total_tokens")
++
++
+ @pytest.mark.asyncio
+ async def test_record_agent_invocation_counts_a_nested_tool_execution(
+     telemetry: _Telemetry,
+@@ -513,6 +550,36 @@ async def test_record_tool_execution_outside_an_agent_span_counts_nothing(
+   assert telemetry.points("gen_ai.invoke_agent.tool_calls") == []
+ 
+ 
++@pytest.mark.asyncio
++async def test_record_agent_invocation_reads_nothing_off_the_context(
++    telemetry: _Telemetry,
++):
++  """An invocation reads only what the span needs off the context.
++
++  Callers drive agents with their own lightweight context objects, and this
++  runs on every invocation, including ones that call no tool and no model. A
++  new read here, `run_config` say, would take down the run that telemetry only
++  observes.
++  """
++  agent = _agent()
++
++  class _Session:
++    id = "session-id"
++
++  class _StandInContext:
++    """What a caller's hand-rolled context looks like: a session, no more."""
++
++    session = _Session()
++
++  async with _instrumentation.record_agent_invocation(_StandInContext(), agent):
++    pass
++
++  assert telemetry.only_span().name == "invoke_agent root_agent"
++  assert telemetry.points("gen_ai.invoke_agent.inference_calls") == [
++      ({"gen_ai.agent.name": "root_agent"}, 0)
++  ]
++
++
+ # --- record_tool_execution -------------------------------------------------
+ 
+ 
+@@ -1242,7 +1309,7 @@ async def test_invoke_workflow_skill_loads_is_not_recorded_without_the_opt_in(
+   assert telemetry.points(_INVOKE_WORKFLOW_SKILL_LOADS) == []
+ 
+ 
+-# --- record_inference_telemetry + TelemetryContext.record_llm_response ------
++# --- record_inference_telemetry + record_llm_response ----------------------
+ 
+ 
+ def _llm_response(**overrides) -> LlmResponse:
+@@ -1399,7 +1466,7 @@ async def test_record_llm_response_keeps_every_response_in_arrival_order(
+   """
+   agent = _agent()
+   ctx = await _invocation_context(agent)
+-  tel_ctx = _instrumentation.TelemetryContext()
++  tel_ctx = _instrumentation.InferenceScope()
+   first = _llm_response(partial=True, finish_reason=None)
+   second = _llm_response()
+ 
+@@ -1421,7 +1488,7 @@ async def test_record_llm_response_traces_the_result_onto_the_carried_span(
+   """
+   agent = _agent()
+   ctx = await _invocation_context(agent)
+-  tel_ctx = _instrumentation.TelemetryContext()
++  tel_ctx = _instrumentation.InferenceScope()
+ 
+   with tracing.tracer.start_as_current_span("test_span") as span:
+     tel_ctx.span = span
+diff --git a/tests/unittests/telemetry/test_metrics.py b/tests/unittests/telemetry/test_metrics.py
+index 1480ed47..cfc14897 100644
+--- a/tests/unittests/telemetry/test_metrics.py
++++ b/tests/unittests/telemetry/test_metrics.py
+@@ -503,13 +503,13 @@ def test_record_invoke_agent_token_usage(mock_meter_setup):
+   """Each token bucket is recorded once, keyed by agent, zeros included."""
+   # Recording genuine zeros is what keeps "what share of invocations read
+   # nothing from cache" answerable. An invocation that called no model is kept
+-  # out by its caller, which never builds an `InvocationTokenTotals` at all.
++  # out by its caller, which never builds a `TokenUsage` at all.
+   input_tokens = 1000
+   output_tokens = 200
+   cache_read_input_tokens = 750
+   _metrics.record_invoke_agent_token_usage(
+       "sub_agent",
+-      _token_usage.InvocationTokenTotals(
++      _token_usage.TokenUsage(
+           input_tokens=input_tokens,
+           output_tokens=output_tokens,
+           cache_read_input_tokens=cache_read_input_tokens,
+@@ -548,7 +548,7 @@ def test_record_invoke_workflow_token_usage(mock_meter_setup):
+   _metrics.record_invoke_workflow_token_usage(
+       root_agent_name="root_agent",
+       workflow_name="specialist",
+-      totals=_token_usage.InvocationTokenTotals(
++      totals=_token_usage.TokenUsage(
+           input_tokens=input_tokens,
+           output_tokens=output_tokens,
+           cache_read_input_tokens=cache_read_input_tokens,
+@@ -585,9 +585,7 @@ def test_record_invoke_workflow_token_usage_omits_unset_workflow_name(
+   _metrics.record_invoke_workflow_token_usage(
+       root_agent_name="root_agent",
+       workflow_name=None,
+-      totals=_token_usage.InvocationTokenTotals(
+-          input_tokens=10, output_tokens=5
+-      ),
++      totals=_token_usage.TokenUsage(input_tokens=10, output_tokens=5),
+       nested=False,
+   )
+ 
+diff --git a/tests/unittests/telemetry/test_token_usage.py b/tests/unittests/telemetry/test_token_usage.py
+index f7470d88..415fc032 100644
+--- a/tests/unittests/telemetry/test_token_usage.py
++++ b/tests/unittests/telemetry/test_token_usage.py
+@@ -42,8 +42,8 @@ def test_from_llm_responses_keeps_usage_a_trailing_response_omits():
+   token_usage = _token_usage.TokenUsage.from_llm_responses([reported, trailing])
+ 
+   assert token_usage is not None
+-  assert token_usage.input_token_count == 10
+-  assert token_usage.output_token_count == 4
++  assert token_usage.input_tokens == 10
++  assert token_usage.output_tokens == 4
+ 
+ 
+ def test_from_llm_responses_takes_the_newest_report():
+@@ -62,7 +62,7 @@ def test_from_llm_responses_takes_the_newest_report():
+   token_usage = _token_usage.TokenUsage.from_llm_responses([first, newest])
+ 
+   assert token_usage is not None
+-  assert token_usage.output_token_count == 4
++  assert token_usage.output_tokens == 4
+ 
+ 
+ def test_from_llm_responses_without_any_report():
+@@ -82,124 +82,124 @@ def test_from_llm_responses_report_counting_no_tokens():
+   assert _token_usage.TokenUsage.from_llm_responses([countless]) is None
+ 
+ 
+-def test_input_token_count_all_present(
++def test_input_tokens_all_present(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests input_token_count when all components are present."""
++  """Tests input_tokens when all components are present."""
+   usage_metadata.prompt_token_count = 10
+   usage_metadata.tool_use_prompt_token_count = 5
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.input_token_count == 15
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.input_tokens == 15
+ 
+ 
+-def test_input_token_count_only_prompt(
++def test_input_tokens_only_prompt(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests input_token_count when only prompt_token_count is present."""
++  """Tests input_tokens when only prompt_token_count is present."""
+   usage_metadata.prompt_token_count = 10
+   usage_metadata.tool_use_prompt_token_count = None
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.input_token_count == 10
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.input_tokens == 10
+ 
+ 
+-def test_input_token_count_only_tool(
++def test_input_tokens_only_tool(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests input_token_count when only tool_use_prompt_token_count is present."""
++  """Tests input_tokens when only tool_use_prompt_token_count is present."""
+   usage_metadata.prompt_token_count = None
+   usage_metadata.tool_use_prompt_token_count = 5
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.input_token_count == 5
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.input_tokens == 5
+ 
+ 
+-def test_input_token_count_none(
++def test_input_tokens_none(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests input_token_count when all components are None."""
++  """Tests input_tokens when all components are None."""
+   usage_metadata.prompt_token_count = None
+   usage_metadata.tool_use_prompt_token_count = None
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.input_token_count is None
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.input_tokens is None
+ 
+ 
+-def test_input_token_count_zero(
++def test_input_tokens_zero(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests input_token_count when all components are zero."""
++  """Tests input_tokens when all components are zero."""
+   usage_metadata.prompt_token_count = 0
+   usage_metadata.tool_use_prompt_token_count = 0
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.input_token_count == 0
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.input_tokens == 0
+ 
+ 
+-def test_input_token_count_metadata_none():
+-  """Tests input_token_count when usage_metadata is None."""
+-  token_usage = _token_usage.TokenUsage(None)
+-  assert token_usage.input_token_count is None
++def test_input_tokens_metadata_none():
++  """Tests input_tokens when usage_metadata is None."""
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(None)
++  assert token_usage.input_tokens is None
+ 
+ 
+-def test_input_token_count_missing_tool_use_attr():
+-  """Tests input_token_count when tool_use_prompt_token_count is missing."""
+-  token_usage = _token_usage.TokenUsage(
++def test_input_tokens_missing_tool_use_attr():
++  """Tests input_tokens when tool_use_prompt_token_count is missing."""
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(
+       types.GenerateContentResponseUsageMetadata(prompt_token_count=10)
+   )
+-  assert token_usage.input_token_count == 10
++  assert token_usage.input_tokens == 10
+ 
+ 
+-def test_output_token_count_all_present(
++def test_output_tokens_all_present(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests output_token_count when all components are present."""
++  """Tests output_tokens when all components are present."""
+   usage_metadata.candidates_token_count = 20
+   usage_metadata.thoughts_token_count = 8
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.output_token_count == 28
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.output_tokens == 28
+ 
+ 
+-def test_output_token_count_only_candidates(
++def test_output_tokens_only_candidates(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests output_token_count when only candidates_token_count is present."""
++  """Tests output_tokens when only candidates_token_count is present."""
+   usage_metadata.candidates_token_count = 20
+   usage_metadata.thoughts_token_count = None
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.output_token_count == 20
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.output_tokens == 20
+ 
+ 
+-def test_output_token_count_only_thoughts(
++def test_output_tokens_only_thoughts(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests output_token_count when only thoughts_token_count is present."""
++  """Tests output_tokens when only thoughts_token_count is present."""
+   usage_metadata.candidates_token_count = None
+   usage_metadata.thoughts_token_count = 8
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.output_token_count == 8
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.output_tokens == 8
+ 
+ 
+-def test_output_token_count_none(
++def test_output_tokens_none(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests output_token_count when all components are None."""
++  """Tests output_tokens when all components are None."""
+   usage_metadata.candidates_token_count = None
+   usage_metadata.thoughts_token_count = None
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.output_token_count is None
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.output_tokens is None
+ 
+ 
+-def test_output_token_count_zero(
++def test_output_tokens_zero(
+     usage_metadata: types.GenerateContentResponseUsageMetadata,
+ ):
+-  """Tests output_token_count when all components are zero."""
++  """Tests output_tokens when all components are zero."""
+   usage_metadata.candidates_token_count = 0
+   usage_metadata.thoughts_token_count = 0
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.output_token_count == 0
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.output_tokens == 0
+ 
+ 
+-def test_output_token_count_metadata_none():
+-  """Tests output_token_count when usage_metadata is None."""
+-  token_usage = _token_usage.TokenUsage(None)
+-  assert token_usage.output_token_count is None
++def test_output_tokens_metadata_none():
++  """Tests output_tokens when usage_metadata is None."""
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(None)
++  assert token_usage.output_tokens is None
+ 
+ 
+ def test_to_attributes_full(
+@@ -212,7 +212,7 @@ def test_to_attributes_full(
+   usage_metadata.thoughts_token_count = 8
+   usage_metadata.cached_content_token_count = 100
+ 
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
+   attrs = token_usage.to_attributes()
+   assert attrs[_token_usage.GEN_AI_USAGE_INPUT_TOKENS] == 15
+   assert attrs[_token_usage.GEN_AI_USAGE_OUTPUT_TOKENS] == 28
+@@ -230,7 +230,7 @@ def test_to_attributes_partial(
+   usage_metadata.thoughts_token_count = None
+   usage_metadata.cached_content_token_count = None
+ 
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
+   attrs = token_usage.to_attributes()
+   assert attrs[_token_usage.GEN_AI_USAGE_INPUT_TOKENS] == 10
+   assert _token_usage.GEN_AI_USAGE_OUTPUT_TOKENS not in attrs
+@@ -240,7 +240,7 @@ def test_to_attributes_partial(
+ 
+ def test_to_attributes_metadata_none():
+   """Tests to_attributes when usage_metadata is None."""
+-  token_usage = _token_usage.TokenUsage(None)
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(None)
+   assert token_usage.to_attributes() == {}
+ 
+ 
+@@ -254,7 +254,7 @@ def test_to_attributes_with_zeros(
+   usage_metadata.thoughts_token_count = 0
+   usage_metadata.cached_content_token_count = 0
+ 
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
+   attrs = token_usage.to_attributes()
+   assert attrs[_token_usage.GEN_AI_USAGE_INPUT_TOKENS] == 0
+   assert attrs[_token_usage.GEN_AI_USAGE_OUTPUT_TOKENS] == 0
+@@ -264,7 +264,7 @@ def test_to_attributes_with_zeros(
+ 
+ def test_to_attributes_missing_optional_attrs():
+   """Tests to_attributes when optional attributes are missing from metadata object."""
+-  token_usage = _token_usage.TokenUsage(
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(
+       types.GenerateContentResponseUsageMetadata(
+           prompt_token_count=10, candidates_token_count=20
+       )
+@@ -281,7 +281,7 @@ def test_to_attributes_cache_creation(
+   usage_metadata.prompt_token_count = 10
+   object.__setattr__(usage_metadata, "cache_creation_input_tokens", 50)
+ 
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
+   attrs = token_usage.to_attributes()
+   assert attrs[_token_usage.GEN_AI_USAGE_INPUT_TOKENS] == 10
+   assert attrs[_token_usage.GEN_AI_USAGE_CACHE_CREATION_INPUT_TOKENS] == 50
+@@ -297,15 +297,15 @@ def test_subset_bucket_accessors(
+   usage_metadata.thoughts_token_count = 15
+   usage_metadata.cached_content_token_count = 60
+ 
+-  token_usage = _token_usage.TokenUsage(usage_metadata)
+-  assert token_usage.cache_read_input_token_count == 60
+-  assert token_usage.tool_input_token_count == 20
+-  assert token_usage.reasoning_output_token_count == 15
++  token_usage = _token_usage.TokenUsage.from_usage_metadata(usage_metadata)
++  assert token_usage.cache_read_input_tokens == 60
++  assert token_usage.tool_input_tokens == 20
++  assert token_usage.reasoning_output_tokens == 15
+ 
+-  empty = _token_usage.TokenUsage(None)
+-  assert empty.cache_read_input_token_count is None
+-  assert empty.tool_input_token_count is None
+-  assert empty.reasoning_output_token_count is None
++  empty = _token_usage.TokenUsage.from_usage_metadata(None)
++  assert empty.cache_read_input_tokens is None
++  assert empty.tool_input_tokens is None
++  assert empty.reasoning_output_tokens is None
+ 
+ 
+ def test_invocation_totals_sum_every_bucket_across_calls():
+@@ -317,10 +317,10 @@ def test_invocation_totals_sum_every_bucket_across_calls():
+   thoughts_tokens = 15
+   cached_content_tokens = 60
+ 
+-  totals = _token_usage.InvocationTokenTotals()
++  totals = _token_usage.TokenUsage()
+   for _ in range(calls):
+     totals.add(
+-        _token_usage.TokenUsage(
++        _token_usage.TokenUsage.from_usage_metadata(
+             types.GenerateContentResponseUsageMetadata(
+                 prompt_token_count=prompt_tokens,
+                 tool_use_prompt_token_count=tool_use_prompt_tokens,
+@@ -341,3 +341,49 @@ def test_invocation_totals_sum_every_bucket_across_calls():
+   assert totals.reasoning_output_tokens == calls * thoughts_tokens
+   assert totals.tool_input_tokens == calls * tool_use_prompt_tokens
+   assert totals.total_tokens == want_input + want_output
++
++
++def test_add_keeps_a_bucket_none_until_something_reports_it():
++  """A bucket no call reported stays None; a reported zero does not."""
++  totals = _token_usage.TokenUsage()
++  totals.add(
++      _token_usage.TokenUsage.from_usage_metadata(
++          types.GenerateContentResponseUsageMetadata(
++              prompt_token_count=10,
++              candidates_token_count=4,
++              cached_content_token_count=0,
++          )
++      )
++  )
++
++  assert totals.cache_read_input_tokens == 0
++  assert totals.reasoning_output_tokens is None
++  assert totals.to_attributes() == {
++      _token_usage.GEN_AI_USAGE_INPUT_TOKENS: 10,
++      _token_usage.GEN_AI_USAGE_OUTPUT_TOKENS: 4,
++      _token_usage.GEN_AI_USAGE_CACHE_READ_INPUT_TOKENS: 0,
++  }
++
++
++def test_add_starts_a_bucket_the_first_report_brings():
++  """A later call reporting a bucket earlier ones omitted starts it there."""
++  totals = _token_usage.TokenUsage(input_tokens=10)
++  totals.add(_token_usage.TokenUsage(input_tokens=5, tool_input_tokens=5))
++
++  assert totals.input_tokens == 15
++  assert totals.tool_input_tokens == 5
++
++
++def test_add_sums_the_span_only_buckets():
++  """cache_creation and system_instruction accumulate like the rest."""
++  totals = _token_usage.TokenUsage(
++      cache_creation_input_tokens=30, system_instruction_tokens=5
++  )
++  totals.add(
++      _token_usage.TokenUsage(
++          cache_creation_input_tokens=20, system_instruction_tokens=5
++      )
++  )
++
++  assert totals.cache_creation_input_tokens == 50
++  assert totals.system_instruction_tokens == 10

@@ -1,0 +1,196 @@
+diff --git a/.agents/skills/adk-architecture/references/interface-workflow.md b/.agents/skills/adk-architecture/references/interface-workflow.md
+index edf71a07..3a5e9960 100644
+--- a/.agents/skills/adk-architecture/references/interface-workflow.md
++++ b/.agents/skills/adk-architecture/references/interface-workflow.md
+@@ -156,15 +156,15 @@ Within a single step (`_execute_step`), when replay is enabled:
+   `_run_node_internal(..., is_fresh=True)` (`NodeRunner`).
+ - If `node_path` is in `_state.runs`, `_check_existing_run` awaits any in-flight
+   concurrent `run.task`, or calls `check_interception(node=curr_node,
+-  recovered=run.recovered_state, current_run=None if run.is_static else run)`:
++  recovered=run.recovered_state, current_run=run)`:
+ 
+-1. **Same-turn dedup / waiting (`current_run` present, dynamic nodes only)** —
++1. **Same-turn dedup / waiting (`current_run` present and `not current_run.is_static`)** —
+    if `current_run.state.status == COMPLETED`, returns `should_run=False` with
+    `current_run.output` and `current_run.transfer_to_agent`. If `WAITING` with
+    `interrupts`, returns `should_run=False` with those `interrupts`. (Every
+    static dispatch gets a fresh `run_id`, so loop edges never reuse a
+-   `node_path`; static nodes pass `current_run=None` so no-outcome static nodes
+-   fast-forward in step 7 via `should_run = (current_run is not None)`.)
++   `node_path`; static runs have `is_static=True` so no-outcome static nodes
++   fast-forward in step 7 via `should_run = (current_run is not None and not current_run.is_static)`.)
+ 
+ 2. **Nested `Workflow` (`isinstance(node, Workflow)`)** — before checking
+    completion or interrupts, `check_interception` immediately returns
+@@ -203,10 +203,10 @@ Within a single step (`_execute_step`), when replay is enabled:
+ 7. **No output, route, or interrupts in recovered events** —
+    - If `node.wait_for_output` or `node.rerun_on_resume`: returns
+      `should_run=True` with `resume_inputs=recovered.resolved_responses`.
+-   - Otherwise: returns `should_run = (current_run is not None)` (static nodes
+-     that completed with `None` output fast-forward with `should_run=False`,
+-     while dynamic nodes with no recorded outcome re-execute with
+-     `should_run=True`).
++   - Otherwise: returns `should_run = (current_run is not None and not current_run.is_static)`
++     (static nodes that completed with `None` output fast-forward with
++     `should_run=False`, while dynamic nodes with no recorded outcome
++     re-execute with `should_run=True`).
+ 
+ ### Interrupt propagation
+ 
+@@ -369,7 +369,7 @@ stages:
+      `DynamicNodeRun(state=NodeState(run_id=run_id), recovered_state=recovered, is_static=True)`.
+    - `_start_node_task` then dispatches `ctx._run_node_internal` to
+      `DynamicNodeScheduler._check_existing_run`, which runs
+-     `check_interception(node=curr_node, recovered=run.recovered_state, current_run=None)`:
++     `check_interception(node=curr_node, recovered=run.recovered_state, current_run=run)`:
+      - **Nested `Workflow`**: `check_interception` always returns
+        `should_run=True` (with `resume_inputs=recovered.resolved_responses`),
+        so a child `Workflow` never fast-forwards at the parent level and instead
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index 25a868be..78be3ccb 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -439,7 +439,7 @@ class DynamicNodeScheduler:
+     result = check_interception(
+         node=curr_node,
+         recovered=run.recovered_state,
+-        current_run=None if run.is_static else run,
++        current_run=run,
+     )
+ 
+     if not result.should_run:
+diff --git a/src/google/adk/workflow/_workflow.py b/src/google/adk/workflow/_workflow.py
+index e1721fdd..aea1ace1 100644
+--- a/src/google/adk/workflow/_workflow.py
++++ b/src/google/adk/workflow/_workflow.py
+@@ -559,13 +559,6 @@ class Workflow(BaseNode):
+       del loop_state.trigger_buffer[node_name]
+     return trigger
+ 
+-  @staticmethod
+-  def _next_run_id(
+-      loop_state: _LoopState, node_name: str, parent_path: str = ""
+-  ) -> str:
+-    """Increment and return the next sequential run_id for a node."""
+-    return loop_state.next_run_id(node_name, parent_path=parent_path)
+-
+   @staticmethod
+   def _compute_isolation_scope_for_node(
+       node: BaseNode,
+@@ -637,8 +630,8 @@ class Workflow(BaseNode):
+     # Reuse run_id on resume; assign a new sequential id for fresh runs.
+     run_id = node_state.run_id
+     if not run_id:
+-      run_id = self._next_run_id(
+-          loop_state, node_name, parent_path=ctx.node_path or ""
++      run_id = loop_state.next_run_id(
++          node_name, parent_path=ctx.node_path or ""
+       )
+     node_state.run_id = run_id
+ 
+diff --git a/src/google/adk/workflow/utils/_replay_interceptor.py b/src/google/adk/workflow/utils/_replay_interceptor.py
+index a457997d..9525618e 100644
+--- a/src/google/adk/workflow/utils/_replay_interceptor.py
++++ b/src/google/adk/workflow/utils/_replay_interceptor.py
+@@ -66,7 +66,7 @@ def check_interception(
+   # Case 1: Same-turn completed or waiting interception (dynamic nodes only).
+   # If a node already successfully executed or is currently blocked in the
+   # current turn, bypass execution and return its current turn results.
+-  if current_run:
++  if current_run and not current_run.is_static:
+     if current_run.state.status == NodeStatus.COMPLETED:
+       return InterceptionResult(
+           should_run=False,
+@@ -148,7 +148,7 @@ def check_interception(
+     else:
+       # Allow fresh execution for crashed/timeout dynamic nodes;
+       # static nodes with no outcome (e.g. return None) should be fast-forwarded.
+-      should_run = current_run is not None
++      should_run = current_run is not None and not current_run.is_static
+ 
+   return InterceptionResult(
+       should_run=should_run,
+diff --git a/tests/unittests/workflow/test_dynamic_node_scheduler.py b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+index 312311e9..56183b55 100644
+--- a/tests/unittests/workflow/test_dynamic_node_scheduler.py
++++ b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+@@ -1139,10 +1139,10 @@ async def test_dynamic_node_state_maintains_independent_run_counters():
+ async def test_static_and_dynamic_node_sharing_a_name_do_not_collide():
+   """A static graph node and a dynamic node of the same name get distinct run IDs.
+ 
+-  Both allocators -- `Workflow._next_run_id` for static graph nodes and
+-  `DynamicNodeScheduler` for `ctx.run_node()` -- draw from the same
+-  `_LoopState` counter, so two runs of the same name under one parent can no
+-  longer be assigned the same run_id (and therefore the same node_path).
++  Both static graph nodes (`_LoopState.next_run_id`) and `DynamicNodeScheduler`
++  (`ctx.run_node()`) draw from the same `_LoopState` counter, so two runs of the
++  same name under one parent cannot be assigned the same run_id (and therefore
++  the same node_path).
+   """
+ 
+   class SimpleNode(BaseNode):
+@@ -1163,9 +1163,7 @@ async def test_static_and_dynamic_node_sharing_a_name_do_not_collide():
+   ctx._run_node_standalone = AsyncMock(return_value=mock_child_ctx)
+ 
+   # The static graph node 'worker' runs first and takes run_id '1'.
+-  static_run_id = Workflow._next_run_id(
+-      loop_state, 'worker', parent_path=ctx.node_path
+-  )
++  static_run_id = loop_state.next_run_id('worker', parent_path=ctx.node_path)
+ 
+   # A dynamic node of the same name under the same parent continues the same
+   # sequence instead of restarting at '1'.
+@@ -1176,10 +1174,7 @@ async def test_static_and_dynamic_node_sharing_a_name_do_not_collide():
+   assert dynamic_run_id == '2'
+ 
+   # A later static run of the same name keeps advancing the shared counter.
+-  assert (
+-      Workflow._next_run_id(loop_state, 'worker', parent_path=ctx.node_path)
+-      == '3'
+-  )
++  assert loop_state.next_run_id('worker', parent_path=ctx.node_path) == '3'
+   assert loop_state.run_counters[ctx.node_path] == {'worker': 3}
+ 
+ 
+diff --git a/tests/unittests/workflow/utils/test_replay_interceptor.py b/tests/unittests/workflow/utils/test_replay_interceptor.py
+index 0573e7c7..ac92dfcd 100644
+--- a/tests/unittests/workflow/utils/test_replay_interceptor.py
++++ b/tests/unittests/workflow/utils/test_replay_interceptor.py
+@@ -266,6 +266,37 @@ def test_cross_turn_all_resolved_rerun():
+   assert result.resume_inputs == {'fc-1': 'ans'}
+ 
+ 
++def test_cross_turn_no_outcome_static_vs_dynamic_run():
++  """Case 6 fast-forwards static runs with no outcome but reruns dynamic runs."""
++  recovered = _ChildScanState(run_id='1')
++  node = BaseNode(name='node', rerun_on_resume=False, wait_for_output=False)
++
++  static_run = DynamicNodeRun(
++      state=NodeState(run_id='1'),
++      recovered_state=recovered,
++      is_static=True,
++  )
++  dynamic_run = DynamicNodeRun(
++      state=NodeState(run_id='1'),
++      recovered_state=recovered,
++      is_static=False,
++  )
++
++  static_result = check_interception(
++      node=node,
++      recovered=recovered,
++      current_run=static_run,
++  )
++  dynamic_result = check_interception(
++      node=node,
++      recovered=recovered,
++      current_run=dynamic_run,
++  )
++
++  assert not static_result.should_run
++  assert dynamic_result.should_run
++
++
+ # --- create_mock_context ---
+ 
+ 

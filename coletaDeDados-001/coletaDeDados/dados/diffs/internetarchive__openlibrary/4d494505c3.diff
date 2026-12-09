@@ -1,0 +1,197 @@
+diff --git a/openlibrary/core/jinja.py b/openlibrary/core/jinja.py
+index 26852f5f6..3bcc27105 100644
+--- a/openlibrary/core/jinja.py
++++ b/openlibrary/core/jinja.py
+@@ -12,11 +12,15 @@ from markupsafe import escape as _markupsafe_escape
+ def render_jinja_template(template_name: str, **kwargs: Any) -> str:
+     """Render a Jinja template and return the resulting HTML string.
+ 
+-    This is a generic helper to render any Jinja template from the macros
+-    directory and pass it values from Templetor templates.
++    A generic helper to render any Jinja template from the macros or
++    templates directory and pass it values, from Templetor templates,
++    other Jinja templates, or plain Python.
+ 
+     Usage in Templetor template:
+         $:render_template("MyTemplate.html.jinja", foo="bar")
++
++    Usage in Python (e.g. serving the site layout):
++        render_jinja_template("site.html.jinja", page=page)
+     """
+     env = get_jinja_env()
+     template = env.get_template(template_name)
+@@ -82,7 +86,16 @@ def get_jinja_env() -> Environment:
+     # Import is deferred to avoid circular imports at module level.
+     from infogami.utils.view import render_template
+ 
+-    env.globals["render_templetor_template"] = render_template
++    def _render_templetor_template(name: str, *args: Any, **kwargs: Any) -> Markup:
++        """Render a Templetor template and return it as trusted HTML.
++
++        ``Markup`` because a rendered template is HTML by construction and
++        the env autoescapes — without it every call site would need
++        ``|safe`` (see ``icon`` below for the same rationale).
++        """
++        return Markup(str(render_template(name, *args, **kwargs)))
++
++    env.globals["render_templetor_template"] = _render_templetor_template
+ 
+     def _icon(name: str, size: str = "md", label: str = "", extra_class: str = "") -> Markup:
+         """Draw an icon from the icon sprite. See /developers/design/icons.
+@@ -119,3 +132,12 @@ def get_jinja_env() -> Environment:
+     # ``install_gettext_callables`` auto-registers ``_``, ``gettext``, and
+     # ``ngettext`` in ``env.globals`` — no manual globals registration needed.
+     return env
++
++
++class SiteLayoutTemplate:
++    """``site`` pile entry whose ``filename`` satisfies saferender()'s error path."""
++
++    filename = "openlibrary/templates/site.html.jinja"
++
++    def __call__(self, page: Any) -> str:
++        return render_jinja_template("site.html.jinja", page=page)
+diff --git a/openlibrary/plugins/openlibrary/code.py b/openlibrary/plugins/openlibrary/code.py
+index 821968ef8..d8a772343 100644
+--- a/openlibrary/plugins/openlibrary/code.py
++++ b/openlibrary/plugins/openlibrary/code.py
+@@ -23,7 +23,7 @@ from openlibrary.core.batch_imports import (
+     batch_import,
+ )
+ from openlibrary.core.env import get_deployment_name, get_ol_env
+-from openlibrary.core.jinja import render_jinja_template
++from openlibrary.core.jinja import SiteLayoutTemplate, render_jinja_template
+ from openlibrary.i18n import gettext as _
+ from openlibrary.plugins.upstream.utils import get_coverstore_public_url, setup_requests
+ from openlibrary.utils.request_context import (
+@@ -1164,6 +1164,10 @@ def setup():
+     macro.load_macros("openlibrary/plugins/openlibrary", lazy=True)
+     i18n.load_strings("openlibrary/plugins/openlibrary")
+ 
++    # Infogami wraps every page in its Templetor ``site`` template; serve
++    # the site layout from Jinja instead.
++    template.render.add_source({"site": SiteLayoutTemplate()})
++
+     sentry.setup()
+     home.setup()
+     design.setup()
+diff --git a/openlibrary/templates/site.html b/openlibrary/templates/site.html
+deleted file mode 100644
+index 942f99303..000000000
+--- a/openlibrary/templates/site.html
++++ /dev/null
+@@ -1,7 +0,0 @@
+-$def with (page)
+-
+-$:render_template("site/head.tmpl", title=page.title)
+-
+-$:render_template("site/body", page)
+-
+-$:render_template("site/footer", page)
+diff --git a/openlibrary/templates/site.html.jinja b/openlibrary/templates/site.html.jinja
+new file mode 100644
+index 000000000..5a2b823e2
+--- /dev/null
++++ b/openlibrary/templates/site.html.jinja
+@@ -0,0 +1,3 @@
++{{ render_templetor_template("site/head", title=page.title) }}
++{{ render_templetor_template("site/body", page) }}
++{{ render_templetor_template("site/footer", page) }}
+diff --git a/openlibrary/tests/core/test_jinja.py b/openlibrary/tests/core/test_jinja.py
+index cc16d2ade..1c8ef393b 100644
+--- a/openlibrary/tests/core/test_jinja.py
++++ b/openlibrary/tests/core/test_jinja.py
+@@ -11,6 +11,7 @@ from lxml.etree import ParseError as LxmlParseError
+ from markupsafe import escape as _markupsafe_escape
+ 
+ from openlibrary import i18n as i18n_module
++from openlibrary.core import jinja as jinja_module
+ from openlibrary.core.jinja import get_jinja_env
+ from openlibrary.i18n import load_translations
+ from openlibrary.utils.request_context import req_context
+@@ -34,6 +35,14 @@ class RenderableUndefined(jinja2.Undefined):
+ 
+     __eq__ = __ne__ = __lt__ = __gt__ = __le__ = __ge__ = lambda s, o: s
+ 
++    def __getattr__(self, name: str) -> RenderableUndefined:
++        if name.startswith("__") and name.endswith("__"):
++            raise AttributeError(name)
++        return RenderableUndefined()
++
++    def __getitem__(self, key: object) -> RenderableUndefined:
++        return RenderableUndefined()
++
+ 
+ def _create_validation_env() -> jinja2.Environment:
+     """Create a Jinja environment with ``RenderableUndefined`` for structural validation.
+@@ -65,19 +74,13 @@ def _create_validation_env() -> jinja2.Environment:
+     env.install_gettext_callables(_gettext, _ngettext, newstyle=True)
+     env.policies["ext.i18n.trimmed"] = True
+ 
+-    try:
+-        from infogami.utils.view import render_template as _render_templetor  # noqa: PLC0415
+-
+-        env.globals["render_templetor_template"] = _render_templetor
+-    except ImportError:
+-
+-        def _stub(*a, **kw):
+-            return ""
++    # Stubbed: this env only validates template structure, without infogami's
++    # runtime template disk-loading or template globals.
++    def _stub_render_templetor(*a, **kw):
++        return ""
+ 
+-        env.globals["render_templetor_template"] = _stub
++    env.globals["render_templetor_template"] = _stub_render_templetor
+ 
+-    # Stubbed: this env only validates template structure, and the real macro
+-    # needs infogami's template globals.
+     env.globals["icon"] = lambda *a, **kw: ""
+ 
+     # The TestingEnvironment macro renders a Vue component via
+@@ -112,6 +115,22 @@ def assert_valid_html(html_string: str) -> None:
+         pytest.fail(f"Rendered HTML contains orphan/mismatched tags: {e}")
+ 
+ 
++def test_site_layout_template_uses_jinja_template(monkeypatch):
++    """The ``site`` pile entry should delegate to the Jinja site wrapper."""
++    rendered = "<html>"
++
++    def mock_render(template_name, **kwargs):
++        assert template_name == "site.html.jinja"
++        assert kwargs == {"page": "page"}
++        return rendered
++
++    monkeypatch.setattr(jinja_module, "render_jinja_template", mock_render)
++
++    site_template = jinja_module.SiteLayoutTemplate()
++    assert site_template.filename == "openlibrary/templates/site.html.jinja"
++    assert site_template("page") == rendered
++
++
+ class TestGetJinjaEnv:
+     """Tests for get_jinja_env()."""
+ 
+@@ -149,6 +168,12 @@ class TestGetJinjaEnv:
+         assert "icon" in env.globals
+         assert callable(env.globals["icon"])
+ 
++    def test_has_render_templetor_template_global(self):
++        """Should expose render_templetor_template in globals."""
++        env = get_jinja_env()
++        assert "render_templetor_template" in env.globals
++        assert callable(env.globals["render_templetor_template"])
++
+     def test_has_autoescape_enabled(self):
+         """Should have autoescaping enabled."""
+         env = get_jinja_env()
+@@ -278,7 +303,7 @@ def test_all_jinja_templates_render_valid_html(request_context_fixture, subtests
+ 
+     for path in sorted(templates):
+         rel = path.relative_to(TEMPLATES_DIR)
+-        with subtests.test(template=str(rel)):
+-            tpl = env.get_template(str(rel))
++        with subtests.test(template=rel.as_posix()):
++            tpl = env.get_template(rel.as_posix())
+             output = tpl.render()
+             assert_valid_html(output)

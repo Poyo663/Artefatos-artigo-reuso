@@ -1,0 +1,479 @@
+diff --git a/frappe/core/doctype/user/user.py b/frappe/core/doctype/user/user.py
+index a4d13a57e0..e202711b07 100644
+--- a/frappe/core/doctype/user/user.py
++++ b/frappe/core/doctype/user/user.py
+@@ -17,7 +17,7 @@ from frappe.utils.password import update_password as _update_password, check_pas
+ from frappe.desk.notifications import clear_notifications
+ from frappe.desk.doctype.notification_settings.notification_settings import create_notification_settings, toggle_notifications
+ from frappe.utils.user import get_system_managers
+-from frappe.website.utils import is_signup_enabled
++from frappe.website.utils import is_signup_disabled
+ from frappe.rate_limiter import rate_limit
+ from frappe.utils.background_jobs import enqueue
+ from frappe.core.doctype.user_type.user_type import user_linked_with_permission_on_doctype
+@@ -843,7 +843,7 @@ def verify_password(password):
+ 
+ @frappe.whitelist(allow_guest=True)
+ def sign_up(email, full_name, redirect_to):
+-	if not is_signup_enabled():
++	if is_signup_disabled():
+ 		frappe.throw(_('Sign Up is disabled'), title='Not Allowed')
+ 
+ 	user = frappe.db.get("User", {"email": email})
+diff --git a/frappe/website/path_resolver.py b/frappe/website/path_resolver.py
+index b6f7dbe9f9..39edf0d9a8 100644
+--- a/frappe/website/path_resolver.py
++++ b/frappe/website/path_resolver.py
+@@ -1,15 +1,18 @@
++import re
++
++from werkzeug.routing import Rule
++
+ import frappe
+ from frappe.website.page_controllers.document_page import DocumentPage
+ from frappe.website.page_controllers.list_page import ListPage
+ from frappe.website.page_controllers.not_found_page import NotFoundPage
+ from frappe.website.page_controllers.print_page import PrintPage
++from frappe.website.page_controllers.redirect_page import RedirectPage
+ from frappe.website.page_controllers.static_page import StaticPage
+ from frappe.website.page_controllers.template_page import TemplatePage
+ from frappe.website.page_controllers.web_form import WebFormPage
+-from frappe.website.page_controllers.redirect_page import RedirectPage
+-from frappe.website.redirect import resolve_redirect
+-from frappe.website.render import resolve_path
+-from frappe.website.utils import can_cache
++from frappe.website.router import evaluate_dynamic_routes
++from frappe.website.utils import can_cache, get_home_page
+ 
+ 
+ class PathResolver():
+@@ -46,3 +49,85 @@ class PathResolver():
+ 		_endpoint, renderer_instance = self.resolve()
+ 		return not isinstance(renderer_instance, NotFoundPage)
+ 
++
++def resolve_redirect(path, query_string=None):
++	'''
++	Resolve redirects from hooks
++
++	Example:
++
++		website_redirect = [
++			# absolute location
++			{"source": "/from", "target": "https://mysite/from"},
++
++			# relative location
++			{"source": "/from", "target": "/main"},
++
++			# use regex
++			{"source": r"/from/(.*)", "target": r"/main/\1"}
++			# use r as a string prefix if you use regex groups or want to escape any string literal
++		]
++	'''
++	redirects = frappe.get_hooks('website_redirects')
++	redirects += frappe.db.get_all('Website Route Redirect', ['source', 'target'])
++
++	if not redirects: return
++
++	redirect_to = frappe.cache().hget('website_redirects', path)
++
++	if redirect_to:
++		frappe.flags.redirect_location = redirect_to
++		raise frappe.Redirect
++
++	for rule in redirects:
++		pattern = rule['source'].strip('/ ') + '$'
++		path_to_match = path
++		if rule.get('match_with_query_string'):
++			path_to_match = path + '?' + frappe.safe_decode(query_string)
++
++		if re.match(pattern, path_to_match):
++			redirect_to = re.sub(pattern, rule['target'], path_to_match)
++			frappe.flags.redirect_location = redirect_to
++			frappe.cache().hset('website_redirects', path_to_match, redirect_to)
++			raise frappe.Redirect
++
++
++def resolve_path(path):
++	if not path:
++		path = "index"
++
++	if path.endswith('.html'):
++		path = path[:-5]
++
++	if path == "index":
++		path = get_home_page()
++
++	frappe.local.path = path
++
++	if path != "index":
++		path = resolve_from_map(path)
++
++	return path
++
++def resolve_from_map(path):
++	'''transform dynamic route to a static one from hooks and route defined in doctype'''
++	rules = [Rule(r["from_route"], endpoint=r["to_route"], defaults=r.get("defaults"))
++		for r in get_website_rules()]
++
++	return evaluate_dynamic_routes(rules, path) or path
++
++def get_website_rules():
++	'''Get website route rules from hooks and DocType route'''
++	def _get():
++		rules = frappe.get_hooks("website_route_rules")
++		for d in frappe.get_all('DocType', 'name, route', dict(has_web_view=1)):
++			if d.route:
++				rules.append(dict(from_route = '/' + d.route.strip('/'), to_route=d.name))
++
++		return rules
++
++	if frappe.local.dev_server:
++		# dont cache in development
++		return _get()
++
++	return frappe.cache().get_value('website_route_rules', _get)
+diff --git a/frappe/website/redirect.py b/frappe/website/redirect.py
+deleted file mode 100644
+index e66c0a3b7b..0000000000
+--- a/frappe/website/redirect.py
++++ /dev/null
+@@ -1,45 +0,0 @@
+-from __future__ import unicode_literals
+-
+-import re, frappe
+-
+-def resolve_redirect(path, query_string=None):
+-	'''
+-	Resolve redirects from hooks
+-
+-	Example:
+-
+-		website_redirect = [
+-			# absolute location
+-			{"source": "/from", "target": "https://mysite/from"},
+-
+-			# relative location
+-			{"source": "/from", "target": "/main"},
+-
+-			# use regex
+-			{"source": r"/from/(.*)", "target": r"/main/\1"}
+-			# use r as a string prefix if you use regex groups or want to escape any string literal
+-		]
+-	'''
+-	redirects = frappe.get_hooks('website_redirects')
+-	redirects += frappe.db.get_all('Website Route Redirect', ['source', 'target'])
+-
+-	if not redirects: return
+-
+-	redirect_to = frappe.cache().hget('website_redirects', path)
+-
+-	if redirect_to:
+-		frappe.flags.redirect_location = redirect_to
+-		raise frappe.Redirect
+-
+-	for rule in redirects:
+-		pattern = rule['source'].strip('/ ') + '$'
+-		path_to_match = path
+-		if rule.get('match_with_query_string'):
+-			path_to_match = path + '?' + frappe.safe_decode(query_string)
+-
+-		if re.match(pattern, path_to_match):
+-			redirect_to = re.sub(pattern, rule['target'], path_to_match)
+-			frappe.flags.redirect_location = redirect_to
+-			frappe.cache().hset('website_redirects', path_to_match, redirect_to)
+-			raise frappe.Redirect
+-
+diff --git a/frappe/website/render.py b/frappe/website/render.py
+index c14d8e0d48..d5587ad98b 100644
+--- a/frappe/website/render.py
++++ b/frappe/website/render.py
+@@ -6,13 +6,10 @@ import mimetypes
+ import re
+ 
+ from six import iteritems
+-from werkzeug.routing import Rule
+ from werkzeug.wrappers import Response
+ 
+ import frappe
+ import frappe.sessions
+-from frappe.website.router import evaluate_dynamic_routes
+-from frappe.website.utils import get_home_page
+ 
+ 
+ def build_response(path, data, http_status_code, headers=None):
+@@ -30,6 +27,26 @@ def build_response(path, data, http_status_code, headers=None):
+ 
+ 	return response
+ 
++def set_content_type(response, data, path):
++	if isinstance(data, dict):
++		response.mimetype = 'application/json'
++		response.charset = 'utf-8'
++		data = json.dumps(data)
++		return data
++
++	response.mimetype = 'text/html'
++	response.charset = 'utf-8'
++
++	# ignore paths ending with .com to avoid unnecessary download
++	# https://bugs.python.org/issue22347
++	if "." in path and not path.endswith('.com'):
++		content_type, encoding = mimetypes.guess_type(path)
++		if content_type:
++			response.mimetype = content_type
++			if encoding:
++				response.charset = encoding
++
++	return data
+ 
+ def add_preload_headers(response):
+ 	from bs4 import BeautifulSoup
+@@ -53,67 +70,6 @@ def add_preload_headers(response):
+ 		import traceback
+ 		traceback.print_exc()
+ 
+-def resolve_path(path):
+-	if not path:
+-		path = "index"
+-
+-	if path.endswith('.html'):
+-		path = path[:-5]
+-
+-	if path == "index":
+-		path = get_home_page()
+-
+-	frappe.local.path = path
+-
+-	if path != "index":
+-		path = resolve_from_map(path)
+-
+-	return path
+-
+-def resolve_from_map(path):
+-	'''transform dynamic route to a static one from hooks and route defined in doctype'''
+-	rules = [Rule(r["from_route"], endpoint=r["to_route"], defaults=r.get("defaults"))
+-		for r in get_website_rules()]
+-
+-	return evaluate_dynamic_routes(rules, path) or path
+-
+-def get_website_rules():
+-	'''Get website route rules from hooks and DocType route'''
+-	def _get():
+-		rules = frappe.get_hooks("website_route_rules")
+-		for d in frappe.get_all('DocType', 'name, route', dict(has_web_view=1)):
+-			if d.route:
+-				rules.append(dict(from_route = '/' + d.route.strip('/'), to_route=d.name))
+-
+-		return rules
+-
+-	if frappe.local.dev_server:
+-		# dont cache in development
+-		return _get()
+-
+-	return frappe.cache().get_value('website_route_rules', _get)
+-
+-def set_content_type(response, data, path):
+-	if isinstance(data, dict):
+-		response.mimetype = 'application/json'
+-		response.charset = 'utf-8'
+-		data = json.dumps(data)
+-		return data
+-
+-	response.mimetype = 'text/html'
+-	response.charset = 'utf-8'
+-
+-	# ignore paths ending with .com to avoid unnecessary download
+-	# https://bugs.python.org/issue22347
+-	if "." in path and not path.endswith('.com'):
+-		content_type, encoding = mimetypes.guess_type(path)
+-		if content_type:
+-			response.mimetype = content_type
+-			if encoding:
+-				response.charset = encoding
+-
+-	return data
+-
+ def clear_cache(path=None):
+ 	# TODO: Remove this
+ 	from frappe.website.utils import clear_cache
+diff --git a/frappe/website/router.py b/frappe/website/router.py
+index 2e27b4c690..9922647ebf 100644
+--- a/frappe/website/router.py
++++ b/frappe/website/router.py
+@@ -5,130 +5,9 @@ import io
+ import os
+ import re
+ 
+-from werkzeug.routing import Map, NotFound, Rule
+-
+ import frappe
+-from frappe.model.document import get_controller
+-from frappe.website.utils import can_cache, extract_comment_tag, extract_title
+-
+-
+-def resolve_route(path):
+-	"""Returns the page route object based on searching in pages and generators.
+-	The `www` folder is also a part of generator **Web Page**.
+-
+-	The only exceptions are `/about` and `/contact` these will be searched in Web Pages
+-	first before checking the standard pages."""
+-
+-	if path not in ("about", "contact"):
+-		context = get_page_info_from_template(path)
+-		if context:
+-			return context
+-		return get_page_context_from_doctype(path)
+-	else:
+-		context = get_page_context_from_doctype(path)
+-		if context:
+-			return context
+-		return get_page_info_from_template(path)
+-
+-def get_page_context(path):
+-	page_context = None
+-	if can_cache():
+-		page_context_cache = frappe.cache().hget("page_context", path) or {}
+-		page_context = page_context_cache.get(frappe.local.lang, None)
+-
+-	if not page_context:
+-		page_context = make_page_context(path)
+-		if can_cache(page_context.no_cache):
+-			page_context_cache[frappe.local.lang] = page_context
+-			frappe.cache().hset("page_context", path, page_context_cache)
+-
+-	return page_context
+-
+-def make_page_context(path):
+-	context = resolve_route(path)
+-	if not context:
+-		raise frappe.PageDoesNotExistError
+-
+-	context.doctype = context.ref_doctype
+-
+-	if context.page_title:
+-		context.title = context.page_title
+-
+-	context.pathname = frappe.local.path
+-
+-	return context
+-
+-def get_page_info_from_template(path):
+-	'''Return page_info from path'''
+-	for app in frappe.get_installed_apps(frappe_last=True):
+-		app_path = frappe.get_app_path(app)
+-
+-		folders = get_start_folders()
+-
+-		for start in folders:
+-			search_path = os.path.join(app_path, start, path)
+-			options = (search_path, search_path + '.html', search_path + '.md',
+-				search_path + '/index.html', search_path + '/index.md')
+-			for o in options:
+-				option = frappe.as_unicode(o)
+-				if os.path.exists(option) and not os.path.isdir(option):
+-					return get_page_info(option, app, start, app_path=app_path)
+-
+-	return None
+-
+-def get_page_context_from_doctype(path):
+-	page_info = get_page_info_from_doctypes(path)
+-	if not page_info:
+-		page_info = get_page_info_from_web_page_with_dynamic_routes(path)
+-
+-	if page_info:
+-		return frappe.get_doc(page_info.get("doctype"),
+-			page_info.get("name")).get_page_info()
+-
+-def get_all_page_context_from_doctypes():
+-	'''
+-	Get all doctype generated routes (for sitemap.xml)
+-	'''
+-	routes = frappe.cache().get_value("website_generator_routes")
+-	if not routes:
+-		routes = get_page_info_from_doctypes()
+-		frappe.cache().set_value("website_generator_routes", routes)
+-
+-	return routes
+-
+-def get_page_info_from_doctypes(path=None):
+-	'''
+-	Find a document with matching `route` from all doctypes with `has_web_view`=1
+-	'''
+-	routes = {}
+-	for doctype in get_doctypes_with_web_view():
+-		filters = {}
+-		controller = get_controller(doctype)
+-		meta = frappe.get_meta(doctype)
+-
+-		condition_field = (meta.is_published_field or
+-		# custom doctypes dont have controllers and no website attribute
+-			(controller.website.condition_field if not meta.custom else None))
+-
+-		if condition_field:
+-			filters[condition_field] = 1
+-
+-		if path:
+-			filters['route'] = path
+-
+-		try:
+-			for r in frappe.get_all(doctype, fields = ['name', 'route', 'modified'],
+-				filters = filters, limit = 1):
+-
+-				routes[r.route] = {"doctype": doctype, "name": r.name, "modified": r.modified}
+-
+-				# just want one path, return it!
+-				if path:
+-					return routes[r.route]
+-		except Exception as e:
+-			if not frappe.db.is_missing_column(e): raise e
+-
+-	return routes
++from frappe.website.utils import extract_comment_tag, extract_title
++from werkzeug.routing import Map, Rule, NotFound
+ 
+ def get_page_info_from_web_page_with_dynamic_routes(path):
+ 	'''
+diff --git a/frappe/website/utils.py b/frappe/website/utils.py
+index 9e98b9da9c..bfe7d5867d 100644
+--- a/frappe/website/utils.py
++++ b/frappe/website/utils.py
+@@ -136,14 +136,8 @@ def get_home_page_via_hooks():
+ 	return home_page
+ 
+ 
+-def is_signup_enabled():
+-	if getattr(frappe.local, "is_signup_enabled", None) is None:
+-		frappe.local.is_signup_enabled = True
+-		if frappe.utils.cint(frappe.db.get_value("Website Settings",
+-			"Website Settings", "disable_signup")):
+-				frappe.local.is_signup_enabled = False
+-
+-	return frappe.local.is_signup_enabled
++def is_signup_disabled():
++	return frappe.db.get_single_value('Website Settings', 'disable_signup', True)
+ 
+ def cleanup_page_name(title):
+ 	"""make page name from title"""
+@@ -353,7 +347,7 @@ def get_sidebar_items(parent_sidebar, basepath):
+ 	sidebar_items = []
+ 
+ 	hooks = frappe.get_hooks('look_for_sidebar_json')
+-	look_for_sidebar_json = hooks[0] if hooks else 0
++	look_for_sidebar_json = hooks[0] if hooks else frappe.flags.look_for_sidebar
+ 
+ 	if basepath and look_for_sidebar_json:
+ 		sidebar_items = get_sidebar_items_from_sidebar_file(basepath, look_for_sidebar_json)
+diff --git a/frappe/www/list.py b/frappe/www/list.py
+index fc4dc602c3..28bf73e575 100644
+--- a/frappe/www/list.py
++++ b/frappe/www/list.py
+@@ -4,7 +4,7 @@
+ from __future__ import unicode_literals
+ import frappe, json
+ from frappe.utils import cint, quoted
+-from frappe.website.render import resolve_path
++from frappe.website.path_resolver import resolve_path
+ from frappe.model.document import get_controller, Document
+ from frappe import _
+ 

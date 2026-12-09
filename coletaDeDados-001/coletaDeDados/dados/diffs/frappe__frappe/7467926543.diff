@@ -1,0 +1,375 @@
+diff --git a/ui/CONTEXT.md b/ui/CONTEXT.md
+index a30fbe5852..14d98cde58 100644
+--- a/ui/CONTEXT.md
++++ b/ui/CONTEXT.md
+@@ -120,9 +120,8 @@ _Avoid_: email config, email setup.
+ **One-click sign-in**:
+ Connecting a mailbox by signing in to its provider through Frappe Cloud
+ (`email_oauth.initiate_mailbox_connect`), with no password or OAuth app to set up. Only on
+-Frappe Cloud v2 sites, which the host tells the panel from its boot (`is_v2_site` on `window`, or
+-in `frappe.boot` in Desk). The panel asks the site which services can sign in this way
+-(`email_oauth.get_one_click_services`, cached for 10 minutes). Picking one of those services signs
++Frappe Cloud v2 sites. The panel asks the site which services can sign in this way
++(`email_oauth.get_one_click_services`, cached for 10 minutes; empty elsewhere). Picking one of those services signs
+ in; any other opens the form. When
+ Frappe Cloud can't sign the service in right now, the panel opens the form with a note saying so.
+ _Avoid_: relay connect, OAuth connect (OAuth also covers an account's own app).
+@@ -142,7 +141,7 @@ when both are off.
+ **Reconnect**:
+ Signing an existing OAuth account in again, from its edit screen or its Desk form, which moves
+ it to a fresh token without creating a new account. An **OAuth** account runs one-click
+-sign-in again, only on Frappe Cloud v2 sites; elsewhere it is reconnected in Desk. An
++sign-in again, only while its service can sign in in one click; otherwise it is reconnected in Desk. An
+ **OAuth: custom app** account runs its own Connected App's flow
+ (`initiate_web_application_flow`) as its connected user, on any site; signing in for another
+ user needs write access to the Connected App.
+diff --git a/ui/src/components/EmailAccounts/AccountAdd.vue b/ui/src/components/EmailAccounts/AccountAdd.vue
+index 0606cf63db..ea1ddb888c 100644
+--- a/ui/src/components/EmailAccounts/AccountAdd.vue
++++ b/ui/src/components/EmailAccounts/AccountAdd.vue
+@@ -93,7 +93,7 @@
+ </template>
+ 
+ <script setup lang="ts">
+-import { Button, ErrorMessage, ScrollArea, createResource, toast } from "frappe-ui";
++import { Button, ErrorMessage, ScrollArea, toast } from "frappe-ui";
+ import { computed, nextTick, ref, shallowRef, useId, watch } from "vue";
+ import { translate as __ } from "../../utils/translate";
+ import AccountFields from "./AccountFields.vue";
+@@ -101,16 +101,12 @@ import BackHeader from "./BackHeader.vue";
+ import Banner from "./Banner.vue";
+ import { emptyForm, errorText, services, validate } from "./services";
+ import type { EmailAccountsController, EmailService, FieldError } from "./types";
++import { useOneClick } from "./useEmailAccounts";
+ 
+ const props = defineProps<{ controller: EmailAccountsController; providers?: string[] }>();
+ const emit = defineEmits<{ back: []; created: [service: string]; dirty: [dirty: boolean] }>();
+ 
+-const oneClick = createResource({
+-	url: "frappe.integrations.frappe_providers.email_oauth.get_one_click_services",
+-	cache: "one_click_email_services",
+-	auto: true,
+-	initialData: {},
+-});
++const oneClick = useOneClick();
+ const offered = computed(() =>
+ 	props.providers ? services.filter((s) => props.providers!.includes(s.service)) : services
+ );
+diff --git a/ui/src/components/EmailAccounts/AccountEdit.vue b/ui/src/components/EmailAccounts/AccountEdit.vue
+index 523845ad29..33a0b30dbc 100644
+--- a/ui/src/components/EmailAccounts/AccountEdit.vue
++++ b/ui/src/components/EmailAccounts/AccountEdit.vue
+@@ -99,12 +99,14 @@ import {
+ 	validate,
+ } from "./services";
+ import type { EmailAccount, EmailAccountsController, FieldError } from "./types";
++import { useOneClick } from "./useEmailAccounts";
+ 
+ const props = defineProps<{ controller: EmailAccountsController; account: EmailAccount }>();
+ const emit = defineEmits<{ back: [name: string]; dirty: [dirty: boolean] }>();
+ 
+ const service = computed(() => serviceOf(props.account));
+-const reconnectable = computed(() => canReconnect(props.account));
++const oneClick = useOneClick();
++const reconnectable = computed(() => canReconnect(props.account, oneClick.data));
+ const formId = useId();
+ 
+ const form = ref(emptyForm(props.account));
+diff --git a/ui/src/components/EmailAccounts/AccountList.vue b/ui/src/components/EmailAccounts/AccountList.vue
+index 6021308cba..ea5e20cfc7 100644
+--- a/ui/src/components/EmailAccounts/AccountList.vue
++++ b/ui/src/components/EmailAccounts/AccountList.vue
+@@ -185,7 +185,7 @@
+ 									<span class="truncate">{{ __("Mail has stopped") }}</span>
+ 								</span>
+ 								<Button
+-									v-if="reconnectable(account)"
++									v-if="reconnectable(account, oneClick.data)"
+ 									class="shrink-0"
+ 									variant="outline"
+ 									:label="__('Reconnect')"
+@@ -262,6 +262,7 @@ import {
+ 	serviceOf,
+ } from "./services";
+ import type { EmailAccount, EmailAccountsController } from "./types";
++import { useOneClick } from "./useEmailAccounts";
+ 
+ const props = defineProps<{
+ 	controller: EmailAccountsController;
+@@ -273,6 +274,7 @@ const props = defineProps<{
+ 	oauthProvider?: string | null;
+ }>();
+ const emit = defineEmits<{ add: []; open: [name: string] }>();
++const oneClick = useOneClick();
+ const oauthResult = defineModel<string | null>("oauthResult");
+ const helpLink = computed(
+ 	() => oauthResult.value && oauthHelpLink(oauthResult.value, props.oauthProvider)
+diff --git a/ui/src/components/EmailAccounts/README.md b/ui/src/components/EmailAccounts/README.md
+index a8b02d0f33..cf257abcc7 100644
+--- a/ui/src/components/EmailAccounts/README.md
++++ b/ui/src/components/EmailAccounts/README.md
+@@ -31,9 +31,6 @@ const unsaved = ref(false);
+ - **`providers`**: the Email Account `service` values to offer tiles for when adding an
+   account, such as `["GMail", "Outlook.com", ""]`, where `""` is Custom email. All of them by
+   default.
+-- **`is_v2_site`**: not a prop. The host puts it on `window` from its boot (`is_v2_site()` in
+-  `frappe.integrations.frappe_providers.cloud_settings`), as Helpdesk's `www/helpdesk/index.py`
+-  does; in Desk the panel reads it from `frappe.boot`. Off when not set.
+ - **`created(service)`**: a mailbox was added, with a password or API key, or by one-click
+   sign-in, for host side effects such as onboarding steps and telemetry. A reconnect is not a
+   new mailbox and does not emit it.
+@@ -41,9 +38,11 @@ const unsaved = ref(false);
+   save, after confirming Back, and when the panel unmounts. The panel's own Back asks before
+   dropping changes; the host uses `dirty` to guard its own navigation, such as closing its
+   settings dialog or switching to another settings screen. Unmounting the panel drops the draft.
+-- **One-click sign-in**: when adding, the panel asks the site which services can sign in in one
+-  click (`get_one_click_services`, cached by the site for 10 minutes; empty off Frappe Cloud).
+-  Picking one of them signs in through
++- **One-click sign-in**: the panel asks the site which services can sign in in one click
++  (`get_one_click_services`, cached by the site for 10 minutes; empty off Frappe Cloud V2), so the
++  host sets nothing up for it. A signed-out mailbox that one-click sign-in made shows Reconnect only
++  while its service is in that list; otherwise it links to Desk. When adding,
++  picking one of them signs in through
+   Frappe Cloud (`initiate_mailbox_connect`); any other tile opens its form. When Frappe Cloud
+   can't sign the service in right now, the panel opens the form with a note saying so. Desk's own Add dialog
+   also offers "Set up manually"; the panel doesn't. Sign-in leaves the page and lands back on it with
+diff --git a/ui/src/components/EmailAccounts/services.ts b/ui/src/components/EmailAccounts/services.ts
+index 78bce7d2b6..68e36a4d92 100644
+--- a/ui/src/components/EmailAccounts/services.ts
++++ b/ui/src/components/EmailAccounts/services.ts
+@@ -410,24 +410,14 @@ export function errorText(e: unknown): string {
+   return message ?? "";
+ }
+ 
+-/**
+- * Whether the host's boot says the site is on Frappe Cloud V2, the only place a mailbox can
+- * sign in in one click. Read on use, as the host may set it after this module loads.
+- */
+-export function isV2Site(): boolean {
+-  const host = globalThis as {
+-    is_v2_site?: boolean;
+-    frappe?: { boot?: { is_v2_site?: boolean } };
+-  };
+-  return Boolean(host.is_v2_site ?? host.frappe?.boot?.is_v2_site);
+-}
+-
++/** `oneClick`: the services the site signs in in one click now, from `get_one_click_services`. */
+ export function reconnectable(
+-  account: Pick<EmailAccount, "authKind">,
++  account: Pick<EmailAccount, "authKind" | "service">,
++  oneClick: Record<string, string>,
+ ): boolean {
+   return (
+     account.authKind === "oauth-custom" ||
+-    (isV2Site() && account.authKind === "oauth")
++    (account.authKind === "oauth" && Boolean(oneClick[account.service]))
+   );
+ }
+ 
+diff --git a/ui/src/components/EmailAccounts/stories/EmailAccounts.story.vue b/ui/src/components/EmailAccounts/stories/EmailAccounts.story.vue
+index c7094ebbd8..0de4f67939 100644
+--- a/ui/src/components/EmailAccounts/stories/EmailAccounts.story.vue
++++ b/ui/src/components/EmailAccounts/stories/EmailAccounts.story.vue
+@@ -22,7 +22,7 @@
+ </template>
+ 
+ <script setup lang="ts">
+-import { Select, Switch } from "frappe-ui";
++import { Select, Switch, getCachedResource } from "frappe-ui";
+ import { onBeforeUnmount, ref, watch } from "vue";
+ import EmailAccounts from "../EmailAccounts.vue";
+ import type { EmailAccountDoc } from "../types";
+@@ -30,17 +30,7 @@ import type { EmailAccountDoc } from "../types";
+ const cloud = ref(true);
+ const empty = ref(false);
+ const landings = ref(0);
+-const host = window as { is_v2_site?: boolean };
+-watch(
+-	cloud,
+-	(value) => {
+-		host.is_v2_site = value;
+-	},
+-	{ immediate: true }
+-);
+-onBeforeUnmount(() => {
+-	delete host.is_v2_site;
+-});
++watch(cloud, () => getCachedResource("one_click_email_services")?.reload());
+ const results = [
+ 	"connected",
+ 	"reconnected",
+diff --git a/ui/src/components/EmailAccounts/tests/AccountEdit.test.ts b/ui/src/components/EmailAccounts/tests/AccountEdit.test.ts
+index 3e086c11e2..6243cb9487 100644
+--- a/ui/src/components/EmailAccounts/tests/AccountEdit.test.ts
++++ b/ui/src/components/EmailAccounts/tests/AccountEdit.test.ts
+@@ -12,6 +12,11 @@ vi.mock("frappe-ui", async (importOriginal) => ({
+   frappeRequest: async () => [],
+ }));
+ 
++const oneClick = vi.hoisted(() => ({ services: {} as Record<string, string> }));
++vi.mock("../useEmailAccounts", () => ({
++  useOneClick: () => ({ data: oneClick.services }),
++}));
++
+ const reconnect = vi.fn();
+ const pull = vi.fn();
+ const update = vi.fn();
+@@ -61,7 +66,7 @@ function mount(overrides = {}) {
+ beforeEach(() => {
+   confirm.mockReset();
+   reconnect.mockReset();
+-  vi.stubGlobal("is_v2_site", true);
++  oneClick.services = { "Outlook.com": "Outlook" };
+   pull.mockReset();
+   update.mockReset();
+   onBack.mockReset();
+@@ -71,7 +76,6 @@ beforeEach(() => {
+ afterEach(() => {
+   app.unmount();
+   root.remove();
+-  vi.unstubAllGlobals();
+ });
+ 
+ it("reconnects straight away when nothing is edited", () => {
+@@ -168,8 +172,8 @@ it("reports a failed save in a toast, keeps the edits and refocuses the field",
+   expect(document.activeElement).toBe(name);
+ });
+ 
+-it("sends Desk a Frappe Cloud sign-in off Frappe Cloud V2", () => {
+-  vi.stubGlobal("is_v2_site", false);
++it("sends Desk a Frappe Cloud sign-in when its service doesn't sign in in one click", () => {
++  oneClick.services = {};
+   const { reconnect: button } = mount();
+   expect(root.querySelector(".bg-surface-amber-1")!.textContent).toContain(
+     "Reconnect it in Desk.",
+@@ -180,8 +184,8 @@ it("sends Desk a Frappe Cloud sign-in off Frappe Cloud V2", () => {
+   expect(button).toBeUndefined();
+ });
+ 
+-it("reconnects a mailbox with its own OAuth app, on or off Frappe Cloud V2", () => {
+-  vi.stubGlobal("is_v2_site", false);
++it("reconnects a mailbox with its own OAuth app, with or without one-click sign-in", () => {
++  oneClick.services = {};
+   const { reconnect: button } = mount({
+     authKind: "oauth-custom",
+     token_uri: "https://login.microsoftonline.com/token",
+diff --git a/ui/src/components/EmailAccounts/tests/AccountList.test.ts b/ui/src/components/EmailAccounts/tests/AccountList.test.ts
+index ec78a8b779..6083738631 100644
+--- a/ui/src/components/EmailAccounts/tests/AccountList.test.ts
++++ b/ui/src/components/EmailAccounts/tests/AccountList.test.ts
+@@ -8,6 +8,10 @@ vi.mock("frappe-ui", async (importOriginal) => ({
+   ...(await importOriginal<typeof import("frappe-ui")>()),
+   toast: { success: vi.fn(), error: vi.fn() },
+ }));
++const oneClick = vi.hoisted(() => ({ services: {} as Record<string, string> }));
++vi.mock("../useEmailAccounts", () => ({
++  useOneClick: () => ({ data: oneClick.services }),
++}));
+ 
+ let app: App;
+ let root: HTMLElement;
+@@ -52,10 +56,10 @@ beforeEach(() => {
+ afterEach(() => {
+   app.unmount();
+   root.remove();
+-  vi.unstubAllGlobals();
++  oneClick.services = {};
+ });
+ 
+-it("offers reconnect for an own OAuth app anywhere, and for a Frappe Cloud sign-in on Frappe Cloud V2", () => {
++it("offers reconnect for an own OAuth app anywhere, and for a Frappe Cloud sign-in while its service signs in in one click", () => {
+   const signedOut = (name: string, authKind: string) => ({
+     ...account(name, 0),
+     auth_method: "OAuth",
+@@ -71,7 +75,7 @@ it("offers reconnect for an own OAuth app anywhere, and for a Frappe Cloud sign-
+   remount({ accounts });
+   expect(actions()).toEqual(["desk", "reconnect"]);
+ 
+-  vi.stubGlobal("is_v2_site", true);
++  oneClick.services = { GMail: "Gmail" };
+   remount({ accounts });
+   expect(actions()).toEqual(["reconnect", "reconnect"]);
+ });
+diff --git a/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts b/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts
+index c3899cd370..c374f18527 100644
+--- a/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts
++++ b/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts
+@@ -179,7 +179,6 @@ it("signs in on Frappe Cloud V2 when the provider has one-click sign-in", async
+     href: "https://example.com/helpdesk/tickets?status=Open",
+     assign,
+   });
+-  vi.stubGlobal("is_v2_site", true);
+   oneClick = { "Outlook.com": "Outlook" };
+   await openTiles();
+   await settle();
+diff --git a/ui/src/components/EmailAccounts/tests/services.test.ts b/ui/src/components/EmailAccounts/tests/services.test.ts
+index 279461c0b6..cc1c58a315 100644
+--- a/ui/src/components/EmailAccounts/tests/services.test.ts
++++ b/ui/src/components/EmailAccounts/tests/services.test.ts
+@@ -1,4 +1,4 @@
+-import { afterEach, describe, expect, it, vi } from "vitest";
++import { describe, expect, it } from "vitest";
+ import {
+   authKind,
+   credentials,
+@@ -256,21 +256,15 @@ describe("account state", () => {
+ });
+ 
+ describe("reconnectable", () => {
+-  afterEach(() => vi.unstubAllGlobals());
++  it("reconnects a Frappe Cloud sign-in only while its service signs in in one click, an own OAuth app anywhere", () => {
++    const outlook = { service: "Outlook.com" };
++    expect(reconnectable({ ...outlook, authKind: "oauth" }, {})).toBe(false);
++    expect(reconnectable({ ...outlook, authKind: "oauth-custom" }, {})).toBe(true);
+ 
+-  it("reconnects a Frappe Cloud sign-in only on a Frappe Cloud V2 site, an own OAuth app anywhere", () => {
+-    expect(reconnectable({ authKind: "oauth" })).toBe(false);
+-    expect(reconnectable({ authKind: "oauth-custom" })).toBe(true);
+-
+-    vi.stubGlobal("is_v2_site", true);
+-    expect(reconnectable({ authKind: "oauth" })).toBe(true);
+-    expect(reconnectable({ authKind: "oauth-custom" })).toBe(true);
+-    expect(reconnectable({ authKind: "password" })).toBe(false);
+-  });
+-
+-  it("reads the V2 flag from Desk's boot when the host page has no global for it", () => {
+-    vi.stubGlobal("frappe", { boot: { is_v2_site: true } });
+-    expect(reconnectable({ authKind: "oauth" })).toBe(true);
++    const oneClick = { "Outlook.com": "Outlook" };
++    expect(reconnectable({ ...outlook, authKind: "oauth" }, oneClick)).toBe(true);
++    expect(reconnectable({ service: "GMail", authKind: "oauth" }, oneClick)).toBe(false);
++    expect(reconnectable({ ...outlook, authKind: "password" }, oneClick)).toBe(false);
+   });
+ });
+ 
+diff --git a/ui/src/components/EmailAccounts/useEmailAccounts.ts b/ui/src/components/EmailAccounts/useEmailAccounts.ts
+index c9290d0e4d..37c9667608 100644
+--- a/ui/src/components/EmailAccounts/useEmailAccounts.ts
++++ b/ui/src/components/EmailAccounts/useEmailAccounts.ts
+@@ -1,5 +1,5 @@
+ import { reactive } from "vue";
+-import { call, createListResource } from "frappe-ui";
++import { call, createListResource, createResource } from "frappe-ui";
+ import {
+   authKind,
+   markSignInStarted,
+@@ -39,6 +39,19 @@ const FIELDS = [
+   "api_key",
+ ];
+ 
++/**
++ * The services this site signs in in one click now, with their labels; empty off Frappe Cloud V2.
++ * Every caller shares one resource, refetched on each call.
++ */
++export function useOneClick() {
++  return createResource({
++    url: "frappe.integrations.frappe_providers.email_oauth.get_one_click_services",
++    cache: "one_click_email_services",
++    auto: true,
++    initialData: {},
++  });
++}
++
+ /**
+  * Data behind `EmailAccounts`: reads and writes Email Account through a list resource.
+  * `doctype` is what incoming mail is appended to.

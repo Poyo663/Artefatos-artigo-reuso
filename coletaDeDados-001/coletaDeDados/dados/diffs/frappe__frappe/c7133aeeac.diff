@@ -1,0 +1,568 @@
+diff --git a/flow/harness/.pre-commit-config.yaml b/flow/harness/.pre-commit-config.yaml
+new file mode 100644
+index 0000000000..70e249bd0b
+--- /dev/null
++++ b/flow/harness/.pre-commit-config.yaml
+@@ -0,0 +1,54 @@
++exclude: '.git'
++default_stages: [pre-commit]
++default_install_hook_types: [pre-commit, commit-msg]
++fail_fast: false
++
++
++repos:
++  - repo: https://github.com/pre-commit/pre-commit-hooks
++    rev: v6.0.0
++    hooks:
++      - id: trailing-whitespace
++        exclude: ".*json$|.*txt$|.*csv|.*md|.*svg"
++      - id: check-merge-conflict
++      - id: check-ast
++      - id: check-json
++      - id: check-toml
++      - id: check-yaml
++      - id: debug-statements
++
++  - repo: https://github.com/astral-sh/ruff-pre-commit
++    rev: v0.14.10
++    hooks:
++      - id: ruff
++        name: "Run ruff import sorter"
++        args: ["--select=I", "--fix"]
++
++      - id: ruff
++        name: "Run ruff linter"
++
++      - id: ruff-format
++        name: "Run ruff formatter"
++
++  # pyright runs through uv so it resolves against the locked project + typed deps
++  # (fastapi, httpx, pydantic…). An isolated pre-commit env wouldn't see them and
++  # would drown in false import errors. It reads its config (include = src, tests)
++  # from pyrightconfig.json, so it types the whole project regardless of staged files.
++  - repo: local
++    hooks:
++      - id: pyright
++        name: "Run pyright"
++        entry: uv run --extra dev pyright
++        language: system
++        types: [python]
++        pass_filenames: false
++        always_run: true
++
++
++ci:
++    autoupdate_schedule: weekly
++    # `uv` isn't available on the hosted pre-commit.ci runners, so the local
++    # pyright hook can't run there. It still runs locally, which is where the
++    # check actually gates commits.
++    skip: [pyright]
++    submodules: false
+diff --git a/flow/harness/pyproject.toml b/flow/harness/pyproject.toml
+index b78c04a1e3..22d4ea9829 100644
+--- a/flow/harness/pyproject.toml
++++ b/flow/harness/pyproject.toml
+@@ -17,6 +17,7 @@ dev = [
+     "pytest>=8.3",
+     "pytest-asyncio>=0.24",
+     "ruff>=0.9",
++    "pyright>=1.1.390",
+ ]
+ 
+ [project.scripts]
+@@ -39,3 +40,6 @@ src = ["src"]
+ 
+ [tool.ruff.lint]
+ select = ["E", "F", "I", "UP", "B"]
++
++[tool.ruff.format]
++indent-style = "tab"
+diff --git a/flow/harness/pyrightconfig.json b/flow/harness/pyrightconfig.json
+index 2e51a633ef..552e8d3b56 100644
+--- a/flow/harness/pyrightconfig.json
++++ b/flow/harness/pyrightconfig.json
+@@ -1,7 +1,6 @@
+ {
+     "include": [
+-        "src",
+-        "tests"
++        "src"
+     ],
+     "venvPath": ".",
+     "venv": ".venv",
+diff --git a/flow/harness/src/flow_server/agent/loop.py b/flow/harness/src/flow_server/agent/loop.py
+index 6cef049889..8399c9cdd6 100644
+--- a/flow/harness/src/flow_server/agent/loop.py
++++ b/flow/harness/src/flow_server/agent/loop.py
+@@ -325,6 +325,9 @@ async def _confirm_prompt(session: Session, tc: ToolCall, server_tools: dict[str
+ async def _call_client(session: Session, tc: ToolCall, mode: str) -> dict:
+ 	"""Dispatch to the client callback. mode="execute" runs a client-side tool;
+ 	mode="confirm" asks the client for its approval prompt without running it."""
++	url = session.config.callback_url
++	if not url:
++		raise RuntimeError(f"no callback_url configured; cannot dispatch client tool {tc.name!r}")
+ 	payload = {
+ 		"session_id": session.id,
+ 		"tool": tc.name,
+@@ -336,7 +339,7 @@ async def _call_client(session: Session, tc: ToolCall, mode: str) -> dict:
+ 	if session.config.callback_token:
+ 		headers["X-Harness-Token"] = session.config.callback_token
+ 	async with httpx.AsyncClient(timeout=120) as client:
+-		resp = await client.post(session.config.callback_url, json=payload, headers=headers)
++		resp = await client.post(url, json=payload, headers=headers)
+ 		resp.raise_for_status()
+ 		body = resp.json()
+ 		# a client may wrap its return in an envelope (Frappe uses {"message": ...})
+@@ -347,6 +350,7 @@ async def _call_client(session: Session, tc: ToolCall, mode: str) -> dict:
+ 
+ # --- transcript / helpers -------------------------------------------------
+ 
++
+ def _pending_calls(session: Session) -> list[PendingCall]:
+ 	"""The current unresolved approval batch, read from the durable log (survives restart,
+ 	honors any before-hook arg rewrite baked into the ApprovalRequired event)."""
+@@ -357,7 +361,7 @@ def _pending_calls(session: Session) -> list[PendingCall]:
+ 		if t == "approval_required":
+ 			pending = ApprovalRequired.model_validate(raw).calls
+ 		elif t == "tool_result":
+-			resolved.add(raw.get("tool_call_id"))
++			resolved.add(str(raw.get("tool_call_id")))
+ 	return [c for c in pending if c.id not in resolved]
+ 
+ 
+diff --git a/flow/harness/src/flow_server/events.py b/flow/harness/src/flow_server/events.py
+index 9ade55e562..271f0a59b9 100644
+--- a/flow/harness/src/flow_server/events.py
++++ b/flow/harness/src/flow_server/events.py
+@@ -11,7 +11,7 @@ from __future__ import annotations
+ 
+ from typing import Annotated, Literal
+ 
+-from pydantic import BaseModel, Field
++from pydantic import BaseModel, Field, TypeAdapter
+ 
+ 
+ class ToolCall(BaseModel):
+@@ -30,6 +30,7 @@ class _Event(BaseModel):
+ 
+ # --- durable events -------------------------------------------------------
+ 
++
+ class RunStarted(_Event):
+ 	type: Literal["run_started"] = "run_started"
+ 	run_id: str
+@@ -77,7 +78,7 @@ class PendingCall(BaseModel):
+ 
+ class ApprovalRequired(_Event):
+ 	"""The model called one or more confirmation-gated tools; the run pauses here until
+-    a `resume` supplies a decision (Approve / Deny / free-text redirect) per call."""
++	a `resume` supplies a decision (Approve / Deny / free-text redirect) per call."""
+ 
+ 	type: Literal["approval_required"] = "approval_required"
+ 	calls: list[PendingCall] = Field(default_factory=list)
+@@ -95,6 +96,7 @@ class RunError(_Event):
+ 
+ # --- live-only events -----------------------------------------------------
+ 
++
+ class TextDelta(_Event):
+ 	type: Literal["text_delta"] = "text_delta"
+ 	text: str
+@@ -108,7 +110,7 @@ class ToolCallStarted(_Event):
+ 	durable: bool = Field(default=False, exclude=True)
+ 
+ 
+-Event = Annotated[
++AnyEvent = (
+ 	RunStarted
+ 	| UserMessage
+ 	| AssistantMessage
+@@ -118,24 +120,14 @@ Event = Annotated[
+ 	| RunEnded
+ 	| RunError
+ 	| TextDelta
+-	| ToolCallStarted,
+-	Field(discriminator="type"),
+-]
+-
+-_TYPES = {
+-	"run_started": RunStarted,
+-	"user_message": UserMessage,
+-	"assistant_message": AssistantMessage,
+-	"tool_result": ToolResult,
+-	"usage": Usage,
+-	"approval_required": ApprovalRequired,
+-	"run_ended": RunEnded,
+-	"run_error": RunError,
+-	"text_delta": TextDelta,
+-	"tool_call_started": ToolCallStarted,
+-}
+-
+-
+-def parse_event(data: dict) -> _Event:
++	| ToolCallStarted
++)
++
++Event = Annotated[AnyEvent, Field(discriminator="type")]
++
++_ADAPTER: TypeAdapter[AnyEvent] = TypeAdapter(Event)
++
++
++def parse_event(data: dict) -> AnyEvent:
+ 	"""Rebuild a typed event from a persisted/log dict."""
+-	return _TYPES[data["type"]].model_validate(data)
++	return _ADAPTER.validate_python(data)
+diff --git a/flow/harness/src/flow_server/model/auth.py b/flow/harness/src/flow_server/model/auth.py
+index 7889c6a8e0..e0601de3ff 100644
+--- a/flow/harness/src/flow_server/model/auth.py
++++ b/flow/harness/src/flow_server/model/auth.py
+@@ -38,6 +38,7 @@ class NotAuthenticated(AuthError):
+ 
+ # --- PKCE + JWT helpers ---------------------------------------------------
+ 
++
+ @dataclass
+ class Pkce:
+ 	verifier: str
+@@ -69,6 +70,7 @@ def decode_jwt_claims(token: str) -> dict:
+ 
+ # --- runtime auth + provider interface ------------------------------------
+ 
++
+ @dataclass
+ class RuntimeAuth:
+ 	token: str
+@@ -162,6 +164,7 @@ def _refresh_lock(name: str) -> asyncio.Lock:
+ 
+ # --- shared token-endpoint call -------------------------------------------
+ 
++
+ async def post_token(url: str, data: dict, client: httpx.AsyncClient | None = None) -> dict:
+ 	"""POST a form-encoded body to an OAuth token endpoint and return the JSON."""
+ 	owns = client is None
+diff --git a/flow/harness/src/flow_server/model/catalog.py b/flow/harness/src/flow_server/model/catalog.py
+index 5a078587f3..f4eaf9dbad 100644
+--- a/flow/harness/src/flow_server/model/catalog.py
++++ b/flow/harness/src/flow_server/model/catalog.py
+@@ -42,9 +42,7 @@ PROVIDERS = (
+ )
+ 
+ _BY_ID = {provider.id: provider for provider in PROVIDERS}
+-_BY_PREFIX = {
+-	prefix: provider for provider in PROVIDERS for prefix in provider.model_prefixes
+-}
++_BY_PREFIX = {prefix: provider for provider in PROVIDERS for prefix in provider.model_prefixes}
+ 
+ 
+ def get_provider(provider_id: str) -> ProviderSpec | None:
+diff --git a/flow/harness/src/flow_server/model/model.py b/flow/harness/src/flow_server/model/model.py
+index 3f1b89770f..de571691bf 100644
+--- a/flow/harness/src/flow_server/model/model.py
++++ b/flow/harness/src/flow_server/model/model.py
+@@ -16,7 +16,7 @@ from __future__ import annotations
+ import abc
+ import json
+ from collections.abc import AsyncIterator
+-from typing import Any
++from typing import Any, cast
+ 
+ from flow_server.events import AssistantMessage, TextDelta, ToolCall, ToolCallStarted, Usage, _Event
+ 
+@@ -92,7 +92,9 @@ class LiteLLMModel(Model):
+ 		usage_obj: Any = None
+ 		cost = 0.0
+ 
+-		stream_iter = await litellm.acompletion(**kwargs)
++		# `stream=True` lives in kwargs, so litellm's overloads still resolve to the
++		# non-streaming ModelResponse; the runtime object is an async chunk iterator.
++		stream_iter = cast(AsyncIterator[Any], await litellm.acompletion(**kwargs))
+ 		async for chunk in stream_iter:
+ 			choices = _attr(chunk, "choices") or []
+ 			if choices:
+@@ -120,6 +122,7 @@ class LiteLLMModel(Model):
+ 
+ # --- litellm response helpers ---------------------------------------------
+ 
++
+ def _attr(obj: Any, key: str, default: Any = None) -> Any:
+ 	"""Read a field whether the litellm object exposes it as an attribute or a dict."""
+ 	if obj is None:
+diff --git a/flow/harness/src/flow_server/model/providers/codex.py b/flow/harness/src/flow_server/model/providers/codex.py
+index a8b7208873..cf4b9100ef 100644
+--- a/flow/harness/src/flow_server/model/providers/codex.py
++++ b/flow/harness/src/flow_server/model/providers/codex.py
+@@ -189,9 +189,7 @@ class _ToolBuilder:
+ 		return _tool_call(self.id, self.name, self.arguments)
+ 
+ 
+-async def _codex_events(
+-	response: httpx.Response, *, emit_deltas: bool
+-) -> AsyncIterator[_Event]:
++async def _codex_events(response: httpx.Response, *, emit_deltas: bool) -> AsyncIterator[_Event]:
+ 	text_parts: list[str] = []
+ 	builders: dict[str, _ToolBuilder] = {}
+ 	completed: set[str] = set()
+@@ -243,11 +241,7 @@ async def _codex_events(
+ 				if builder.id not in completed:
+ 					tool_calls.append(builder.build())
+ 					completed.add(builder.id)
+-			elif (
+-				isinstance(item, Mapping)
+-				and item.get("type") == "message"
+-				and not text_parts
+-			):
++			elif isinstance(item, Mapping) and item.get("type") == "message" and not text_parts:
+ 				text = _done_text(item)
+ 				if text:
+ 					text_parts.append(text)
+diff --git a/flow/harness/src/flow_server/server/app.py b/flow/harness/src/flow_server/server/app.py
+index 7c9da3da05..610092a0c6 100644
+--- a/flow/harness/src/flow_server/server/app.py
++++ b/flow/harness/src/flow_server/server/app.py
+@@ -44,6 +44,7 @@ def create_app(store: SessionStore, *, auth_token: str | None = None) -> FastAPI
+ 	app = FastAPI(title="flow_server", version="0.1.0")
+ 
+ 	if auth_token:
++
+ 		@app.middleware("http")
+ 		async def authenticate(request: Request, call_next):
+ 			if request.url.path == "/healthz":
+diff --git a/flow/harness/src/flow_server/session/store.py b/flow/harness/src/flow_server/session/store.py
+index 1469a87aa6..6be729cb1f 100644
+--- a/flow/harness/src/flow_server/session/store.py
++++ b/flow/harness/src/flow_server/session/store.py
+@@ -230,10 +230,9 @@ def _rebuild_messages(log: SessionLog) -> list[dict]:
+ 	messages: list[dict] = []
+ 	for raw in log.read_since(0):
+ 		ev = parse_event(raw)
+-		t = ev.type
+-		if t == "user_message":
++		if ev.type == "user_message":
+ 			messages.append({"role": "user", "content": ev.content})
+-		elif t == "assistant_message":
++		elif ev.type == "assistant_message":
+ 			msg: dict = {"role": "assistant", "content": ev.text or None}
+ 			if ev.provider_data:
+ 				msg["provider_data"] = ev.provider_data
+@@ -247,7 +246,7 @@ def _rebuild_messages(log: SessionLog) -> list[dict]:
+ 					for tc in ev.tool_calls
+ 				]
+ 			messages.append(msg)
+-		elif t == "tool_result":
++		elif ev.type == "tool_result":
+ 			messages.append(
+ 				{"role": "tool", "tool_call_id": ev.tool_call_id, "content": ev.content}
+ 			)
+diff --git a/flow/harness/src/flow_server/tools/builtins/edit.py b/flow/harness/src/flow_server/tools/builtins/edit.py
+index 8a919d87be..9c6e63291b 100644
+--- a/flow/harness/src/flow_server/tools/builtins/edit.py
++++ b/flow/harness/src/flow_server/tools/builtins/edit.py
+@@ -27,7 +27,7 @@ async def edit(path: str, edits: list[Replacement], *, ctx: ToolContext) -> Tool
+ 	with open(full, encoding="utf-8", newline="") as f:
+ 		raw = f.read()
+ 	bom = "\ufeff" if raw.startswith("\ufeff") else ""
+-	content = raw[len(bom):]
++	content = raw[len(bom) :]
+ 	ending = detect_ending(content)
+ 	norm = to_lf(content)
+ 
+diff --git a/flow/harness/src/flow_server/tools/tool.py b/flow/harness/src/flow_server/tools/tool.py
+index e14ba68d4c..d6cf6be271 100644
+--- a/flow/harness/src/flow_server/tools/tool.py
++++ b/flow/harness/src/flow_server/tools/tool.py
+@@ -17,7 +17,7 @@ import types
+ from collections.abc import Awaitable, Callable
+ from dataclasses import dataclass, field
+ from enum import Enum
+-from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
++from typing import Any, Literal, Union, get_args, get_origin, get_type_hints, overload
+ 
+ from pydantic import BaseModel, ConfigDict, validate_call
+ 
+@@ -67,6 +67,20 @@ class Tool:
+ 		}
+ 
+ 
++@overload
++def tool(func: Callable[..., Awaitable[ToolResult]], /) -> Tool: ...
++
++
++@overload
++def tool(
++	*,
++	name: str | None = None,
++	description: str | None = None,
++	requires_confirmation: bool = False,
++	confirm_prompt: Callable[[dict[str, Any]], str] | None = None,
++) -> Callable[[Callable[..., Awaitable[ToolResult]]], Tool]: ...
++
++
+ def tool(
+ 	func: Callable[..., Awaitable[ToolResult]] | None = None,
+ 	*,
+diff --git a/flow/harness/tests/test_auth.py b/flow/harness/tests/test_auth.py
+index ae25571e75..d7c8d22a87 100644
+--- a/flow/harness/tests/test_auth.py
++++ b/flow/harness/tests/test_auth.py
+@@ -35,6 +35,7 @@ def _mock_client(handler):
+ 
+ # --- credential store -----------------------------------------------------
+ 
++
+ def test_credential_store_roundtrip(tmp_path):
+ 	store = CredentialStore(str(tmp_path / "creds.json"))
+ 	assert store.get("codex") is None
+@@ -75,6 +76,7 @@ def test_credential_store_repairs_file_permissions(tmp_path):
+ 
+ # --- pkce + jwt -----------------------------------------------------------
+ 
++
+ def test_generate_pkce_is_s256():
+ 	pkce = generate_pkce()
+ 	expected = base64.urlsafe_b64encode(hashlib.sha256(pkce.verifier.encode()).digest())
+@@ -101,6 +103,7 @@ def test_account_id_extraction_variants():
+ 
+ # --- codex auth provider --------------------------------------------------
+ 
++
+ def test_codex_authorize_url():
+ 	url = get_auth_provider("codex").authorize_url(challenge="CH", state="ST")
+ 	assert url.startswith("https://auth.openai.com/oauth/authorize?")
+@@ -165,6 +168,7 @@ def test_codex_runtime_auth_headers():
+ 
+ # --- resolver (refresh-with-skew) -----------------------------------------
+ 
++
+ async def test_resolve_auth_requires_login(tmp_path):
+ 	store = CredentialStore(str(tmp_path / "c.json"))
+ 	with pytest.raises(NotAuthenticated):
+@@ -242,6 +246,7 @@ def test_codex_runtime_auth_requires_account_id():
+ 
+ # --- model auth resolution ------------------------------------------------
+ 
++
+ async def test_model_auth_prefers_stored_key_over_environment(tmp_path, monkeypatch):
+ 	store = CredentialStore(str(tmp_path / "c.json"))
+ 	store.set_api_key("anthropic", "stored")
+@@ -280,8 +285,6 @@ async def test_explicit_credential_id_supports_custom_key(tmp_path):
+ 	store = CredentialStore(str(tmp_path / "c.json"))
+ 	store.set_api_key("my-proxy", "proxy-key")
+ 
+-	resolved = await resolve_model_auth(
+-		"openai-compatible/custom", store, credential_id="my-proxy"
+-	)
++	resolved = await resolve_model_auth("openai-compatible/custom", store, credential_id="my-proxy")
+ 	assert resolved.api_key == "proxy-key"
+ 	assert resolved.provider_id == "my-proxy"
+diff --git a/flow/harness/tests/test_cli_auth.py b/flow/harness/tests/test_cli_auth.py
+index 95fe1c6303..5ded6a1e01 100644
+--- a/flow/harness/tests/test_cli_auth.py
++++ b/flow/harness/tests/test_cli_auth.py
+@@ -18,9 +18,7 @@ def test_api_key_login_status_and_logout(tmp_path, monkeypatch, capsys):
+ 	assert store.get("openai") is None
+ 
+ 
+-def test_provider_status_uses_environment_without_revealing_value(
+-	tmp_path, monkeypatch, capsys
+-):
++def test_provider_status_uses_environment_without_revealing_value(tmp_path, monkeypatch, capsys):
+ 	store = CredentialStore(str(tmp_path / "credentials.json"))
+ 	monkeypatch.setenv("ANTHROPIC_API_KEY", "do-not-print")
+ 
+diff --git a/flow/harness/tests/test_config.py b/flow/harness/tests/test_config.py
+index 201d0709a4..beab24d23d 100644
+--- a/flow/harness/tests/test_config.py
++++ b/flow/harness/tests/test_config.py
+@@ -7,8 +7,6 @@ from flow_server.agent import Agent
+ 
+ def test_server_state_defaults_are_user_global():
+ 	assert config.DEFAULT_DATA_DIR == os.path.expanduser("~/.flow/server")
+-	assert config.DEFAULT_CREDENTIALS_PATH == os.path.expanduser(
+-		"~/.flow/server/credentials.json"
+-	)
++	assert config.DEFAULT_CREDENTIALS_PATH == os.path.expanduser("~/.flow/server/credentials.json")
+ 	assert os.path.dirname(config.DEFAULT_CREDENTIALS_PATH) == config.DEFAULT_DATA_DIR
+ 	assert inspect.signature(Agent).parameters["data_dir"].default == config.DATA_DIR
+diff --git a/flow/harness/tests/test_model.py b/flow/harness/tests/test_model.py
+index d8615ffde5..4dbb92078a 100644
+--- a/flow/harness/tests/test_model.py
++++ b/flow/harness/tests/test_model.py
+@@ -28,9 +28,7 @@ async def test_mock_streaming_sequence():
+ 
+ 
+ async def test_mock_non_streaming_has_no_deltas():
+-	events = await _collect(
+-		MockModel().run([{"role": "user", "content": "hi"}], stream=False)
+-	)
++	events = await _collect(MockModel().run([{"role": "user", "content": "hi"}], stream=False))
+ 	assert [e.type for e in events] == ["assistant_message", "usage"]
+ 
+ 
+diff --git a/flow/harness/tests/test_schema.py b/flow/harness/tests/test_schema.py
+index 65698daa24..5ee4bdf468 100644
+--- a/flow/harness/tests/test_schema.py
++++ b/flow/harness/tests/test_schema.py
+@@ -92,6 +92,7 @@ def test_ctx_and_varargs_skipped():
+ 
+ # --- @tool decorator + Tool --------------------------------------------------
+ 
++
+ def test_tool_decorator_derives_name_and_description():
+ 	@tool
+ 	async def do_thing(x: int, *, ctx: ToolContext) -> str:
+diff --git a/flow/harness/uv.lock b/flow/harness/uv.lock
+index feadf7005c..b970679177 100644
+--- a/flow/harness/uv.lock
++++ b/flow/harness/uv.lock
+@@ -396,6 +396,7 @@ dependencies = [
+ 
+ [package.optional-dependencies]
+ dev = [
++    { name = "pyright" },
+     { name = "pytest" },
+     { name = "pytest-asyncio" },
+     { name = "ruff" },
+@@ -407,6 +408,7 @@ requires-dist = [
+     { name = "httpx", specifier = ">=0.28" },
+     { name = "litellm", specifier = ">=1.60" },
+     { name = "pydantic", specifier = ">=2.9" },
++    { name = "pyright", marker = "extra == 'dev'", specifier = ">=1.1.390" },
+     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3" },
+     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
+     { name = "redis", specifier = ">=5.0" },
+@@ -986,6 +988,15 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/81/08/7036c080d7117f28a4af526d794aab6a84463126db031b007717c1a6676e/multidict-6.7.1-py3-none-any.whl", hash = "sha256:55d97cc6dae627efa6a6e548885712d4864b81110ac76fa4e534c03819fa4a56", size = 12319, upload-time = "2026-01-26T02:46:44.004Z" },
+ ]
+ 
++[[package]]
++name = "nodeenv"
++version = "1.10.0"
++source = { registry = "https://pypi.org/simple" }
++sdist = { url = "https://files.pythonhosted.org/packages/24/bf/d1bda4f6168e0b2e9e5958945e01910052158313224ada5ce1fb2e1113b8/nodeenv-1.10.0.tar.gz", hash = "sha256:996c191ad80897d076bdfba80a41994c2b47c68e224c542b48feba42ba00f8bb", size = 55611, upload-time = "2025-12-20T14:08:54.006Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/88/b2/d0896bdcdc8d28a7fc5717c305f1a861c26e18c05047949fb371034d98bd/nodeenv-1.10.0-py2.py3-none-any.whl", hash = "sha256:5bb13e3eed2923615535339b3c620e76779af4cb4c6a90deccc9e36b274d3827", size = 23438, upload-time = "2025-12-20T14:08:52.782Z" },
++]
++
+ [[package]]
+ name = "openai"
+ version = "2.47.0"
+@@ -1260,6 +1271,19 @@ wheels = [
+     { url = "https://files.pythonhosted.org/packages/f4/7e/a72dd26f3b0f4f2bf1dd8923c85f7ceb43172af56d63c7383eb62b332364/pygments-2.20.0-py3-none-any.whl", hash = "sha256:81a9e26dd42fd28a23a2d169d86d7ac03b46e2f8b59ed4698fb4785f946d0176", size = 1231151, upload-time = "2026-03-29T13:29:30.038Z" },
+ ]
+ 
++[[package]]
++name = "pyright"
++version = "1.1.411"
++source = { registry = "https://pypi.org/simple" }
++dependencies = [
++    { name = "nodeenv" },
++    { name = "typing-extensions" },
++]
++sdist = { url = "https://files.pythonhosted.org/packages/7e/ab/265f7dc69d28113ebba19092e57b075f41543b2ed048429c5f56e2b88eac/pyright-1.1.411.tar.gz", hash = "sha256:d885a0551f2e763b089a02702174e7f4ba77548cddabc972ab86d1f7f1b0f998", size = 4112861, upload-time = "2026-06-25T02:14:06.37Z" }
++wheels = [
++    { url = "https://files.pythonhosted.org/packages/0a/49/385be530a6a5b78d1cbcd5c2e38debc8959a2fc6bdb716f4e581002979fc/pyright-1.1.411-py3-none-any.whl", hash = "sha256:dc7c72a8e2700c55baa127554040e067041ea53ccfd50bf96308cc4291c7d5d9", size = 6181526, upload-time = "2026-06-25T02:14:04.691Z" },
++]
++
+ [[package]]
+ name = "pytest"
+ version = "9.1.1"

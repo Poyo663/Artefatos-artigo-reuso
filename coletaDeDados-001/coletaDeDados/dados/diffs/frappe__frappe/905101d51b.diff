@@ -1,0 +1,248 @@
+diff --git a/studio/cypress/component/completion-gating.cy.ts b/studio/cypress/component/completion-gating.cy.ts
+index 35a04c1b09..bda25bbe12 100644
+--- a/studio/cypress/component/completion-gating.cy.ts
++++ b/studio/cypress/component/completion-gating.cy.ts
+@@ -3,8 +3,11 @@ import { EditorState } from "@codemirror/state"
+ import { CompletionContext } from "@codemirror/autocomplete"
+ import { ensureSyntaxTree } from "@codemirror/language"
+ import { javascript } from "@codemirror/lang-javascript"
+-import { isInsideDynamicValue, isInsideFunctionExpression } from "@/utils/autocompletions"
+-import { useDynamicValueCompletions } from "@/utils/useStudioCompletions"
++import {
++	isInsideDynamicValue,
++	isInsideFunctionExpression,
++	useDynamicValueCompletions,
++} from "@/utils/useStudioCompletions"
+ import { pinia } from "../support/component"
+ 
+ // "|" marks the cursor position
+@@ -74,21 +77,24 @@ describe("prop editor completion gating", () => {
+ 	describe("useDynamicValueCompletions", () => {
+ 		before(() => setActivePinia(pinia))
+ 
+-		it("returns nothing in static text", async () => {
+-			const getCompletions = useDynamicValueCompletions()
+-			expect(await getCompletions(contextAt('{ icon: "sta|r" }'))).to.be.null
++		const getSources = () => useDynamicValueCompletions()()
++
++		it("no source fires in static text", async () => {
++			for (const source of getSources()) {
++				expect(await source(contextAt('{ icon: "sta|r" }'))).to.be.null
++			}
+ 		})
+ 
+-		it("includes window globals inside {{ }}", async () => {
+-			const getCompletions = useDynamicValueCompletions()
+-			const result = await getCompletions(contextAt("{{ setTime| }}"))
++		it("window source suggests globals inside {{ }}", async () => {
++			const [, windowSource] = getSources()
++			const result = await windowSource(contextAt("{{ setTime| }}"))
+ 			const labels = result!.options.map((option) => option.label)
+ 			expect(labels).to.include("setTimeout")
+ 		})
+ 
+-		it("includes studio sources inside {{ }}", async () => {
+-			const getCompletions = useDynamicValueCompletions()
+-			const result = await getCompletions(contextAt("{{ rou| }}"))
++		it("studio source suggests route/router inside {{ }}", async () => {
++			const [studioSource] = getSources()
++			const result = await studioSource(contextAt("{{ rou| }}"))
+ 			const labels = result!.options.map((option) => option.label)
+ 			expect(labels).to.include("route").and.to.include("router")
+ 		})
+diff --git a/studio/src/components/Code.vue b/studio/src/components/Code.vue
+index c81cb7a822..af5c2274e9 100644
+--- a/studio/src/components/Code.vue
++++ b/studio/src/components/Code.vue
+@@ -75,7 +75,7 @@ const props = withDefaults(
+ 		autofocus?: boolean
+ 		showSaveButton?: boolean
+ 		showLineNumbers?: boolean
+-		completions?: Function | null
++		completions?: CompletionSource | CompletionSource[] | null
+ 		// when set, `completions` replaces ALL built-in sources (language snippets, window scope)
+ 		overrideCompletions?: boolean
+ 		label?: string
+@@ -149,10 +149,9 @@ const syncToParent = () => {
+ // -- Language Extension --
+ let languageConf = new Compartment()
+ const loadLanguage = async (type: string): Promise<Extension> => {
+-	// The user-provided completion source (page-script bindings, etc.), scoped to a sublanguage.
++	// The user-provided completion sources (page-script bindings, etc.), scoped to a sublanguage.
+ 	const customCompletions = (language: LRLanguage) => {
+-		if (!props.completions) return []
+-		return language.data.of({ autocomplete: props.completions })
++		return completionSources.value.map((source) => language.data.of({ autocomplete: source }))
+ 	}
+ 
+ 	// Completions inside a <script>/JS region: the custom source plus window globals (private keys
+@@ -290,13 +289,14 @@ const getAutocompletionOptions = () => {
+ 		closeOnBlur: false,
+ 		icons: false,
+ 		optionClass: () => "flex h-7 !px-2 items-center rounded !text-ink-gray-5",
+-		...(props.overrideCompletions && { override: [overrideCompletionSource] }),
++		...(props.overrideCompletions && { override: completionSources.value }),
+ 	})
+ }
+ 
+-const overrideCompletionSource = (context: CompletionContext) => {
+-	return props.completions?.(context) ?? null
+-}
++const completionSources = computed<CompletionSource[]>(() => {
++	if (!props.completions) return []
++	return Array.isArray(props.completions) ? props.completions : [props.completions]
++})
+ 
+ const customIndent = indentService.of((context: any, pos: number) => {
+ 	/* helper to indent correctly inside objects because codemirror fails to do it for a bare object literal */
+diff --git a/studio/src/components/PropsEditor.vue b/studio/src/components/PropsEditor.vue
+index 6e4cf24d8a..0b007383be 100644
+--- a/studio/src/components/PropsEditor.vue
++++ b/studio/src/components/PropsEditor.vue
+@@ -63,9 +63,7 @@
+ 						:placeholder="isMixed(propName) ? 'Mixed' : undefined"
+ 						@update:modelValue="(newValue) => handlePropUpdate(propName, newValue)"
+ 						:required="config.required"
+-						:completions="
+-							(context: CompletionContext) => getDynamicValueCompletions(context, block?.getCompletions())
+-						"
++						:completions="getDynamicValueCompletions(() => block?.getCompletions())"
+ 						:overrideCompletions="true"
+ 						:showLineNumbers="false"
+ 						class="overflow-hidden"
+diff --git a/studio/src/pages/StudioPage.vue b/studio/src/pages/StudioPage.vue
+index a95ce6b775..3b5d43e8e8 100644
+--- a/studio/src/pages/StudioPage.vue
++++ b/studio/src/pages/StudioPage.vue
+@@ -153,10 +153,7 @@
+ 					label="Edit Code"
+ 					:showLineNumbers="true"
+ 					:showSaveButton="true"
+-					:completions="
+-						(context: CompletionContext) =>
+-							getDynamicValueCompletions(context, canvasStore.editableBlock?.getCompletions())
+-					"
++					:completions="getDynamicValueCompletions(() => canvasStore.editableBlock?.getCompletions())"
+ 					:overrideCompletions="true"
+ 					@save="
+ 						(val) => {
+diff --git a/studio/src/utils/autocompletions.ts b/studio/src/utils/autocompletions.ts
+index 7566f1f0f2..225f8cb15b 100644
+--- a/studio/src/utils/autocompletions.ts
++++ b/studio/src/utils/autocompletions.ts
+@@ -1,27 +1,6 @@
+ import type { Completion, CompletionContext } from "@codemirror/autocomplete"
+-import { syntaxTree } from "@codemirror/language"
+-import type { SyntaxNode } from "@lezer/common"
+ import type { CompletionSource } from "@/types"
+ 
+-export const isInsideDynamicValue = (context: CompletionContext) => {
+-	const textBeforeCursor = context.state.doc.sliceString(0, context.pos)
+-	const lastOpening = textBeforeCursor.lastIndexOf("{{")
+-	if (lastOpening === -1) return false
+-	return textBeforeCursor.lastIndexOf("}}") < lastOpening
+-}
+-
+-// matches the function-expression prop values evaluated by stringToFunction at render time
+-const FUNCTION_NODE_NAMES = ["ArrowFunction", "FunctionExpression", "FunctionDeclaration"]
+-
+-export const isInsideFunctionExpression = (context: CompletionContext) => {
+-	let node: SyntaxNode | null = syntaxTree(context.state).resolveInner(context.pos, -1)
+-	while (node) {
+-		if (FUNCTION_NODE_NAMES.includes(node.name)) return true
+-		node = node.parent
+-	}
+-	return false
+-}
+-
+ export const getCompletions = (context: CompletionContext, sources?: CompletionSource[]) => {
+ 	const line = context.state.doc.lineAt(context.pos)
+ 	const lineText = line.text
+diff --git a/studio/src/utils/useStudioCompletions.ts b/studio/src/utils/useStudioCompletions.ts
+index 9ab1118fb7..ff27337676 100644
+--- a/studio/src/utils/useStudioCompletions.ts
++++ b/studio/src/utils/useStudioCompletions.ts
+@@ -3,9 +3,11 @@ import useCodeStore from "@/stores/codeStore"
+ import type { CompletionSource } from "@/types"
+ import { isPrivateKey } from "@/utils/helpers"
+ import { getBindingType } from "@/utils/parseCode"
+-import { getCompletions, isInsideDynamicValue, isInsideFunctionExpression } from "./autocompletions"
++import { getCompletions } from "./autocompletions"
+ import { vueApiSources } from "./vueApiCompletions"
+-import type { Completion, CompletionContext } from "@codemirror/autocomplete"
++import type { CompletionContext, CompletionSource as CMCompletionSource } from "@codemirror/autocomplete"
++import { syntaxTree } from "@codemirror/language"
++import type { SyntaxNode } from "@lezer/common"
+ import * as globalUtils from "@/utils/globalUtils"
+ 
+ export const useStudioCompletions = (canEditValues: boolean = false, includeVueApis: boolean = false) => {
+@@ -150,17 +152,45 @@ export const useStudioCompletions = (canEditValues: boolean = false, includeVueA
+ 	}
+ }
+ 
+-// For static prop values (code/array fieldtypes): suggest only inside the contexts that are
+-// evaluated at render time — {{ }} expressions and inline function values. Window globals are
+-// included since those contexts evaluate in the normal scope chain.
++// For static prop values (code/array fieldtypes): completion sources that only fire inside the
++// contexts evaluated at render time — {{ }} expressions and inline function values. Window globals
++// are included since those contexts evaluate in the normal scope chain.
+ export const useDynamicValueCompletions = () => {
+ 	const getStudioCompletions = useStudioCompletions()
+ 
+-	return async (context: CompletionContext, customSources: CompletionSource[] = []) => {
+-		if (!isInsideDynamicValue(context) && !isInsideFunctionExpression(context)) return null
+-		const studioResult = getStudioCompletions(context, customSources)
+-		return mergeCompletionResults(studioResult, await getWindowCompletions(context))
++	return (getCustomSources: () => CompletionSource[] | undefined = () => []): CMCompletionSource[] => [
++		(context) => {
++			if (!isInsideDynamicContext(context)) return null
++			return getStudioCompletions(context, getCustomSources() ?? [])
++		},
++		(context) => {
++			if (!isInsideDynamicContext(context)) return null
++			return getWindowCompletions(context)
++		},
++	]
++}
++
++const isInsideDynamicContext = (context: CompletionContext) => {
++	return isInsideDynamicValue(context) || isInsideFunctionExpression(context)
++}
++
++export const isInsideDynamicValue = (context: CompletionContext) => {
++	const textBeforeCursor = context.state.doc.sliceString(0, context.pos)
++	const lastOpening = textBeforeCursor.lastIndexOf("{{")
++	if (lastOpening === -1) return false
++	return textBeforeCursor.lastIndexOf("}}") < lastOpening
++}
++
++// matches the function-expression prop values evaluated by stringToFunction at render time
++const FUNCTION_NODE_NAMES = ["ArrowFunction", "FunctionExpression", "FunctionDeclaration"]
++
++export const isInsideFunctionExpression = (context: CompletionContext) => {
++	let node: SyntaxNode | null = syntaxTree(context.state).resolveInner(context.pos, -1)
++	while (node) {
++		if (FUNCTION_NODE_NAMES.includes(node.name)) return true
++		node = node.parent
+ 	}
++	return false
+ }
+ 
+ const getWindowCompletions = async (context: CompletionContext) => {
+@@ -169,15 +199,4 @@ const getWindowCompletions = async (context: CompletionContext) => {
+ 	const result = await scopeCompletionSource(window)(context)
+ 	if (!result) return null
+ 	return { ...result, options: result.options.filter((option) => !isPrivateKey(option.label)) }
+-}
+-
+-const mergeCompletionResults = <T extends { from: number; options: readonly Completion[] }>(
+-	a: T | null,
+-	b: T | null,
+-) => {
+-	if (!a) return b
+-	if (!b) return a
+-	// results anchored at different positions can't be combined; prefer studio completions
+-	if (a.from !== b.from) return a
+-	return { ...a, options: [...a.options, ...b.options] }
+ }
+\ No newline at end of file

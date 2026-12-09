@@ -1,0 +1,551 @@
+diff --git a/.pre-commit-config.yaml b/.pre-commit-config.yaml
+index 93dd1acc6..0eb98cb34 100644
+--- a/.pre-commit-config.yaml
++++ b/.pre-commit-config.yaml
+@@ -41,6 +41,12 @@ repos:
+         args: ["--skip", "*.mjs"]
+         exclude: ^(openlibrary/plugins/upstream/utils\.py|openlibrary/catalog/marc/parse\.py|openlibrary/catalog/add_book/match\.py)$
+ 
++  - repo: https://github.com/djlint/djLint
++    rev: v1.38.1
++    hooks:
++      - id: djlint-reformat-jinja
++      - id: djlint-jinja
++
+   - repo: https://github.com/abravalheri/validate-pyproject
+     rev: v0.25
+     hooks:
+@@ -104,12 +110,13 @@ repos:
+       name: Generate POT
+       description: This hook generates the .pot file for internationalization.
+       entry: python ./scripts/i18n-messages extract --skip-untracked
+-      types_or: [python, html]
++      types_or: [python, html, jinja]
+       language: python
+       pass_filenames: false
+       # Dependencies must be manually updated to match versions in requirements.txt
+       additional_dependencies:
+         - Babel==2.18.0
++        - Jinja2==3.1.6
+         - multipart==1.3.1
+         - "git+https://github.com/webpy/webpy.git@2598dfe693ff931a9c67196f0b904b13637ec19f"
+         - fastapi==0.136.1 # annoyingly, these three needed to be added when we started using contextvars in i18n files
+diff --git a/openlibrary/core/jinja.py b/openlibrary/core/jinja.py
+new file mode 100644
+index 000000000..aeed481b7
+--- /dev/null
++++ b/openlibrary/core/jinja.py
+@@ -0,0 +1,30 @@
++from functools import cache as functools_cache
++from pathlib import Path
++
++from jinja2 import Environment, FileSystemLoader, StrictUndefined
++
++
++@functools_cache
++def get_jinja_env() -> Environment:
++    """Lazily initialize and return the Jinja2 environment (cached after first call).
++
++    Per Jinja docs, a single Environment instance should be reused to take
++    advantage of template compilation caching.
++    """
++    from openlibrary.i18n import gettext as _
++
++    env = Environment(
++        loader=FileSystemLoader(Path(__file__).resolve().parents[1] / "macros"),
++        autoescape=True,
++        undefined=StrictUndefined,
++        trim_blocks=True,
++        lstrip_blocks=True,
++    )
++    # Note on ``env.globals``:
++    # Only register a callable here when it is used by roughly 10 or more
++    # templates. For one-off helpers, pass the function as a keyword argument
++    # to ``template.render(...)`` at the call site instead. This keeps the
++    # shared env's surface area small and makes template dependencies
++    # explicit and easy to grep for at the render call.
++    env.globals["_"] = _
++    return env
+diff --git a/openlibrary/fastapi/partials.py b/openlibrary/fastapi/partials.py
+index 71e8f371e..0f7ac0c9c 100644
+--- a/openlibrary/fastapi/partials.py
++++ b/openlibrary/fastapi/partials.py
+@@ -53,29 +53,19 @@ async def search_facets_partial(
+ 
+ @router.get("/partials/AffiliateLinks.json", include_in_schema=SHOW_PARTIALS_IN_SCHEMA)
+ async def affiliate_links_partial(
+-    data: Annotated[str, Query(description="JSON-encoded data with book information")],
++    title: Annotated[str, Query(description="Book title")],
++    isbn: Annotated[str | None, Query(description="ISBN-13 or ISBN-10")] = None,
++    asin: Annotated[str | None, Query(description="Amazon ASIN")] = None,
++    prices: Annotated[bool, Query(description="Whether to fetch live prices")] = False,
+ ) -> dict:
+     """
+     Get affiliate links HTML for a book.
+-
+-    The data parameter should contain:
+-    - args: list with [title, opts] where opts is a dict with optional isbn
+     """
+-    try:
+-        parsed_data = json.loads(data)
+-    except json.JSONDecodeError:
+-        raise HTTPException(status_code=400, detail="Invalid JSON in data parameter")
+-
+-    args = parsed_data.get("args", [])
+-    if len(args) < 2:
+-        raise HTTPException(status_code=400, detail="Expected at least 2 arguments")
+-
+-    title, opts = args[0], args[1]
+     return await AffiliateLinksPartial.generate_async(
+         title=title,
+-        isbn=opts.get("isbn", None),
+-        asin=opts.get("asin", None),
+-        prices=opts.get("prices", False),
++        isbn=isbn,
++        asin=asin,
++        prices=prices,
+     )
+ 
+ 
+diff --git a/openlibrary/i18n/__init__.py b/openlibrary/i18n/__init__.py
+index f497cea39..19122124b 100644
+--- a/openlibrary/i18n/__init__.py
++++ b/openlibrary/i18n/__init__.py
+@@ -42,7 +42,7 @@ def warning_color_fn(text: str) -> str:
+     return "\033[93m" + text + "\033[0m"
+ 
+ 
+-def get_untracked_files(dirs: list[str], extensions: tuple[str, str] | str) -> set[Path]:
++def get_untracked_files(dirs: list[str], extensions: tuple[str, ...] | str) -> set[Path]:
+     """Returns a set of all currently untracked files with specified extension(s)."""
+     untracked_files = {
+         Path(line)
+@@ -158,12 +158,16 @@ def extract_messages(sources: list[str], verbose: bool, skip_untracked: bool):
+         copyright_holder="Internet Archive",
+         creation_date=fixed_creation_date,
+     )
+-    METHODS = [("**.py", "python"), ("**.html", "openlibrary.i18n:extract_templetor")]
++    METHODS = [
++        ("**.py", "python"),
++        ("**.html", "openlibrary.i18n:extract_templetor"),
++        ("**.jinja", "jinja2.ext:babel_extract"),
++    ]
+     COMMENT_TAGS = ["NOTE:"]
+ 
+     skipped_files = set()
+     if skip_untracked:
+-        skipped_files = get_untracked_files(sources, (".py", ".html"))
++        skipped_files = get_untracked_files(sources, (".py", ".html", ".jinja"))
+ 
+     for source in map(Path, sources):
+         counts: dict[Path, int] = {}
+diff --git a/openlibrary/i18n/messages.pot b/openlibrary/i18n/messages.pot
+index 830c26f9e..290c170b9 100644
+--- a/openlibrary/i18n/messages.pot
++++ b/openlibrary/i18n/messages.pot
+@@ -4710,7 +4710,7 @@ msgid ""
+ " page for every book ever published."
+ msgstr ""
+ 
+-#: AffiliateLinks.html home/about.html search/work_search_facets.html
++#: AffiliateLinks.html.jinja home/about.html search/work_search_facets.html
+ msgid "More"
+ msgstr ""
+ 
+@@ -7686,15 +7686,17 @@ msgstr ""
+ msgid "Add another edition?"
+ msgstr ""
+ 
+-#: AffiliateLinks.html
++#: AffiliateLinks.html.jinja
+ #, python-format
+ msgid "Look for this edition for sale at %(store)s"
+ msgstr ""
+ 
+-#: AffiliateLinks.html
+-msgid ""
+-"When you buy books using these links the Internet Archive may earn a <a "
+-"class=\"nostyle\" href=\"/help/faq/about#selling\">small commission</a>."
++#: AffiliateLinks.html.jinja
++msgid "When you buy books using these links the Internet Archive may earn a"
++msgstr ""
++
++#: AffiliateLinks.html.jinja
++msgid "small commission"
+ msgstr ""
+ 
+ #: AffiliateLinksLoadingIndicator.html
+diff --git a/openlibrary/macros/AffiliateLinks.html b/openlibrary/macros/AffiliateLinks.html
+deleted file mode 100644
+index 48b353b46..000000000
+--- a/openlibrary/macros/AffiliateLinks.html
++++ /dev/null
+@@ -1,31 +0,0 @@
+-$def with (primary_stores, more_stores)
+-
+-$def affiliate_link(store):
+-  <li class="prices-$store.key">
+-      <a href="$store.link"
+-         title="$_('Look for this edition for sale at %(store)s', store=store.name)"
+-         data-ol-link-track="BuyLink|$store.analytics_key"
+-         target="_blank" rel="noopener noreferrer">$store.name</a>
+-
+-      $if store.price:
+-        <br>
+-        <span name="price">$store.price$store.price_note</span>
+-  </li>
+-
+-<span class="affiliate-links-section">
+-  <ul class="buy-options-table">
+-      $for store in primary_stores:
+-        $:affiliate_link(store)
+-      $if more_stores:
+-        <li class="more">
+-          <details>
+-            <summary>$_('More')</summary>
+-            <ul>
+-              $for store in more_stores:
+-                $:affiliate_link(store)
+-            </ul>
+-          </details>
+-        </li>
+-  </ul>
+-  <small>$:_('When you buy books using these links the Internet Archive may earn a <a class="nostyle" href="/help/faq/about#selling">small commission</a>.')</small>
+-</span>
+diff --git a/openlibrary/macros/AffiliateLinks.html.jinja b/openlibrary/macros/AffiliateLinks.html.jinja
+new file mode 100644
+index 000000000..730705f11
+--- /dev/null
++++ b/openlibrary/macros/AffiliateLinks.html.jinja
+@@ -0,0 +1,32 @@
++{% macro affiliate_link(store) %}
++    <li class="prices-{{ store.key }}">
++        <a href="{{ store.link }}"
++           title="{{ _('Look for this edition for sale at %(store)s', store=store.name) }}"
++           data-ol-link-track="BuyLink|{{ store.analytics_key }}"
++           target="_blank"
++           rel="noopener noreferrer">{{ store.name }}</a>
++        {% if store.price %}
++            <br>
++            <span name="price">{{ store.price }}{{ store.price_note }}</span>
++        {% endif %}
++    </li>
++{% endmacro %}
++<span class="affiliate-links-section">
++    <ul class="buy-options-table">
++        {% for store in primary_stores %}{{ affiliate_link(store) | safe }}{% endfor %}
++        {% if more_stores %}
++            <li class="more">
++                <details>
++                    <summary>{{ _("More") }}</summary>
++                    <ul>
++                        {% for store in more_stores %}{{ affiliate_link(store) | safe }}{% endfor %}
++                    </ul>
++                </details>
++            </li>
++        {% endif %}
++    </ul>
++    <small>
++        {{ _("When you buy books using these links the Internet Archive may earn a") }}
++        <a class="nostyle" href="/help/faq/about#selling">{{ _("small commission") }}</a>.
++    </small>
++</span>
+diff --git a/openlibrary/macros/AffiliateLinksLoadingIndicator.html b/openlibrary/macros/AffiliateLinksLoadingIndicator.html
+index 60232cc93..6ef6ed565 100644
+--- a/openlibrary/macros/AffiliateLinksLoadingIndicator.html
++++ b/openlibrary/macros/AffiliateLinksLoadingIndicator.html
+@@ -1,4 +1,8 @@
+-$def with (title, opts)
+-<span class="affiliate-links-section" data-title="$title" data-opts="$json_encode(opts)">
++$def with (title, isbn, asin, prices)
++$code:
++    isbn_str = isbn or ''
++    asin_str = asin or ''
++    prices_str = 'true' if prices else 'false'
++<span class="affiliate-links-section" data-title="$title" data-isbn="$isbn_str" data-asin="$asin_str" data-prices="$prices_str">
+   $:macros.LoadingIndicator(_("Fetching prices"), additional_classes="affiliate-links-loading")
+ </span>
+diff --git a/openlibrary/plugins/openlibrary/js/affiliate-links.js b/openlibrary/plugins/openlibrary/js/affiliate-links.js
+index af15add58..6f849cefb 100644
+--- a/openlibrary/plugins/openlibrary/js/affiliate-links.js
++++ b/openlibrary/plugins/openlibrary/js/affiliate-links.js
+@@ -14,12 +14,13 @@ export function initAffiliateLinks(affiliateLinksSections) {
+     if (isLoading) {
+         // Replace loading indicators with fetched partials
+ 
+-        const title = affiliateLinksSections[0].dataset.title;
+-        const opts = JSON.parse(affiliateLinksSections[0].dataset.opts);
+-        const args = [title, opts];
+-        const d = {args: args};
++        const section = affiliateLinksSections[0];
++        const title = section.dataset.title;
++        const isbn = section.dataset.isbn || '';
++        const asin = section.dataset.asin || '';
++        const prices = section.dataset.prices === 'true';
+ 
+-        getPartials(d, affiliateLinksSections);
++        getPartials(title, isbn, asin, prices, affiliateLinksSections);
+     }
+ }
+ 
+@@ -49,10 +50,15 @@ function showLoadingIndicators(linkSections) {
+  * @param {NodeList<HTMLElement>} affiliateLinksSections
+  * @returns {Promise}
+  */
+-async function getPartials(data, affiliateLinksSections) {
+-    const dataString = JSON.stringify(data);
++async function getPartials(title, isbn, asin, prices, affiliateLinksSections) {
++    const params = {
++        title: title,
++        isbn: isbn,
++        asin: asin,
++        prices: prices,
++    };
+ 
+-    return fetch(buildPartialsUrl('AffiliateLinks', {data: dataString}))
++    return fetch(buildPartialsUrl('AffiliateLinks', params))
+         .then((resp) => {
+             if (resp.status !== 200) {
+                 throw new Error(`Failed to fetch partials. Status code: ${resp.status}`);
+@@ -83,7 +89,7 @@ async function getPartials(data, affiliateLinksSections) {
+                     const retryAffordance = section.querySelector('.affiliate-links-section__retry');
+                     retryAffordance.addEventListener('click', () => {
+                         retryAffordance.classList.add('hidden');
+-                        getPartials(data, affiliateLinksSections);
++                        getPartials(title, isbn, asin, prices, affiliateLinksSections);
+                     });
+                 }
+             }
+diff --git a/openlibrary/plugins/openlibrary/partials.py b/openlibrary/plugins/openlibrary/partials.py
+index 9a5fd963a..83bb1ffcf 100644
+--- a/openlibrary/plugins/openlibrary/partials.py
++++ b/openlibrary/plugins/openlibrary/partials.py
+@@ -11,6 +11,7 @@ from openlibrary.accounts import get_current_user
+ from openlibrary.core import cache
+ from openlibrary.core.fulltext import fulltext_search_async
+ from openlibrary.core.helpers import affiliate_id
++from openlibrary.core.jinja import get_jinja_env
+ from openlibrary.core.lending import compose_ia_url, get_available_async
+ from openlibrary.core.vendors import (
+     BetterWorldBooksMetadata,
+@@ -317,8 +318,11 @@ class AffiliateLinksPartial:
+ 
+         primary_stores = build_primary_stores(ctx)
+         more_stores = build_more_stores(ctx)
+-        macro = web.template.Template.globals["macros"].AffiliateLinks(primary_stores, more_stores)
+-        return {"partials": str(macro)}
++
++        template = get_jinja_env().get_template("AffiliateLinks.html.jinja")
++        html = template.render(primary_stores=primary_stores, more_stores=more_stores)
++
++        return {"partials": html}
+ 
+ 
+ class SearchFacetsPartial:
+diff --git a/openlibrary/templates/type/edition/view.html b/openlibrary/templates/type/edition/view.html
+index def7ad0a7..2c7542c21 100644
+--- a/openlibrary/templates/type/edition/view.html
++++ b/openlibrary/templates/type/edition/view.html
+@@ -191,7 +191,7 @@ $if edition.get('identifiers'):
+ $if isbn_10 and not asin:
+     $ asin = isbn_10
+ 
+-$ affiliate_links = macros.AffiliateLinksLoadingIndicator(edition.title, {'isbn': isbn_13, 'asin': asin, 'prices': prices})
++$ affiliate_links = macros.AffiliateLinksLoadingIndicator(edition.title, isbn_13, asin, prices)
+ $ component_times['affiliate_links component'] = time() - component_times['affiliate_links component']
+ 
+ $ oclc_number = (edition.oclc_numbers and edition.oclc_numbers[0]) or ""
+diff --git a/openlibrary/tests/core/test_jinja.py b/openlibrary/tests/core/test_jinja.py
+new file mode 100644
+index 000000000..b54ec5b49
+--- /dev/null
++++ b/openlibrary/tests/core/test_jinja.py
+@@ -0,0 +1,79 @@
++"""Tests for openlibrary.core.jinja — Jinja2 environment setup."""
++
++import jinja2
++import jinja2.exceptions
++import pytest
++
++from openlibrary.core.jinja import get_jinja_env
++
++
++class TestGetJinjaEnv:
++    """Tests for get_jinja_env()."""
++
++    def test_returns_jinja2_environment(self):
++        """Should return a Jinja2 Environment instance."""
++        env = get_jinja_env()
++        assert isinstance(env, jinja2.Environment)
++
++    def test_is_cached(self):
++        """Should return the same object on repeated calls (functools.cache)."""
++        env1 = get_jinja_env()
++        env2 = get_jinja_env()
++        assert env1 is env2
++
++    def test_has_strict_undefined(self):
++        """Should use StrictUndefined so undefined variables raise errors."""
++        env = get_jinja_env()
++        assert isinstance(env.undefined, type(jinja2.StrictUndefined))
++        # Verify that accessing an undefined variable raises
++        tpl = env.from_string("{{ nonexistent }}")
++
++        with pytest.raises(jinja2.exceptions.UndefinedError):
++            tpl.render()
++
++    def test_has_gettext_global(self):
++        """Should have the _ (gettext) function in globals."""
++        env = get_jinja_env()
++        assert "_" in env.globals
++        assert callable(env.globals["_"])
++
++    def test_has_autoescape_enabled(self):
++        """Should have autoescaping enabled."""
++        env = get_jinja_env()
++        assert env.autoescape is True
++
++    def test_has_trim_blocks_enabled(self):
++        """Should have trim_blocks enabled."""
++        env = get_jinja_env()
++        assert env.trim_blocks is True
++
++    def test_has_lstrip_blocks_enabled(self):
++        """Should have lstrip_blocks enabled."""
++        env = get_jinja_env()
++        assert env.lstrip_blocks is True
++
++    def test_can_load_and_render_affiliate_links_template(self, request_context_fixture):
++        """Should be able to load the AffiliateLinks.html.jinja template
++        from the macros/ directory and render it with store data."""
++        request_context_fixture(lang="en")
++        env = get_jinja_env()
++        tpl = env.get_template("AffiliateLinks.html.jinja")
++        output = tpl.render(
++            primary_stores=[
++                {
++                    "key": "teststore",
++                    "analytics_key": "TestStore",
++                    "name": "Test Store",
++                    "link": "https://example.com/book",
++                    "price": None,  # StrictUndefined - must include all accessed attrs
++                    "price_note": "",
++                }
++            ],
++            more_stores=[],
++        )
++        # Should contain the store link
++        assert "https://example.com/book" in output
++        assert "Test Store" in output
++        assert "affiliate-links-section" in output
++        # Should not have HTML injection from store name
++        assert "&gt;" not in output  # no encoded angle brackets from simple names
+diff --git a/openlibrary/tests/test_templates.py b/openlibrary/tests/test_templates.py
+index aa0be3b62..637126501 100644
+--- a/openlibrary/tests/test_templates.py
++++ b/openlibrary/tests/test_templates.py
+@@ -1,19 +1,26 @@
+ import glob
++import re
+ from pathlib import Path
+ from tokenize import TokenError
++from typing import Literal
+ 
+ import pytest
+ from web.template import Template
+ 
++from openlibrary.core.jinja import get_jinja_env
+ 
+-def get_template_filenames():
+-    """
+-    Returns a list of template filenames that are valid and can be parsed.
+-    """
+ 
+-    template_files = glob.glob("openlibrary/templates/**/*.html", recursive=True)
+-    template_files += glob.glob("openlibrary/macros/**/*.html", recursive=True)
+-    return map(Path, template_files)
++def get_template_paths(suffix: Literal[".html", ".html.jinja"]) -> list[Path]:
++    """Return all templates with the given suffix under ``templates/`` and ``macros/``.
++
++    Mirrors the directory layout used by the Templetor compile test so a
++    single helper covers every place a template (Templetor or Jinja) can
++    live in the project.
++    """
++    template_files = []
++    for pattern_root in ("openlibrary/templates", "openlibrary/macros"):
++        template_files += glob.glob(f"{pattern_root}/**/*{suffix}", recursive=True)
++    return sorted(set(map(Path, template_files)))
+ 
+ 
+ def try_parse_template(template_text: str, filename: Path) -> tuple[bool, str | Exception | None]:
+@@ -26,16 +33,13 @@ def try_parse_template(template_text: str, filename: Path) -> tuple[bool, str |
+         return False, e
+ 
+ 
+-@pytest.mark.parametrize("filename", get_template_filenames(), ids=str)
++@pytest.mark.parametrize("filename", get_template_paths(".html"), ids=str)
+ def test_valid_template(filename: Path):
+     parsed, err = try_parse_template(filename.read_text(encoding="utf-8"), filename)
+     assert parsed, err
+ 
+ 
+-import re
+-
+-
+-@pytest.mark.parametrize("filename", get_template_filenames(), ids=str)
++@pytest.mark.parametrize("filename", get_template_paths(".html"), ids=str)
+ def test_noopener_noreferrer(filename: Path):
+     content = filename.read_text(encoding="utf-8")
+     # Find all anchor tags
+@@ -50,3 +54,23 @@ def test_noopener_noreferrer(filename: Path):
+ def test_login_template_does_not_bind_password_value():
+     template = Path("openlibrary/templates/login.html").read_text(encoding="utf-8")
+     assert "$form.password.value" not in template
++
++
++def test_all_jinja_templates_compile(subtests):
++    """Every ``.html.jinja`` template in the project should compile.
++
++    Uses pytest 9's built-in ``subtests`` fixture so a single broken template
++    doesn't mask failures in the rest of the templates — every template is
++    compiled and reported independently.
++    """
++
++    env = get_jinja_env()
++    template_paths = get_template_paths(".html.jinja")
++    assert template_paths, "Expected to find at least one .html.jinja template"
++
++    for path in template_paths:
++        with subtests.test(template=str(path)):
++            # ``env.parse`` runs the same compilation path as the loader
++            # but doesn't require the file to be under the loader's search
++            # path, which lets us cover both ``templates/`` and ``macros/``.
++            env.parse(path.read_text(encoding="utf-8"))
+diff --git a/pyproject.toml b/pyproject.toml
+index e012d911e..6152385a0 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -228,6 +228,11 @@ max-statements = 70
+ "tests/test_docker_compose.py" = ["PLC0415"]
+ 
+ 
++[tool.djlint]
++# J018: "Internal links should use url_for()" — Open Library doesn't use url_for() anywhere.
++#       This is a Django/Flask convention that doesn't apply here.
++ignore = "J018"
++
+ [tool.sqlfluff.core]
+ dialect = "postgres"
+ # ── Rule Exclusions ──────────────────────────────────────────────────
+diff --git a/requirements.txt b/requirements.txt
+index b9a78d517..b2b6c6bf4 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -16,6 +16,7 @@ httpx==0.28.1
+ ijson==3.5.0
+ internetarchive==5.9.0
+ isbnlib==3.10.14
++Jinja2==3.1.6
+ luqum==0.11.0
+ lxml==6.1.1
+ multipart==1.3.1

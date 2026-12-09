@@ -1,0 +1,193 @@
+diff --git a/frappe/core/doctype/communication/email.py b/frappe/core/doctype/communication/email.py
+index a504a95c6b..733a5d73dc 100755
+--- a/frappe/core/doctype/communication/email.py
++++ b/frappe/core/doctype/communication/email.py
+@@ -345,29 +345,25 @@ def undo_email_send(communication_name: str):
+ 
+ 	time_elapsed_in_seconds = time_diff_in_seconds(now_datetime(), communication.creation)
+ 	if time_elapsed_in_seconds > 10:
+-		frappe.throw(_("Email undo window is over. Cannot undo email."))
++		frappe.msgprint(
++			_("Email undo window is over. Cannot undo email."), alert=True, indicator="red", raise_exception=1
++		)
+ 
+-	email_queue_records_status = frappe.get_all(
+-		"Email Queue",
+-		filters={"communication": communication_name},
+-		pluck="status",
++	email_queue_records = frappe.get_all(
++		"Email Queue", filters={"communication": communication_name}, fields=["name", "status"]
+ 	)
+ 
+-	for status in email_queue_records_status:
+-		if status != "Not Sent":
+-			frappe.throw(_("It is too late to undo this email. It is already being sent."))
+-
+-	frappe.db.delete(
+-		"Email Queue Recipient",
+-		{
+-			"parent": [
+-				"in",
+-				frappe.get_all("Email Queue", filters={"communication": communication_name}, pluck="name"),
+-			]
+-		},
+-	)
++	for queue in email_queue_records:
++		if queue.status != "Not Sent":
++			frappe.msgprint(
++				_("It is too late to undo this email. It is already being sent."),
++				alert=True,
++				indicator="red",
++				raise_exception=1,
++			)
+ 
+-	frappe.db.delete("Email Queue", {"communication": communication_name})
++	for queue in email_queue_records:
++		frappe.delete_doc("Email Queue", queue.name, ignore_permissions=True)
+ 
+ 	communication_data = {
+ 		"subject": communication.subject,
+@@ -377,7 +373,6 @@ def undo_email_send(communication_name: str):
+ 		"bcc": communication.bcc,
+ 		"doc": {"doctype": communication.reference_doctype, "name": communication.reference_name},
+ 		"sender": communication.sender,
+-		"email_template": communication.email_template,
+ 		"send_read_receipt": communication.read_receipt,
+ 	}
+ 
+@@ -386,6 +381,11 @@ def undo_email_send(communication_name: str):
+ 		filters={"attached_to_doctype": "Communication", "attached_to_name": communication_name},
+ 		pluck="name",
+ 	)
++
++	if linked_files:
++		for file_name in linked_files:
++			frappe.db.set_value("File", file_name, {"attached_to_doctype": None, "attached_to_name": None})
++
+ 	communication_data["attachments"] = linked_files
+ 
+ 	communication.delete(ignore_permissions=True)
+diff --git a/frappe/core/doctype/communication/test_communication.py b/frappe/core/doctype/communication/test_communication.py
+index aa349aaa30..b7ad8e2c19 100644
+--- a/frappe/core/doctype/communication/test_communication.py
++++ b/frappe/core/doctype/communication/test_communication.py
+@@ -8,7 +8,7 @@ from frappe.core.doctype.communication.communication import Communication, get_e
+ from frappe.core.doctype.communication.email import add_attachments, make, undo_email_send
+ from frappe.email.doctype.email_queue.email_queue import EmailQueue
+ from frappe.tests import IntegrationTestCase
+-from frappe.utils import now_datetime
++from frappe.utils import add_to_date, now_datetime
+ 
+ if TYPE_CHECKING:
+ 	from frappe.contacts.doctype.contact.contact import Contact
+@@ -483,16 +483,10 @@ class TestCommunicationEmailMixin(IntegrationTestCase):
+ 		comm = self.new_communication(recipients=["to@test.com"])
+ 		comm.sent_or_received = "Sent"
+ 		comm.save(ignore_permissions=True)
+-		frappe.db.set_value(
+-			"Communication",
+-			comm.name,
+-			"creation",
+-			now_datetime() - timedelta(seconds=15),
+-			update_modified=False,
+-		)
+ 
+-		with self.assertRaises(frappe.exceptions.ValidationError):
+-			undo_email_send(comm.name)
++		with self.freeze_time(add_to_date(now_datetime(), seconds=12)):
++			with self.assertRaises(frappe.exceptions.ValidationError):
++				undo_email_send(comm.name)
+ 
+ 		self.assertTrue(frappe.db.exists("Communication", comm.name))
+ 
+diff --git a/frappe/public/js/frappe/views/communication.js b/frappe/public/js/frappe/views/communication.js
+index 708a5edd7a..8424473c30 100755
+--- a/frappe/public/js/frappe/views/communication.js
++++ b/frappe/public/js/frappe/views/communication.js
+@@ -914,14 +914,11 @@ frappe.views.CommunicationComposer = class {
+ 
+ 					let undo_alert = frappe.show_alert(
+ 						{
+-							message: `
+-								<div class="d-flex align-items-center justify-content-between" style="width: 280px;">
+-									<span>${__("Email Sent")}</span>
+-									<span class="cursor-pointer" data-action="undo" style="font-weight: 500; text-decoration: underline;">
+-										${__("Undo")}
+-									</span>
+-								</div>
+-							`,
++							message: `<span>${__(
++								"Email Sent"
++							)}</span><span class="cursor-pointer ml-4" data-action="undo" style="font-weight: 500; text-decoration: underline;">${__(
++								"Undo"
++							)}</span>`,
+ 							indicator: "green",
+ 						},
+ 						10,
+@@ -930,38 +927,35 @@ frappe.views.CommunicationComposer = class {
+ 								if (undo_alert) {
+ 									undo_alert.find(".close").click();
+ 								}
+-								frappe.call({
+-									method: "frappe.core.doctype.communication.email.undo_email_send",
+-									args: { communication_name: communication_name },
+-									callback(undo_r) {
+-										if (!undo_r.exc) {
+-											if (me.frm) {
+-												me.frm.reload_doc();
+-											}
+-
+-											// Reopen the composer with the recovered data
+-											const d = undo_r.message;
+-											new frappe.views.CommunicationComposer({
+-												doc: d.doc,
+-												subject: d.subject,
+-												recipients: d.recipients,
+-												cc: d.cc,
+-												bcc: d.bcc,
+-												message: d.content,
+-												sender: d.sender,
+-												email_template: d.email_template,
+-												read_receipt: d.send_read_receipt,
+-												attachments: d.attachments,
+-												frm: me.frm,
+-											});
+-
+-											frappe.show_alert({
+-												message: __("Email sending undone"),
+-												indicator: "blue",
+-											});
++								frappe
++									.xcall(
++										"frappe.core.doctype.communication.email.undo_email_send",
++										{ communication_name: communication_name }
++									)
++									.then((d) => {
++										if (me.frm) {
++											me.frm.reload_doc();
+ 										}
+-									},
+-								});
++
++										// Reopen the composer with the recovered data
++										new frappe.views.CommunicationComposer({
++											doc: d.doc,
++											subject: d.subject,
++											recipients: d.recipients,
++											cc: d.cc,
++											bcc: d.bcc,
++											message: d.content,
++											sender: d.sender,
++											read_receipt: d.send_read_receipt,
++											attachments: d.attachments,
++											frm: me.frm,
++										});
++
++										frappe.show_alert({
++											message: __("Email sending undone"),
++											indicator: "blue",
++										});
++									});
+ 							},
+ 						}
+ 					);

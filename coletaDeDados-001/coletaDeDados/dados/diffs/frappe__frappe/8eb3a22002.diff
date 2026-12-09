@@ -1,0 +1,613 @@
+diff --git a/ui/package.json b/ui/package.json
+index c5d003349b..8ef9ba73e7 100644
+--- a/ui/package.json
++++ b/ui/package.json
+@@ -17,6 +17,10 @@
+       "import": "./src/components/FileUpload/index.ts",
+       "types": "./src/components/FileUpload/index.ts"
+     },
++    "./utils": {
++      "import": "./src/utils/index.ts",
++      "types": "./src/utils/index.ts"
++    },
+     "./vite": {
+       "import": "./vite/index.js"
+     },
+diff --git a/ui/src/components/FormLayout/fieldTypes.ts b/ui/src/components/FormLayout/fieldTypes.ts
+index 7f214b6d7e..f5c31d64db 100644
+--- a/ui/src/components/FormLayout/fieldTypes.ts
++++ b/ui/src/components/FormLayout/fieldTypes.ts
+@@ -1,5 +1,5 @@
+ import type { Component } from "vue";
+-import { setScoped } from "./scopedRegistry";
++import { setScoped } from "../../utils/scopedRegistry";
+ import AutocompleteField from "./fields/AutocompleteField.vue";
+ import ButtonField from "./fields/ButtonField.vue";
+ import CheckField from "./fields/CheckField.vue";
+diff --git a/ui/src/components/FormLayout/index.ts b/ui/src/components/FormLayout/index.ts
+index 45bf1e1373..af06ec9e40 100644
+--- a/ui/src/components/FormLayout/index.ts
++++ b/ui/src/components/FormLayout/index.ts
+@@ -7,7 +7,6 @@ export type { RegisterFieldTypeOptions } from "./fieldTypes";
+ // consumers, the headless engine, and the source seam from "@framework/ui/FileUpload".
+ export { useDoctypeLayout } from "./useDoctypeLayout";
+ export { useScriptedLayout } from "./useScriptedLayout";
+-export { useDoctypeMeta } from "./useDoctypeMeta";
+ export { useChildRowModel } from "./useChildRowModel";
+ export { buildLayoutFromMeta, compose } from "./buildLayoutFromMeta";
+ export type { BuildLayoutOptions, Decorator } from "./buildLayoutFromMeta";
+@@ -44,7 +43,6 @@ export type {
+   FieldComponentEmits,
+ } from "./types";
+ export type { UseDoctypeLayout } from "./useDoctypeLayout";
+-export type { UseDoctypeMeta, DoctypeMeta } from "./useDoctypeMeta";
+ export type {
+   FltOptions,
+   FormatNumberOptions,
+diff --git a/ui/src/components/FormLayout/scopedRegistry.ts b/ui/src/components/FormLayout/scopedRegistry.ts
+deleted file mode 100644
+index df6715fdd8..0000000000
+--- a/ui/src/components/FormLayout/scopedRegistry.ts
++++ /dev/null
+@@ -1,75 +0,0 @@
+-/**
+- * Scoped mutation of a plain `Map` registry, tied to the current Vue effect
+- * scope. Backs the fieldtype registry's `{ global: false }` registrations:
+- * override an entry, then restore it on scope dispose so it doesn't leak
+- * process-wide.
+- */
+-import { getCurrentScope, onScopeDispose } from "vue";
+-
+-/** One scoped override; a fresh object so same-value frames stay distinguishable. */
+-interface Frame<V> {
+-  value: V;
+-}
+-
+-/** Per-key: the entry that pre-existed the first override, plus a stack of overrides. */
+-interface Record<V> {
+-  base: { had: boolean; value: V | undefined };
+-  stack: Frame<V>[];
+-}
+-
+-// A per-key stack (not a plain snapshot) so two *same-value* overlapping
+-// overrides (HMR reload, same component mounted twice) restore in the right
+-// order — a snapshot would let the first disposer wrongly restore the base.
+-const registries = new WeakMap<
+-  Map<unknown, unknown>,
+-  Map<unknown, Record<unknown>>
+->();
+-
+-/**
+- * Set `key` → `value` in `map`, scoped to the current Vue effect scope; restored
+- * on dispose. A foreign direct write to `map` supersedes the stack and is never
+- * clobbered. Returns `false` (writing nothing) when there's no active scope to
+- * tie cleanup to — the caller decides the fallback.
+- */
+-export function setScoped<K, V>(map: Map<K, V>, key: K, value: V): boolean {
+-  if (!getCurrentScope()) return false;
+-
+-  let perKey = registries.get(map) as Map<K, Record<V>> | undefined;
+-  if (!perKey)
+-    registries.set(
+-      map,
+-      (perKey = new Map<K, Record<V>>()) as Map<unknown, Record<unknown>>
+-    );
+-
+-  let record = perKey.get(key);
+-  if (!record) {
+-    // First override for this key: snapshot the pre-existing (base) entry once.
+-    record = { base: { had: map.has(key), value: map.get(key) }, stack: [] };
+-    perKey.set(key, record);
+-  }
+-
+-  const frame: Frame<V> = { value };
+-  record.stack.push(frame);
+-  map.set(key, value);
+-
+-  onScopeDispose(() => {
+-    const { stack } = record!;
+-    const index = stack.indexOf(frame);
+-    if (index === -1) return;
+-    const wasTop = index === stack.length - 1;
+-    stack.splice(index, 1);
+-
+-    // Only restore if THIS frame is still the effective override; otherwise a
+-    // newer scope or a direct write owns the entry — leave it alone.
+-    if (wasTop && map.get(key) === frame.value) {
+-      const top = stack[stack.length - 1];
+-      if (top) map.set(key, top.value);
+-      else if (record!.base.had) map.set(key, record!.base.value as V);
+-      else map.delete(key);
+-    }
+-
+-    if (stack.length === 0) perKey!.delete(key);
+-  });
+-
+-  return true;
+-}
+diff --git a/ui/src/components/FormLayout/tests/scopedRegistry.test.ts b/ui/src/components/FormLayout/tests/scopedRegistry.test.ts
+deleted file mode 100644
+index e7b26a41de..0000000000
+--- a/ui/src/components/FormLayout/tests/scopedRegistry.test.ts
++++ /dev/null
+@@ -1,87 +0,0 @@
+-import { describe, expect, it } from "vitest";
+-import { effectScope } from "vue";
+-import { setScoped } from "../scopedRegistry";
+-
+-// `effectScope()` stands in for a component's setup scope: code run inside
+-// `scope.run()` sees it as the current scope, and `scope.stop()` fires the same
+-// disposal that unmount would — letting us test the auto-restore without mounting.
+-describe("setScoped", () => {
+-  it("overrides an existing entry, then restores it on scope dispose", () => {
+-    const map = new Map<string, number>([["A", 1]]);
+-    const scope = effectScope();
+-
+-    scope.run(() => {
+-      expect(setScoped(map, "A", 2)).toBe(true);
+-      expect(map.get("A")).toBe(2); // override active
+-    });
+-
+-    expect(map.get("A")).toBe(2); // still active after run, before dispose
+-    scope.stop();
+-    expect(map.get("A")).toBe(1); // restored to the snapshot
+-  });
+-
+-  it("removes a newly-added entry on dispose (no prior value to restore)", () => {
+-    const map = new Map<string, number>();
+-    const scope = effectScope();
+-
+-    scope.run(() => setScoped(map, "B", 9));
+-    expect(map.get("B")).toBe(9);
+-
+-    scope.stop();
+-    expect(map.has("B")).toBe(false);
+-  });
+-
+-  it("returns false and writes nothing when there is no active scope", () => {
+-    const map = new Map<string, number>([["A", 1]]);
+-    expect(setScoped(map, "A", 2)).toBe(false);
+-    expect(map.get("A")).toBe(1); // untouched — caller falls back to a global write
+-  });
+-
+-  it("does not clobber a later write that superseded it", () => {
+-    const map = new Map<string, number>([["A", 1]]);
+-    const scope = effectScope();
+-
+-    scope.run(() => setScoped(map, "A", 2));
+-    map.set("A", 3); // a later (e.g. global) registration wins
+-
+-    scope.stop();
+-    expect(map.get("A")).toBe(3); // the newer write is preserved, not reverted to 1
+-  });
+-
+-  it("independent scopes restore independently", () => {
+-    const map = new Map<string, number>([["A", 1]]);
+-    const outer = effectScope();
+-    const inner = effectScope();
+-
+-    outer.run(() => setScoped(map, "A", 2));
+-    inner.run(() => setScoped(map, "A", 3));
+-    expect(map.get("A")).toBe(3);
+-
+-    inner.stop();
+-    expect(map.get("A")).toBe(2); // inner reverts to what outer had set
+-
+-    outer.stop();
+-    expect(map.get("A")).toBe(1); // outer reverts to the original
+-  });
+-
+-  it("keeps the override while a later scope set the SAME value is still active", () => {
+-    // Two scopes register the *same* component — what an HMR reload does (the new
+-    // instance mounts and registers before the old one disposes), or the same
+-    // overriding component mounted twice. A naive snapshot/restore can't tell the
+-    // frames apart and would restore the base on the first dispose; the stack must
+-    // hold the override until the *last* scope using it goes away.
+-    const map = new Map<string, string>([["Link", "lib"]]);
+-    const a = effectScope();
+-    const b = effectScope();
+-
+-    a.run(() => setScoped(map, "Link", "demo"));
+-    b.run(() => setScoped(map, "Link", "demo"));
+-    expect(map.get("Link")).toBe("demo");
+-
+-    a.stop();
+-    expect(map.get("Link")).toBe("demo"); // b still relies on it — must NOT revert
+-
+-    b.stop();
+-    expect(map.get("Link")).toBe("lib"); // last one out restores the base
+-  });
+-});
+diff --git a/ui/src/components/FormLayout/useDoctypeLayout.ts b/ui/src/components/FormLayout/useDoctypeLayout.ts
+index d364d8a240..261c0bbf64 100644
+--- a/ui/src/components/FormLayout/useDoctypeLayout.ts
++++ b/ui/src/components/FormLayout/useDoctypeLayout.ts
+@@ -1,7 +1,7 @@
+ import { computed } from "vue";
+ import type { Ref } from "vue";
+ import { buildLayoutFromMeta } from "./buildLayoutFromMeta";
+-import { useDoctypeMeta } from "./useDoctypeMeta";
++import { useDoctypeMeta } from "../../composables/useDoctypeMeta";
+ import type { FormLayoutSchema, RawMetaField } from "./types";
+ 
+ export interface UseDoctypeLayout {
+diff --git a/ui/src/components/FormLayout/useDoctypeMeta.ts b/ui/src/components/FormLayout/useDoctypeMeta.ts
+deleted file mode 100644
+index 138658a4b1..0000000000
+--- a/ui/src/components/FormLayout/useDoctypeMeta.ts
++++ /dev/null
+@@ -1,82 +0,0 @@
+-import { computed, ref, watch } from "vue";
+-import type { Ref } from "vue";
+-import { createResource, frappeRequest } from "frappe-ui";
+-import type { RawMetaField } from "./types";
+-
+-export interface DoctypeMeta {
+-  name: string;
+-  fields?: RawMetaField[];
+-}
+-
+-interface GetDoctypeResponse {
+-  docs?: DoctypeMeta[];
+-  user_settings?: string;
+-}
+-
+-export interface UseDoctypeMeta {
+-  /** The requested doctype's meta; `null` until it loads (or if absent). */
+-  meta: Ref<DoctypeMeta | null>;
+-  /** Every doctype meta from `getdoctype`, keyed by name. `with_parent: 1`
+-   *  includes child-table metas, used to resolve `Table` columns. */
+-  metas: Ref<Record<string, DoctypeMeta>>;
+-  loading: Ref<boolean>;
+-  error: Ref<unknown>;
+-  /** Re-fetch the meta. */
+-  reload: () => void;
+-}
+-
+-/** Memoised per doctype: fetched once per session, shared by every caller. */
+-const cache = new Map<string, UseDoctypeMeta>();
+-
+-/**
+- * Fetch a doctype's meta via `frappe.desk.form.load.getdoctype` (`with_parent: 1`)
+- * and expose it as a name-keyed map plus the requested doctype's own meta.
+- * Fetch-only — building the layout schema is `useDoctypeLayout`'s job.
+- */
+-export function useDoctypeMeta(doctype: string): UseDoctypeMeta {
+-  const cached = cache.get(doctype);
+-  if (cached) return cached;
+-
+-  const metas = ref<Record<string, DoctypeMeta>>({});
+-  const error = ref<unknown>(null);
+-
+-  const resource = createResource({
+-    url: "frappe.desk.form.load.getdoctype",
+-    params: { doctype, with_parent: 1, cached_timestamp: null },
+-    cache: ["Meta", doctype],
+-    resourceFetcher: frappeRequest,
+-    onError: (err: unknown) => {
+-      metas.value = {};
+-      error.value = err;
+-    },
+-  });
+-
+-  // Driven off `resource.data` (not `onSuccess`) so it also fires for an
+-  // already-cached resource on the same `['Meta', …]` key, where `onSuccess` wouldn't.
+-  watch(
+-    () => resource.data as GetDoctypeResponse | null,
+-    (res) => {
+-      if (!res) return;
+-      const map: Record<string, DoctypeMeta> = {};
+-      for (const d of res.docs ?? []) map[d.name] = d;
+-      metas.value = map;
+-      error.value = map[doctype]
+-        ? null
+-        : new Error(`Doctype meta not found for "${doctype}".`);
+-    },
+-    { immediate: true }
+-  );
+-
+-  // Only hit the network if nothing has fetched this meta yet.
+-  if (!resource.fetched && !resource.loading) resource.fetch();
+-
+-  const result: UseDoctypeMeta = {
+-    meta: computed(() => metas.value[doctype] ?? null),
+-    metas,
+-    loading: computed(() => resource.loading),
+-    error,
+-    reload: () => resource.reload(),
+-  };
+-  cache.set(doctype, result);
+-  return result;
+-}
+diff --git a/ui/src/composables/useDoctypeMeta.ts b/ui/src/composables/useDoctypeMeta.ts
+new file mode 100644
+index 0000000000..0c0c35417e
+--- /dev/null
++++ b/ui/src/composables/useDoctypeMeta.ts
+@@ -0,0 +1,82 @@
++import { computed, ref, watch } from "vue";
++import type { Ref } from "vue";
++import { createResource, frappeRequest } from "frappe-ui";
++import type { RawMetaField } from "../components/FormLayout/types";
++
++export interface DoctypeMeta {
++  name: string;
++  fields?: RawMetaField[];
++}
++
++interface GetDoctypeResponse {
++  docs?: DoctypeMeta[];
++  user_settings?: string;
++}
++
++export interface UseDoctypeMeta {
++  /** The requested doctype's meta; `null` until it loads (or if absent). */
++  meta: Ref<DoctypeMeta | null>;
++  /** Every doctype meta from `getdoctype`, keyed by name. `with_parent: 1`
++   *  includes child-table metas, used to resolve `Table` columns. */
++  metas: Ref<Record<string, DoctypeMeta>>;
++  loading: Ref<boolean>;
++  error: Ref<unknown>;
++  /** Re-fetch the meta. */
++  reload: () => void;
++}
++
++/** Memoised per doctype: fetched once per session, shared by every caller. */
++const cache = new Map<string, UseDoctypeMeta>();
++
++/**
++ * Fetch a doctype's meta via `frappe.desk.form.load.getdoctype` (`with_parent: 1`)
++ * and expose it as a name-keyed map plus the requested doctype's own meta.
++ * Fetch-only — building the layout schema is `useDoctypeLayout`'s job.
++ */
++export function useDoctypeMeta(doctype: string): UseDoctypeMeta {
++  const cached = cache.get(doctype);
++  if (cached) return cached;
++
++  const metas = ref<Record<string, DoctypeMeta>>({});
++  const error = ref<unknown>(null);
++
++  const resource = createResource({
++    url: "frappe.desk.form.load.getdoctype",
++    params: { doctype, with_parent: 1, cached_timestamp: null },
++    cache: ["Meta", doctype],
++    resourceFetcher: frappeRequest,
++    onError: (err: unknown) => {
++      metas.value = {};
++      error.value = err;
++    },
++  });
++
++  // Driven off `resource.data` (not `onSuccess`) so it also fires for an
++  // already-cached resource on the same `['Meta', …]` key, where `onSuccess` wouldn't.
++  watch(
++    () => resource.data as GetDoctypeResponse | null,
++    (res) => {
++      if (!res) return;
++      const map: Record<string, DoctypeMeta> = {};
++      for (const d of res.docs ?? []) map[d.name] = d;
++      metas.value = map;
++      error.value = map[doctype]
++        ? null
++        : new Error(`Doctype meta not found for "${doctype}".`);
++    },
++    { immediate: true }
++  );
++
++  // Only hit the network if nothing has fetched this meta yet.
++  if (!resource.fetched && !resource.loading) resource.fetch();
++
++  const result: UseDoctypeMeta = {
++    meta: computed(() => metas.value[doctype] ?? null),
++    metas,
++    loading: computed(() => resource.loading),
++    error,
++    reload: () => resource.reload(),
++  };
++  cache.set(doctype, result);
++  return result;
++}
+diff --git a/ui/src/index.ts b/ui/src/index.ts
+index 5c453a85dc..f7abadd64c 100644
+--- a/ui/src/index.ts
++++ b/ui/src/index.ts
+@@ -1,5 +1,5 @@
+-export * from './components/Link'
+-export * from './components/Phone'
++export * from "./components/Link";
++export * from "./components/Phone";
+ 
+ // FormLayout: only the headline surface is re-exported from the root barrel.
+ // The full API (formatting utils, field-type registry, extra composables and
+@@ -14,7 +14,9 @@ export type {
+   FieldComponentProps,
+   FieldComponentEmits,
+ } from "./components/FormLayout";
++export { useDoctypeMeta } from "./composables/useDoctypeMeta";
++export type { UseDoctypeMeta, DoctypeMeta } from "./composables/useDoctypeMeta";
++export * from "./utils";
+ export * from "./components/Grid";
+ export * from "./components/Link";
+ export * from "./components/TableMultiSelect";
+-
+diff --git a/ui/src/utils/index.ts b/ui/src/utils/index.ts
+new file mode 100644
+index 0000000000..b54fe2af4a
+--- /dev/null
++++ b/ui/src/utils/index.ts
+@@ -0,0 +1 @@
++export { setScoped } from "./scopedRegistry";
+diff --git a/ui/src/utils/scopedRegistry.ts b/ui/src/utils/scopedRegistry.ts
+new file mode 100644
+index 0000000000..df6715fdd8
+--- /dev/null
++++ b/ui/src/utils/scopedRegistry.ts
+@@ -0,0 +1,75 @@
++/**
++ * Scoped mutation of a plain `Map` registry, tied to the current Vue effect
++ * scope. Backs the fieldtype registry's `{ global: false }` registrations:
++ * override an entry, then restore it on scope dispose so it doesn't leak
++ * process-wide.
++ */
++import { getCurrentScope, onScopeDispose } from "vue";
++
++/** One scoped override; a fresh object so same-value frames stay distinguishable. */
++interface Frame<V> {
++  value: V;
++}
++
++/** Per-key: the entry that pre-existed the first override, plus a stack of overrides. */
++interface Record<V> {
++  base: { had: boolean; value: V | undefined };
++  stack: Frame<V>[];
++}
++
++// A per-key stack (not a plain snapshot) so two *same-value* overlapping
++// overrides (HMR reload, same component mounted twice) restore in the right
++// order — a snapshot would let the first disposer wrongly restore the base.
++const registries = new WeakMap<
++  Map<unknown, unknown>,
++  Map<unknown, Record<unknown>>
++>();
++
++/**
++ * Set `key` → `value` in `map`, scoped to the current Vue effect scope; restored
++ * on dispose. A foreign direct write to `map` supersedes the stack and is never
++ * clobbered. Returns `false` (writing nothing) when there's no active scope to
++ * tie cleanup to — the caller decides the fallback.
++ */
++export function setScoped<K, V>(map: Map<K, V>, key: K, value: V): boolean {
++  if (!getCurrentScope()) return false;
++
++  let perKey = registries.get(map) as Map<K, Record<V>> | undefined;
++  if (!perKey)
++    registries.set(
++      map,
++      (perKey = new Map<K, Record<V>>()) as Map<unknown, Record<unknown>>
++    );
++
++  let record = perKey.get(key);
++  if (!record) {
++    // First override for this key: snapshot the pre-existing (base) entry once.
++    record = { base: { had: map.has(key), value: map.get(key) }, stack: [] };
++    perKey.set(key, record);
++  }
++
++  const frame: Frame<V> = { value };
++  record.stack.push(frame);
++  map.set(key, value);
++
++  onScopeDispose(() => {
++    const { stack } = record!;
++    const index = stack.indexOf(frame);
++    if (index === -1) return;
++    const wasTop = index === stack.length - 1;
++    stack.splice(index, 1);
++
++    // Only restore if THIS frame is still the effective override; otherwise a
++    // newer scope or a direct write owns the entry — leave it alone.
++    if (wasTop && map.get(key) === frame.value) {
++      const top = stack[stack.length - 1];
++      if (top) map.set(key, top.value);
++      else if (record!.base.had) map.set(key, record!.base.value as V);
++      else map.delete(key);
++    }
++
++    if (stack.length === 0) perKey!.delete(key);
++  });
++
++  return true;
++}
+diff --git a/ui/src/utils/tests/scopedRegistry.test.ts b/ui/src/utils/tests/scopedRegistry.test.ts
+new file mode 100644
+index 0000000000..e7b26a41de
+--- /dev/null
++++ b/ui/src/utils/tests/scopedRegistry.test.ts
+@@ -0,0 +1,87 @@
++import { describe, expect, it } from "vitest";
++import { effectScope } from "vue";
++import { setScoped } from "../scopedRegistry";
++
++// `effectScope()` stands in for a component's setup scope: code run inside
++// `scope.run()` sees it as the current scope, and `scope.stop()` fires the same
++// disposal that unmount would — letting us test the auto-restore without mounting.
++describe("setScoped", () => {
++  it("overrides an existing entry, then restores it on scope dispose", () => {
++    const map = new Map<string, number>([["A", 1]]);
++    const scope = effectScope();
++
++    scope.run(() => {
++      expect(setScoped(map, "A", 2)).toBe(true);
++      expect(map.get("A")).toBe(2); // override active
++    });
++
++    expect(map.get("A")).toBe(2); // still active after run, before dispose
++    scope.stop();
++    expect(map.get("A")).toBe(1); // restored to the snapshot
++  });
++
++  it("removes a newly-added entry on dispose (no prior value to restore)", () => {
++    const map = new Map<string, number>();
++    const scope = effectScope();
++
++    scope.run(() => setScoped(map, "B", 9));
++    expect(map.get("B")).toBe(9);
++
++    scope.stop();
++    expect(map.has("B")).toBe(false);
++  });
++
++  it("returns false and writes nothing when there is no active scope", () => {
++    const map = new Map<string, number>([["A", 1]]);
++    expect(setScoped(map, "A", 2)).toBe(false);
++    expect(map.get("A")).toBe(1); // untouched — caller falls back to a global write
++  });
++
++  it("does not clobber a later write that superseded it", () => {
++    const map = new Map<string, number>([["A", 1]]);
++    const scope = effectScope();
++
++    scope.run(() => setScoped(map, "A", 2));
++    map.set("A", 3); // a later (e.g. global) registration wins
++
++    scope.stop();
++    expect(map.get("A")).toBe(3); // the newer write is preserved, not reverted to 1
++  });
++
++  it("independent scopes restore independently", () => {
++    const map = new Map<string, number>([["A", 1]]);
++    const outer = effectScope();
++    const inner = effectScope();
++
++    outer.run(() => setScoped(map, "A", 2));
++    inner.run(() => setScoped(map, "A", 3));
++    expect(map.get("A")).toBe(3);
++
++    inner.stop();
++    expect(map.get("A")).toBe(2); // inner reverts to what outer had set
++
++    outer.stop();
++    expect(map.get("A")).toBe(1); // outer reverts to the original
++  });
++
++  it("keeps the override while a later scope set the SAME value is still active", () => {
++    // Two scopes register the *same* component — what an HMR reload does (the new
++    // instance mounts and registers before the old one disposes), or the same
++    // overriding component mounted twice. A naive snapshot/restore can't tell the
++    // frames apart and would restore the base on the first dispose; the stack must
++    // hold the override until the *last* scope using it goes away.
++    const map = new Map<string, string>([["Link", "lib"]]);
++    const a = effectScope();
++    const b = effectScope();
++
++    a.run(() => setScoped(map, "Link", "demo"));
++    b.run(() => setScoped(map, "Link", "demo"));
++    expect(map.get("Link")).toBe("demo");
++
++    a.stop();
++    expect(map.get("Link")).toBe("demo"); // b still relies on it — must NOT revert
++
++    b.stop();
++    expect(map.get("Link")).toBe("lib"); // last one out restores the base
++  });
++});

@@ -1,0 +1,650 @@
+diff --git a/src/google/adk/flows/llm_flows/base_llm_flow.py b/src/google/adk/flows/llm_flows/base_llm_flow.py
+index ba7175cd..bf6cb4b3 100644
+--- a/src/google/adk/flows/llm_flows/base_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/base_llm_flow.py
+@@ -27,7 +27,7 @@ from google.genai import types
+ from opentelemetry import trace
+ 
+ from . import _live_llm_flow
+-from . import functions
++from . import functions as functions
+ from ...agents.base_agent import BaseAgent
+ from ...agents.invocation_context import InvocationContext
+ from ...events.event import Event
+@@ -40,6 +40,8 @@ from .core._finalizer import finalize_model_response_event
+ from .core._finalizer import handle_after_model_callback
+ from .core._finalizer import handle_before_model_callback
+ from .core._finalizer import run_and_handle_error
++from .core._function_call_postprocessor import get_agent_to_run
++from .core._function_call_postprocessor import postprocess_handle_function_calls_async
+ from .core._model_call import ADK_AGENT_NAME_LABEL_KEY
+ from .core._model_call import apply_empty_response_policy
+ from .core._model_call import call_llm_async
+@@ -50,10 +52,8 @@ from .core._resume import decide_step_resume
+ from .core._resume import ResumeAction
+ from .core._utils import as_llm_agent as _as_llm_agent
+ from .core._utils import copy_http_options
+-from .core._utils import require_agent as _require_agent
+ from .core._utils import require_run_config as _require_run_config
+ from .prompt import _dynamic_instructions
+-from .prompt import _schema as _output_schema_processor
+ from .tools import _agent_tools
+ from .tools import _toolset_auth
+ 
+@@ -613,85 +613,18 @@ class BaseLlmFlow(ABC):
+       function_call_event: Event,
+       llm_request: LlmRequest,
+   ) -> AsyncGenerator[Event, None]:
+-    if function_response_event := await functions.handle_function_calls_async(
+-        invocation_context, function_call_event, llm_request.tools_dict
+-    ):
+-      auth_event = functions.generate_auth_event(
+-          invocation_context, function_response_event
+-      )
+-      if auth_event:
+-        yield auth_event
+-
+-        # Interrupt invocation (mirrors _resolve_toolset_auth behavior)
+-        invocation_context.end_invocation = True
+-
+-      tool_confirmation_event = functions.generate_request_confirmation_event(
+-          invocation_context, function_call_event, function_response_event
+-      )
+-      if tool_confirmation_event:
+-        yield tool_confirmation_event
+-
+-      # Always yield the function response event first
+-      yield function_response_event
+-
+-      # Check if this is a set_model_response function response
+-      if json_response := _output_schema_processor.get_structured_model_response(
+-          function_response_event
+-      ):
+-        # Create and yield a final model response event
+-        final_event = (
+-            _output_schema_processor.create_final_model_response_event(
+-                invocation_context, json_response
+-            )
+-        )
+-        yield final_event
+-
+-      # NOTE: This recursive nested execution block is preserved as a backward-compatible
+-      # fallback for deprecated execution paths (such as legacy `SequentialAgent`) that
+-      # do not run under the modern ADK 2.0 `DynamicNodeScheduler`.
+-      #
+-      # In modern resumable workflow environments, this block is safely bypassed
+-      # because the scheduler wrapper (e.g., `_llm_agent_wrapper.py`) intercepts the
+-      # `transfer_to_agent` action at the outer execution frame and exits, returning
+-      # control to the top-level coordinator.
+-      transfer_to_agent = function_response_event.actions.transfer_to_agent
+-      if transfer_to_agent:
+-        agent_to_run = self._get_agent_to_run(
+-            invocation_context, transfer_to_agent
++    async with Aclosing(
++        postprocess_handle_function_calls_async(
++            invocation_context, function_call_event, llm_request
+         )
+-        async with Aclosing(agent_to_run.run_async(invocation_context)) as agen:
+-          async for event in agen:
+-            yield event
++    ) as agen:
++      async for event in agen:
++        yield event
+ 
+   def _get_agent_to_run(
+       self, invocation_context: InvocationContext, agent_name: str
+   ) -> BaseAgent:
+-    agent = _require_agent(invocation_context)
+-    root_agent = agent.root_agent
+-    agent_to_run = root_agent.find_agent(agent_name)
+-    if not agent_to_run:
+-      raise ValueError(f'Agent {agent_name} not found in the agent tree.')
+-
+-    from google.adk.agents.llm_agent import LlmAgent
+-
+-    from .extensions._agent_transfer import _get_transfer_targets
+-
+-    # Restrict transfers to declared targets (or itself) to prevent
+-    # unauthorized escalation. The agent that runs is taken from those
+-    # declarations rather than from the tree-wide search above, so an agent
+-    # elsewhere in the tree that happens to share the name cannot stand in for
+-    # the declared one.
+-    if isinstance(agent, LlmAgent):
+-      if agent_name == agent.name:
+-        return agent
+-      for target in _get_transfer_targets(agent):
+-        if target.name == agent_name:
+-          return target
+-      raise ValueError(
+-          f'Agent {agent.name} is not allowed to transfer to agent'
+-          f' {agent_name}.'
+-      )
+-    return agent_to_run
++    return get_agent_to_run(invocation_context, agent_name)
+ 
+   async def _call_llm_async(
+       self,
+diff --git a/src/google/adk/flows/llm_flows/core/_function_call_postprocessor.py b/src/google/adk/flows/llm_flows/core/_function_call_postprocessor.py
+new file mode 100644
+index 00000000..9aff3f17
+--- /dev/null
++++ b/src/google/adk/flows/llm_flows/core/_function_call_postprocessor.py
+@@ -0,0 +1,112 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Postprocessing for LLM function calls, structured output, and agent transfer."""
++
++from __future__ import annotations
++
++from typing import AsyncGenerator
++
++from .. import functions
++from ....agents.base_agent import BaseAgent
++from ....agents.invocation_context import InvocationContext
++from ....events.event import Event
++from ....models.llm_request import LlmRequest
++from ....utils.context_utils import Aclosing
++from ..prompt import _schema as _output_schema_processor
++from ._utils import require_agent as _require_agent
++
++
++def get_agent_to_run(
++    invocation_context: InvocationContext, agent_name: str
++) -> BaseAgent:
++  """Resolves and validates the target agent for a `transfer_to_agent` action."""
++  agent = _require_agent(invocation_context)
++  root_agent = agent.root_agent
++  agent_to_run = root_agent.find_agent(agent_name)
++  if not agent_to_run:
++    raise ValueError(f'Agent {agent_name} not found in the agent tree.')
++
++  from google.adk.agents.llm_agent import LlmAgent
++
++  from ..extensions._agent_transfer import _get_transfer_targets
++
++  # Restrict transfers to declared targets (or itself) to prevent
++  # unauthorized escalation. The agent that runs is taken from those
++  # declarations rather than from the tree-wide search above, so an agent
++  # elsewhere in the tree that happens to share the name cannot stand in for
++  # the declared one.
++  if isinstance(agent, LlmAgent):
++    if agent_name == agent.name:
++      return agent
++    for target in _get_transfer_targets(agent):
++      if target.name == agent_name:
++        return target
++    raise ValueError(
++        f'Agent {agent.name} is not allowed to transfer to agent {agent_name}.'
++    )
++  return agent_to_run
++
++
++async def postprocess_handle_function_calls_async(
++    invocation_context: InvocationContext,
++    function_call_event: Event,
++    llm_request: LlmRequest,
++) -> AsyncGenerator[Event, None]:
++  """Executes function calls and emits auth, confirmation, schema, and transfer events."""
++  if function_response_event := await functions.handle_function_calls_async(
++      invocation_context, function_call_event, llm_request.tools_dict
++  ):
++    auth_event = functions.generate_auth_event(
++        invocation_context, function_response_event
++    )
++    if auth_event:
++      yield auth_event
++
++      # Interrupt invocation (mirrors _resolve_toolset_auth behavior)
++      invocation_context.end_invocation = True
++
++    tool_confirmation_event = functions.generate_request_confirmation_event(
++        invocation_context, function_call_event, function_response_event
++    )
++    if tool_confirmation_event:
++      yield tool_confirmation_event
++
++    # Always yield the function response event first
++    yield function_response_event
++
++    # Check if this is a set_model_response function response
++    if json_response := _output_schema_processor.get_structured_model_response(
++        function_response_event
++    ):
++      # Create and yield a final model response event
++      final_event = _output_schema_processor.create_final_model_response_event(
++          invocation_context, json_response
++      )
++      yield final_event
++
++    # NOTE: This recursive nested execution block is preserved as a backward-compatible
++    # fallback for deprecated execution paths (such as legacy `SequentialAgent`) that
++    # do not run under the modern ADK 2.0 `DynamicNodeScheduler`.
++    #
++    # In modern resumable workflow environments, this block is safely bypassed
++    # because the scheduler wrapper (e.g., `_llm_agent_wrapper.py`) intercepts the
++    # `transfer_to_agent` action at the outer execution frame and exits, returning
++    # control to the top-level coordinator.
++    transfer_to_agent = function_response_event.actions.transfer_to_agent
++    if transfer_to_agent:
++      agent_to_run = get_agent_to_run(invocation_context, transfer_to_agent)
++      async with Aclosing(agent_to_run.run_async(invocation_context)) as agen:
++        async for event in agen:
++          yield event
+diff --git a/tests/unittests/flows/llm_flows/core/test_function_call_postprocessor.py b/tests/unittests/flows/llm_flows/core/test_function_call_postprocessor.py
+new file mode 100644
+index 00000000..2b521cfe
+--- /dev/null
++++ b/tests/unittests/flows/llm_flows/core/test_function_call_postprocessor.py
+@@ -0,0 +1,181 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Unit tests for flows.llm_flows.core._function_call_postprocessor."""
++
++from __future__ import annotations
++
++from google.adk.agents.llm_agent import Agent
++from google.adk.agents.loop_agent import LoopAgent
++from google.adk.flows.llm_flows.core import _function_call_postprocessor
++import pytest
++
++from .... import testing_utils
++
++
++def _make_agent_tree():
++  root = Agent(name='root')
++  child1 = Agent(name='child1')
++  child2 = Agent(name='child2')
++
++  child1.parent_agent = root
++  child2.parent_agent = root
++  root.sub_agents = [child1, child2]
++  return root, child1, child2
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_sibling_disallowed_raises_value_error():
++  """Transfer to sibling raises ValueError when disallow_transfer_to_peers is True."""
++  _, child1, _ = _make_agent_tree()
++  caller = child1
++  caller.disallow_transfer_to_peers = True
++  ctx = await testing_utils.create_invocation_context(caller)
++
++  with pytest.raises(
++      ValueError, match='child1 is not allowed to transfer to agent child2'
++  ):
++    _function_call_postprocessor.get_agent_to_run(ctx, 'child2')
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_sibling_allowed_returns_agent():
++  """Transfer to sibling returns the agent when disallow_transfer_to_peers is False."""
++  _, child1, _ = _make_agent_tree()
++  caller = child1
++  caller.disallow_transfer_to_peers = False
++  ctx = await testing_utils.create_invocation_context(caller)
++
++  agent = _function_call_postprocessor.get_agent_to_run(ctx, 'child2')
++
++  assert agent is not None
++  assert agent.name == 'child2'
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_unknown_agent_raises_value_error():
++  """Transfer to unknown agent name raises ValueError."""
++  _, child1, _ = _make_agent_tree()
++  caller = child1
++  ctx = await testing_utils.create_invocation_context(caller)
++
++  with pytest.raises(ValueError, match='not found in the agent tree'):
++    _function_call_postprocessor.get_agent_to_run(ctx, 'not_in_tree')
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_self_allowed_when_peers_disallowed():
++  """Transfer to self is allowed even when disallow_transfer_to_peers is True."""
++  _, child1, _ = _make_agent_tree()
++  caller = child1
++  caller.disallow_transfer_to_peers = True
++  ctx = await testing_utils.create_invocation_context(caller)
++
++  agent = _function_call_postprocessor.get_agent_to_run(ctx, 'child1')
++
++  assert agent is not None
++  assert agent.name == 'child1'
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_sibling_from_non_llm_agent_allowed():
++  """Transfer to sibling is allowed when the caller is not an LlmAgent."""
++  root = Agent(name='root')
++  child1 = LoopAgent(name='child1')
++  child2 = Agent(name='child2')
++
++  child1.parent_agent = root
++  child2.parent_agent = root
++  root.sub_agents = [child1, child2]
++
++  ctx = await testing_utils.create_invocation_context(child1)
++
++  agent = _function_call_postprocessor.get_agent_to_run(ctx, 'child2')
++
++  assert agent is not None
++  assert agent.name == 'child2'
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_unoffered_agent_raises_value_error():
++  """Transfer to an agent that is only reachable through the tree is rejected."""
++  _, child1, child2 = _make_agent_tree()
++  grandchild2 = Agent(name='grandchild2')
++  grandchild2.parent_agent = child2
++  child2.sub_agents = [grandchild2]
++  ctx = await testing_utils.create_invocation_context(child1)
++
++  with pytest.raises(
++      ValueError, match='child1 is not allowed to transfer to agent grandchild2'
++  ):
++    _function_call_postprocessor.get_agent_to_run(ctx, 'grandchild2')
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_duplicate_name_returns_declared_target():
++  """Transfer resolves the declared target, not a same-named agent elsewhere."""
++  undeclared = Agent(name='shared_name')
++  other_branch = Agent(name='other_branch', sub_agents=[undeclared])
++  declared = Agent(name='shared_name')
++  caller = Agent(
++      name='caller',
++      sub_agents=[declared],
++      disallow_transfer_to_parent=True,
++      disallow_transfer_to_peers=True,
++  )
++  Agent(name='root', sub_agents=[other_branch, caller])
++  ctx = await testing_utils.create_invocation_context(caller)
++
++  agent = _function_call_postprocessor.get_agent_to_run(ctx, 'shared_name')
++
++  assert agent is declared
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_self_returns_caller_when_name_is_duplicated():
++  """Transfer to self returns the caller, not a same-named agent elsewhere."""
++  namesake = Agent(name='caller')
++  other_branch = Agent(name='other_branch', sub_agents=[namesake])
++  caller = Agent(name='caller')
++  Agent(name='root', sub_agents=[other_branch, caller])
++  ctx = await testing_utils.create_invocation_context(caller)
++
++  agent = _function_call_postprocessor.get_agent_to_run(ctx, 'caller')
++
++  assert agent is caller
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_parent_disallowed_raises_value_error():
++  """Transfer to parent raises ValueError when disallow_transfer_to_parent is True."""
++  _, child1, _ = _make_agent_tree()
++  child1.disallow_transfer_to_parent = True
++  ctx = await testing_utils.create_invocation_context(child1)
++
++  with pytest.raises(
++      ValueError, match='child1 is not allowed to transfer to agent root'
++  ):
++    _function_call_postprocessor.get_agent_to_run(ctx, 'root')
++
++
++@pytest.mark.asyncio
++async def test_transfer_to_parent_allowed_returns_agent():
++  """Transfer to parent returns the agent when it is not disallowed."""
++  _, child1, _ = _make_agent_tree()
++  ctx = await testing_utils.create_invocation_context(child1)
++
++  agent = _function_call_postprocessor.get_agent_to_run(ctx, 'root')
++
++  assert agent is not None
++  assert agent.name == 'root'
+diff --git a/tests/unittests/flows/llm_flows/test_base_llm_flow.py b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+index 4960e76e..f7f17dba 100644
+--- a/tests/unittests/flows/llm_flows/test_base_llm_flow.py
++++ b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+@@ -25,7 +25,6 @@ from google.adk.agents.base_agent import BaseAgent
+ from google.adk.agents.invocation_context import InvocationContext
+ from google.adk.agents.invocation_context import LlmCallsLimitExceededError
+ from google.adk.agents.llm_agent import Agent
+-from google.adk.agents.loop_agent import LoopAgent
+ from google.adk.agents.run_config import RunConfig
+ from google.adk.agents.run_config import StreamingMode
+ from google.adk.apps.app import ResumabilityConfig
+@@ -2387,17 +2386,6 @@ async def test_run_live_respects_explicit_initial_history_in_client_content_fals
+         )
+ 
+ 
+-def _make_agent_tree():
+-  root = Agent(name='root')
+-  child1 = Agent(name='child1')
+-  child2 = Agent(name='child2')
+-
+-  child1.parent_agent = root
+-  child2.parent_agent = root
+-  root.sub_agents = [child1, child2]
+-  return root, child1, child2
+-
+-
+ class _StubCodeExecutor(BaseCodeExecutor):
+   """Returns a fixed result and counts how many times it ran."""
+ 
+@@ -2501,188 +2489,6 @@ async def test_empty_stop_after_tool_call_surfaces_error_event():
+   assert events[-1] is err
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_transfer_to_sibling_disallowed_raises_value_error():
+-  """Transfer to sibling raises ValueError when disallow_transfer_to_peers is True."""
+-  # Arrange
+-  root, child1, child2 = _make_agent_tree()
+-  caller = child1
+-  caller.disallow_transfer_to_peers = True
+-  ctx = await testing_utils.create_invocation_context(caller)
+-  flow = BaseLlmFlow()
+-
+-  # Act & Assert
+-  with pytest.raises(
+-      ValueError, match='child1 is not allowed to transfer to agent child2'
+-  ):
+-    flow._get_agent_to_run(ctx, 'child2')
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_sibling_allowed_returns_agent():
+-  """Transfer to sibling returns the agent when disallow_transfer_to_peers is False."""
+-  # Arrange
+-  root, child1, child2 = _make_agent_tree()
+-  caller = child1
+-  caller.disallow_transfer_to_peers = False
+-  ctx = await testing_utils.create_invocation_context(caller)
+-  flow = BaseLlmFlow()
+-
+-  # Act
+-  agent = flow._get_agent_to_run(ctx, 'child2')
+-
+-  # Assert
+-  assert agent is not None
+-  assert agent.name == 'child2'
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_unknown_agent_raises_value_error():
+-  """Transfer to unknown agent name raises ValueError."""
+-  # Arrange
+-  root, child1, child2 = _make_agent_tree()
+-  caller = child1
+-  ctx = await testing_utils.create_invocation_context(caller)
+-  flow = BaseLlmFlow()
+-
+-  # Act & Assert
+-  with pytest.raises(ValueError, match='not found in the agent tree'):
+-    flow._get_agent_to_run(ctx, 'not_in_tree')
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_self_allowed_when_peers_disallowed():
+-  """Transfer to self is allowed even when disallow_transfer_to_peers is True."""
+-  # Arrange
+-  root, child1, child2 = _make_agent_tree()
+-  caller = child1
+-  caller.disallow_transfer_to_peers = True
+-  ctx = await testing_utils.create_invocation_context(caller)
+-  flow = BaseLlmFlow()
+-
+-  # Act
+-  agent = flow._get_agent_to_run(ctx, 'child1')
+-
+-  # Assert
+-  assert agent is not None
+-  assert agent.name == 'child1'
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_sibling_from_non_llm_agent_allowed():
+-  """Transfer to sibling is allowed when the caller is not an LlmAgent."""
+-  # Arrange
+-  root = Agent(name='root')
+-  child1 = LoopAgent(name='child1')
+-  child2 = Agent(name='child2')
+-
+-  child1.parent_agent = root
+-  child2.parent_agent = root
+-  root.sub_agents = [child1, child2]
+-
+-  ctx = await testing_utils.create_invocation_context(child1)
+-  flow = BaseLlmFlow()
+-
+-  # Act
+-  agent = flow._get_agent_to_run(ctx, 'child2')
+-
+-  # Assert
+-  assert agent is not None
+-  assert agent.name == 'child2'
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_unoffered_agent_raises_value_error():
+-  """Transfer to an agent that is only reachable through the tree is rejected."""
+-  # Arrange
+-  _, child1, child2 = _make_agent_tree()
+-  grandchild2 = Agent(name='grandchild2')
+-  grandchild2.parent_agent = child2
+-  child2.sub_agents = [grandchild2]
+-  ctx = await testing_utils.create_invocation_context(child1)
+-  flow = BaseLlmFlow()
+-
+-  # Act & Assert
+-  with pytest.raises(
+-      ValueError, match='child1 is not allowed to transfer to agent grandchild2'
+-  ):
+-    flow._get_agent_to_run(ctx, 'grandchild2')
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_duplicate_name_returns_declared_target():
+-  """Transfer resolves the declared target, not a same-named agent elsewhere."""
+-  # Arrange
+-  undeclared = Agent(name='shared_name')
+-  other_branch = Agent(name='other_branch', sub_agents=[undeclared])
+-  declared = Agent(name='shared_name')
+-  caller = Agent(
+-      name='caller',
+-      sub_agents=[declared],
+-      disallow_transfer_to_parent=True,
+-      disallow_transfer_to_peers=True,
+-  )
+-  Agent(name='root', sub_agents=[other_branch, caller])
+-  ctx = await testing_utils.create_invocation_context(caller)
+-  flow = BaseLlmFlow()
+-
+-  # Act
+-  agent = flow._get_agent_to_run(ctx, 'shared_name')
+-
+-  # Assert
+-  assert agent is declared
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_self_returns_caller_when_name_is_duplicated():
+-  """Transfer to self returns the caller, not a same-named agent elsewhere."""
+-  # Arrange
+-  namesake = Agent(name='caller')
+-  other_branch = Agent(name='other_branch', sub_agents=[namesake])
+-  caller = Agent(name='caller')
+-  Agent(name='root', sub_agents=[other_branch, caller])
+-  ctx = await testing_utils.create_invocation_context(caller)
+-  flow = BaseLlmFlow()
+-
+-  # Act
+-  agent = flow._get_agent_to_run(ctx, 'caller')
+-
+-  # Assert
+-  assert agent is caller
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_parent_disallowed_raises_value_error():
+-  """Transfer to parent raises ValueError when disallow_transfer_to_parent is True."""
+-  # Arrange
+-  _, child1, _ = _make_agent_tree()
+-  child1.disallow_transfer_to_parent = True
+-  ctx = await testing_utils.create_invocation_context(child1)
+-  flow = BaseLlmFlow()
+-
+-  # Act & Assert
+-  with pytest.raises(
+-      ValueError, match='child1 is not allowed to transfer to agent root'
+-  ):
+-    flow._get_agent_to_run(ctx, 'root')
+-
+-
+-@pytest.mark.asyncio
+-async def test_transfer_to_parent_allowed_returns_agent():
+-  """Transfer to parent returns the agent when it is not disallowed."""
+-  # Arrange
+-  _, child1, _ = _make_agent_tree()
+-  ctx = await testing_utils.create_invocation_context(child1)
+-  flow = BaseLlmFlow()
+-
+-  # Act
+-  agent = flow._get_agent_to_run(ctx, 'root')
+-
+-  # Assert
+-  assert agent is not None
+-  assert agent.name == 'root'
+-
+-
+ @pytest.mark.asyncio
+ async def test_postprocess_live_skips_none_function_response_event():
+   """When every live function call defers, no None event must be yielded.

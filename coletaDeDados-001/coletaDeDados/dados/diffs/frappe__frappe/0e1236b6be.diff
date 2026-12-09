@@ -1,0 +1,133 @@
+diff --git a/frappe/sessions.py b/frappe/sessions.py
+index d14a4211af..2709de8fab 100644
+--- a/frappe/sessions.py
++++ b/frappe/sessions.py
+@@ -19,8 +19,8 @@ import frappe.utils
+ from frappe import _
+ from frappe.cache_manager import clear_user_cache
+ from frappe.query_builder import Order
+-from frappe.query_builder.functions import UnixTimestamp
+ from frappe.utils import cint, cstr, get_assets_json
++from frappe.utils.data import add_to_date
+ 
+ 
+ @frappe.whitelist()
+@@ -112,12 +112,10 @@ def get_expired_sessions():
+ 	"""Returns list of expired sessions"""
+ 
+ 	sessions = frappe.qb.DocType("Sessions")
+-	now = frappe.utils.now()
+-
+ 	return (
+ 		frappe.qb.from_(sessions)
+ 		.select(sessions.sid)
+-		.where((UnixTimestamp(now) - UnixTimestamp(sessions.lastupdate)) > get_expiry_period_for_query())
++		.where(sessions.lastupdate < get_expired_threshold())
+ 	).run(pluck=True)
+ 
+ 
+@@ -228,7 +226,7 @@ class Session:
+ 			sid = frappe.generate_hash()
+ 
+ 		self.data.user = self.user
+-		self.data.sid = sid
++		self.sid = self.data.sid = sid
+ 		self.data.data.user = self.user
+ 		self.data.data.session_ip = frappe.local.request_ip
+ 		if self.user != "Guest":
+@@ -338,15 +336,12 @@ class Session:
+ 
+ 	def get_session_data_from_db(self):
+ 		sessions = frappe.qb.DocType("Sessions")
+-		now = frappe.utils.now()
+ 
+ 		record = (
+ 			frappe.qb.from_(sessions)
+ 			.select(sessions.user, sessions.sessiondata)
+ 			.where(sessions.sid == self.sid)
+-			.where(
+-				(UnixTimestamp(now) - UnixTimestamp(sessions.lastupdate)) < get_expiry_period_for_query()
+-			)
++			.where(sessions.lastupdate > get_expired_threshold())
+ 		).run()
+ 
+ 		if record:
+@@ -420,6 +415,15 @@ def get_expiry_in_seconds(expiry=None):
+ 	return (cint(parts[0]) * 3600) + (cint(parts[1]) * 60) + cint(parts[2])
+ 
+ 
++def get_expired_threshold():
++	"""Get cutoff time before which all sessions are considered expired."""
++
++	now = frappe.utils.now()
++	expiry_in_seconds = get_expiry_in_seconds()
++
++	return add_to_date(now, seconds=-expiry_in_seconds, as_string=True)
++
++
+ def get_expiry_period():
+ 	exp_sec = frappe.defaults.get_global_default("session_expiry") or "06:00:00"
+ 
+diff --git a/frappe/tests/test_auth.py b/frappe/tests/test_auth.py
+index d4cfe4451e..6aa8d2cc2f 100644
+--- a/frappe/tests/test_auth.py
++++ b/frappe/tests/test_auth.py
+@@ -1,14 +1,18 @@
+ # Copyright (c) 2021, Frappe Technologies Pvt. Ltd. and Contributors
+ # License: MIT. See LICENSE
+ import time
++from unittest.mock import patch
+ 
+ import requests
+ 
+ import frappe
+-import frappe.utils
+ from frappe.auth import LoginAttemptTracker
+ from frappe.frappeclient import AuthError, FrappeClient
++from frappe.sessions import Session, get_expired_sessions, get_expiry_in_seconds
++from frappe.tests.test_api import FrappeAPITestCase
+ from frappe.tests.utils import FrappeTestCase
++from frappe.utils import get_site_url, now
++from frappe.utils.data import add_to_date
+ from frappe.www.login import _generate_temporary_login_link
+ 
+ 
+@@ -26,9 +30,7 @@ class TestAuth(FrappeTestCase):
+ 	@classmethod
+ 	def setUpClass(cls):
+ 		super().setUpClass()
+-		cls.HOST_NAME = frappe.get_site_config().host_name or frappe.utils.get_site_url(
+-			frappe.local.site
+-		)
++		cls.HOST_NAME = frappe.get_site_config().host_name or get_site_url(frappe.local.site)
+ 		cls.test_user_email = "test_auth@test.com"
+ 		cls.test_user_name = "test_auth_user"
+ 		cls.test_user_mobile = "+911234567890"
+@@ -197,3 +199,27 @@ class TestLoginAttemptTracker(FrappeTestCase):
+ 
+ 		tracker.add_failure_attempt()
+ 		self.assertTrue(tracker.is_user_allowed())
++
++
++class TestSessionExpirty(FrappeAPITestCase):
++	def test_session_expires(self):
++		sid = self.sid  # triggers login for test case login
++		s: Session = frappe.local.session_obj
++
++		expiry_in = get_expiry_in_seconds()
++		session_created = now()
++
++		# Try with 1% increments of times, it should always work
++		for step in range(0, 100, 1):
++			seconds_elapsed = expiry_in * step / 100
++
++			time_now = add_to_date(session_created, seconds=seconds_elapsed, as_string=True)
++			with patch("frappe.utils.now", return_value=time_now):
++				data = s.get_session_data_from_db()
++				self.assertEqual(data.user, "Administrator")
++
++		# 1% higher should immediately expire
++		time_now = add_to_date(session_created, seconds=expiry_in * 1.01, as_string=True)
++		with patch("frappe.utils.now", return_value=time_now):
++			self.assertIn(sid, get_expired_sessions())
++			self.assertFalse(s.get_session_data_from_db())

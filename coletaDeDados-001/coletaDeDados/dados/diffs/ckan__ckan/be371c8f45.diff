@@ -1,0 +1,1026 @@
+diff --git a/ckan/cli/clean.py b/ckan/cli/clean.py
+index 9e3771fb4..46cd41ae9 100644
+--- a/ckan/cli/clean.py
++++ b/ckan/cli/clean.py
+@@ -86,8 +86,8 @@ def users(force: bool):
+     if not force:
+         click.confirm("Permanently delete users and their images?", abort=True)
+ 
+-    site_user = logic.get_action("get_site_user")({"ignore_auth": True}, {})
+-    context: Context = {"user": site_user["name"]}
++    site_user = model.User.get_site_user()
++    context = Context(user=site_user.name)
+ 
+     for user in invalid:
+         upload = get_uploader("user", old_filename=user.image_url)
+diff --git a/ckan/cli/dataset.py b/ckan/cli/dataset.py
+index 59111a4d0..97da6f2ef 100644
+--- a/ckan/cli/dataset.py
++++ b/ckan/cli/dataset.py
+@@ -74,9 +74,10 @@ def purge(package: str):
+     dataset = _get_dataset(package)
+     name = dataset.name
+ 
+-    site_user = logic.get_action(u'get_site_user')({u'ignore_auth': True}, {})
+-    context: Context = {u'user': site_user[u'name'], u'ignore_auth': True}
+-    logic.get_action(u'dataset_purge')(context, {u'id': package})
++    site_user = model.User.get_site_user()
++    logic.get_action('dataset_purge')(
++        {'user': site_user.name, 'ignore_auth': True}, {'id': package}
++    )
+     click.echo(u'%s purged' % name)
+ 
+ 
+diff --git a/ckan/cli/db.py b/ckan/cli/db.py
+index caf78183c..50d7fec7c 100644
+--- a/ckan/cli/db.py
++++ b/ckan/cli/db.py
+@@ -56,6 +56,7 @@ def create_from_model():
+     try:
+         model.repo.create_db()
+         model.repo.stamp_alembic_head()
++        model.User.ensure_site_user()
+ 
+         # also mark plugins as migrated
+         # FIXME: move to model.repo?
+@@ -105,6 +106,9 @@ def upgrade(
+     if not skip_core:
+         _run_migrations(plugin, version, load_plugin=load_plugin)
+ 
++    if not skip_core and not plugin and version == "head":
++        model.User.ensure_site_user()
++
+     if not skip_plugins and not plugin:
+         _migrate_plugins(apply=True)
+ 
+diff --git a/ckan/cli/file.py b/ckan/cli/file.py
+index f53453096..5bccf184e 100644
+--- a/ckan/cli/file.py
++++ b/ckan/cli/file.py
+@@ -366,7 +366,7 @@ def storage_remove_files(
+     storage_name: str | None, remove_registered: bool, remove_not_registered: bool
+ ):
+     """Remove all files from the storage."""
+-    user = logic.get_action("get_site_user")({"ignore_auth": True}, {})
++    user = model.User.get_site_user()
+     storage_name = storage_name or config["ckan.files.default_storages.default"]
+     try:
+         storage = files.get_storage(storage_name)
+@@ -386,7 +386,7 @@ def storage_remove_files(
+             with bar:
+                 for id in bar:
+                     bar.label = f"Removing {id}"
+-                    logic.get_action("file_delete")({"user": user["name"]}, {"id": id})
++                    logic.get_action("file_delete")({"user": user.name}, {"id": id})
+ 
+         else:
+             click.echo(
+diff --git a/ckan/cli/notify.py b/ckan/cli/notify.py
+index 162e56702..e57264054 100644
+--- a/ckan/cli/notify.py
++++ b/ckan/cli/notify.py
+@@ -2,9 +2,10 @@
+ 
+ from logging import getLogger
+ import click
+-from ckan.model import Session, Package, DomainObjectOperation
++from ckan.model import Session, Package, DomainObjectOperation, User
+ from ckan.model.modification import DomainObjectModificationExtension
+-from ckan.logic import NotAuthorized, ValidationError
++from ckan.logic import NotAuthorized, ValidationError, get_action
++from ckan.lib.mailer import MailerException
+ from ckan.cli import error_shout
+ 
+ log = getLogger(__name__)
+@@ -31,15 +32,11 @@ def send_emails():
+     in their profile. It will send emails with updates depending
+     on the `ckan.email_notifications_since` config. (default: 2 days.)
+     """
+-    import ckan.logic as logic
+-    import ckan.lib.mailer as mailer
+-    from ckan.types import Context
++    site_user = User.get_site_user()
+ 
+-    site_user = logic.get_action("get_site_user")({"ignore_auth": True}, {})
+-    context: Context = {"user": site_user["name"]}
+     try:
+-        logic.get_action("send_email_notifications")(context, {})
+-    except (NotAuthorized, ValidationError, mailer.MailerException) as e:
++        get_action("send_email_notifications")({"user": site_user.name}, {})
++    except (NotAuthorized, ValidationError, MailerException) as e:
+         error_shout(e)
+     except KeyError:
+         error_shout("`activity` plugin is not enabled")
+diff --git a/ckan/cli/user.py b/ckan/cli/user.py
+index db9652954..f9b6327bd 100644
+--- a/ckan/cli/user.py
++++ b/ckan/cli/user.py
+@@ -49,17 +49,13 @@ def add_user(ctx: click.Context, username: str, args: list[str]):
+         data_dict['password'] = click.prompt(u'Password ', hide_input=True,
+                                              confirmation_prompt=True)
+ 
+-    import ckan.logic as logic
++    site_user = model.User.get_site_user()
++    context: Context = {
++        u'ignore_auth': True,
++        u'user': site_user.name,
++    }
+ 
+     try:
+-        site_user = logic.get_action(u'get_site_user')(
+-            {'ignore_auth': True},
+-            {}
+-        )
+-        context: Context = {
+-            u'ignore_auth': True,
+-            u'user': site_user['name'],
+-        }
+         flask_app = ctx.meta['flask_app']
+         # Current user is tested against sysadmin role during model
+         # dictization, thus we need request context
+@@ -81,7 +77,6 @@ def get_user_str(user: model.User):
+ 
+ @user.command(u'list', short_help=u'List all users')
+ def list_users():
+-    import ckan.model as model
+     click.secho(u'Users:')
+     users = model.Session.query(model.User).filter_by(state=u'active')
+     click.secho(u'count = %i' % users.count())
+@@ -97,8 +92,8 @@ def remove_user(ctx: click.Context, username: str):
+         error_shout(u'Please specify the username to be removed')
+         return
+ 
+-    site_user = logic.get_action(u'get_site_user')({u'ignore_auth': True}, {})
+-    context: Context = {u'user': site_user[u'name']}
++    site_user = model.User.get_site_user()
++    context: Context = {u'user': site_user.name}
+     with ctx.meta['flask_app'].test_request_context():
+         logic.get_action(u'user_delete')(context, {u'id': username})
+         click.secho(u'Deleted user: %s' % username, fg=u'green', bold=True)
+@@ -107,7 +102,6 @@ def remove_user(ctx: click.Context, username: str):
+ @user.command(u'show', short_help=u'Show user')
+ @click.argument(u'username')
+ def show_user(username: str):
+-    import ckan.model as model
+     if not username:
+         error_shout(u'Please specify the username for the user')
+         return
+diff --git a/ckan/cli/views.py b/ckan/cli/views.py
+index 23f0c7953..cbb074a53 100644
+--- a/ckan/cli/views.py
++++ b/ckan/cli/views.py
+@@ -55,8 +55,8 @@ def create(ctx: click.Context, types: list[str], dataset: list[str],
+         loaded_view_plugins = _get_view_plugins(types, datastore_active)
+     if loaded_view_plugins is None:
+         return
+-    site_user = logic.get_action(u"get_site_user")({u"ignore_auth": True}, {})
+-    context: Context = {u"user": site_user[u"name"]}
++    site_user = model.User.get_site_user()
++    context: Context = {u"user": site_user.name}
+ 
+     page = 1
+     while True:
+@@ -135,10 +135,11 @@ def clear(types: list[str], yes: bool):
+             msg = u"Are you sure you want to delete all resource views?"
+         click.confirm(msg, abort=True)
+ 
+-    site_user = logic.get_action(u"get_site_user")({u"ignore_auth": True}, {})
++    site_user = model.User.get_site_user()
+ 
+-    context: Context = {u"user": site_user[u"name"]}
+-    logic.get_action(u"resource_view_clear")(context, {u"view_types": types})
++    logic.get_action(u"resource_view_clear")(
++        {"user": site_user.name}, {"view_types": types}
++    )
+ 
+     click.secho(u"Done", fg=u"green")
+ 
+diff --git a/ckan/config/environment.py b/ckan/config/environment.py
+index cae7fe796..caac6a279 100644
+--- a/ckan/config/environment.py
++++ b/ckan/config/environment.py
+@@ -9,7 +9,7 @@ import pytz
+ 
+ from typing import Union, cast
+ 
+-from sqlalchemy import engine_from_config, inspect
++from sqlalchemy import engine_from_config
+ import sqlalchemy.exc
+ 
+ import ckan.model as model
+@@ -231,25 +231,6 @@ def update_config() -> None:
+     logic.clear_validators_cache()
+     authz.clear_auth_functions_cache()
+ 
+-    # Here we create the site user if they are not already in the database
+-    user_table_exists = False
+-    try:
+-        user_table_exists = inspect(engine).has_table("user")
+-    except sqlalchemy.exc.OperationalError:
+-        log.debug("DB user table does not exist")
+-
+-    if user_table_exists:
+-        try:
+-            logic.get_action('get_site_user')({'ignore_auth': True}, {})
+-        except sqlalchemy.exc.ProgrammingError as e:
+-            if "UndefinedColumn" in repr(e.orig):
+-                log.debug("Old user model detected")
+-            else:
+-                raise
+-        except sqlalchemy.exc.IntegrityError:
+-            # Race condition, user already exists.
+-            log.debug("Site user already exists")
+-
+     # Close current session and open database connections to ensure a clean
+     # clean environment even if an error occurs later on
+     model.Session.remove()
+diff --git a/ckan/exceptions.py b/ckan/exceptions.py
+index 2cad88a68..9c4388a20 100644
+--- a/ckan/exceptions.py
++++ b/ckan/exceptions.py
+@@ -22,6 +22,12 @@ class CkanConfigurationException(Exception):
+     pass
+ 
+ 
++class SiteUserNotFound(CkanException):
++    """Raised by :py:func:`~ckan.plugins.toolkit.get_site_user` when the site
++    user has not been created yet. Run ``ckan db upgrade`` to create it.
++    """
++
++
+ class HelperError(Exception):
+     """Raised if an attempt to access an undefined helper is made.
+ 
+diff --git a/ckan/logic/action/get.py b/ckan/logic/action/get.py
+index 7e9cb7201..61d7d20e3 100644
+--- a/ckan/logic/action/get.py
++++ b/ckan/logic/action/get.py
+@@ -3,7 +3,6 @@
+ '''API functions for searching for and getting data from CKAN.'''
+ from __future__ import annotations
+ 
+-import uuid
+ import logging
+ import json
+ import socket
+@@ -21,6 +20,7 @@ import ckan.logic as logic
+ import ckan.logic.schema
+ import ckan.lib.dictization.model_dictize as model_dictize
+ import ckan.lib.jobs as jobs
++import ckan.lib.maintain as maintain
+ import ckan.lib.navl.dictization_functions
+ import ckan.model as model
+ import ckan.model.misc as misc
+@@ -2339,32 +2339,19 @@ def term_translation_show(
+     return results
+ 
+ 
+-# Only internal services are allowed to call get_site_user.
++@maintain.deprecated(
++    "Use `ckan.plugins.toolkit.get_site_user()` instead.", since="3.0.0"
++)
+ def get_site_user(context: Context, data_dict: DataDict) -> ActionResult.GetSiteUser:
+-    '''Return the ckan site user
++    '''Return the ckan site user.
+ 
+-    :param defer_commit: by default (or if set to false) get_site_user will
+-        commit and clean up the current transaction. If set to true, caller
+-        is responsible for committing transaction after get_site_user is
+-        called. Leaving open connections can cause cli commands to hang!
+-        (optional, default: ``False``)
+-    :type defer_commit: bool
++    .. deprecated:: 3.0
++        Use :py:func:`ckan.plugins.toolkit.get_site_user` instead.
++
++    Only internal services are allowed to call this action.
+     '''
+     _check_access('get_site_user', context, data_dict)
+-    site_id = config.get('ckan.site_id')
+-    user = model.User.get(site_id)
+-    if not user:
+-        apikey = str(uuid.uuid4())
+-        user = model.User(name=site_id,
+-                          password=apikey,
+-                          apikey=apikey)
+-        # make sysadmin
+-        user.sysadmin = True
+-        model.Session.add(user)
+-        model.Session.flush()
+-        if not context.get('defer_commit'):
+-            model.repo.commit()
+-
++    user = model.User.get_site_user()
+     return {
+         'name': user.name,
+         'id': user.id,
+diff --git a/ckan/logic/auth/get.py b/ckan/logic/auth/get.py
+index e042da514..ed10b3b64 100644
+--- a/ckan/logic/auth/get.py
++++ b/ckan/logic/auth/get.py
+@@ -220,9 +220,8 @@ def task_status_show(context: Context, data_dict: DataDict) -> AuthResult:
+     return {'success': True}
+ 
+ 
++@logic.auth_sysadmins_check
+ def get_site_user(context: Context, data_dict: DataDict) -> AuthResult:
+-    # FIXME this is available to sysadmins currently till
+-    # @auth_sysadmins_check decorator is added
+     return {'success': False,
+             'msg': 'Only internal services allowed to use this action'}
+ 
+diff --git a/ckan/model/__init__.py b/ckan/model/__init__.py
+index 0df85182d..f982d569f 100644
+--- a/ckan/model/__init__.py
++++ b/ckan/model/__init__.py
+@@ -221,6 +221,7 @@ class Repository():
+         if not self.tables_created_and_initialised:
+             self.upgrade_db()
+             self.tables_created_and_initialised = True
++        User.ensure_site_user()
+         log.info('Database initialised')
+ 
+     def clean_db(self) -> None:
+diff --git a/ckan/model/user.py b/ckan/model/user.py
+index 6fb46277f..82b553524 100644
+--- a/ckan/model/user.py
++++ b/ckan/model/user.py
+@@ -5,6 +5,7 @@ from typing import Any, Iterable, Optional, TYPE_CHECKING
+ 
+ import datetime
+ import re
++import secrets
+ from hashlib import sha1, md5
+ 
+ import passlib.utils
+@@ -23,6 +24,7 @@ from ckan.model import core
+ from ckan.model import types as _types
+ from ckan.model import domain_object
+ from ckan.common import config, session
++from ckan.exceptions import SiteUserNotFound
+ from ckan.types import Query
+ 
+ if TYPE_CHECKING:
+@@ -114,6 +116,42 @@ class User(core.StatefulObjectMixin,
+                                  cls.id == user_reference))
+         return query.first()
+ 
++    @classmethod
++    def get_site_user(cls) -> Self:
++        """Return the site user, named after ``ckan.site_id``.
++
++        The site user is a sysadmin used by CKAN and extensions to perform
++        internal operations. It is created by ``ckan db upgrade``.
++
++        :raises ckan.exceptions.SiteUserNotFound: if the site user is missing
++        """
++        site_id = config["ckan.site_id"]
++        user = cls.get(site_id)
++        if not user:
++            raise SiteUserNotFound(
++                f"Site user {site_id!r} does not exist. "
++                "Run `ckan db upgrade` to create it."
++            )
++        return user
++
++    @classmethod
++    def ensure_site_user(cls) -> Self:
++        """Create the site user if it does not exist yet and return it.
++        """
++        site_id = config["ckan.site_id"]
++        user = cls.get(site_id)
++        if user:
++            return user
++
++        user = cls(
++            name=site_id,
++            password=secrets.token_urlsafe(32),
++            sysadmin=True,
++        )
++        meta.Session.add(user)
++        meta.Session.commit()
++        return user
++
+     @classmethod
+     def all(cls) -> list[Self]:
+         '''Return all users in this CKAN instance.
+diff --git a/ckan/plugins/toolkit.py b/ckan/plugins/toolkit.py
+index ba1c6a279..dcff210d0 100644
+--- a/ckan/plugins/toolkit.py
++++ b/ckan/plugins/toolkit.py
+@@ -60,6 +60,7 @@ from ckan.lib.helpers import (
+ from ckan.exceptions import (
+     CkanVersionException,
+     HelperError,
++    SiteUserNotFound,
+ )
+ from ckan.common import (
+     CKANConfig,
+@@ -86,6 +87,7 @@ from ckan.cli import error_shout
+ 
+ from ckan.lib.mailer import mail_recipient, mail_user
+ from ckan.model.base import BaseModel
++from ckan.model.user import User
+ 
+ ObjectNotFound = NotFound
+ 
+@@ -101,6 +103,7 @@ __all__ = [
+     "NotAuthorized",
+     "NotFound",
+     "ObjectNotFound",
++    "SiteUserNotFound",
+     "StopOnError",
+     "UnknownValidator",
+     "ValidationError",
+@@ -135,6 +138,7 @@ __all__ = [
+     "get_endpoint",
+     "get_job_queue",
+     "get_or_bust",
++    "get_site_user",
+     "get_validator",
+     "h",
+     "job_from_id",
+@@ -333,6 +337,26 @@ def get_endpoint() -> Union[tuple[str, str], tuple[None, None]]:
+     return blueprint, view
+ 
+ 
++def get_site_user() -> User:
++    """Return the site user.
++
++    The site user is a sysadmin, named after :ref:`ckan.site_id`, that CKAN
++    and extensions use to perform internal operations::
++
++        site_user = toolkit.get_site_user()
++        toolkit.get_action("package_patch")(
++            {"user": site_user.name}, {"id": pkg_id, "notes": "..."}
++        )
++
++    The site user is created by ``ckan db upgrade``.
++
++    :raises ckan.plugins.toolkit.SiteUserNotFound: if the site user does not
++        exist yet
++    :rtype: ckan.model.User
++    """
++    return User.get_site_user()
++
++
+ # For some members in the the toolkit (e.g. that are exported from
+ # third-party libraries) we override their docstrings by putting our
+ # own docstrings into this dict. The Sphinx plugin that documents this
+diff --git a/ckan/tests/controllers/test_user.py b/ckan/tests/controllers/test_user.py
+index 554fb750e..af5cf14d4 100644
+--- a/ckan/tests/controllers/test_user.py
++++ b/ckan/tests/controllers/test_user.py
+@@ -740,6 +740,22 @@ class TestUser(object):
+         userobj = model.User.get(user["id"])
+         assert not userobj.sysadmin
+ 
++    def test_sysadmin_revoke_site_user(self, app, sysadmin):
++        site_user = model.User.get_site_user()
++
++        resp = app.post(
++            url_for("user.sysadmin"),
++            data={"username": site_user.name, "status": "0"},
++            headers={"Authorization": sysadmin["token"]},
++            status=200,
++        )
++        assert helpers.body_contains(
++            resp, "Cannot modify sysadmin privileges for system user"
++        )
++
++        model.Session.expire_all()
++        assert model.User.get_site_user().sysadmin
++
+     def test_user_delete_redirects_to_user_index(self, app, sysadmin):
+         headers = {"Authorization": sysadmin["token"]}
+         user = factories.User()
+diff --git a/ckan/tests/factories.py b/ckan/tests/factories.py
+index 73638fd63..534c3b448 100644
+--- a/ckan/tests/factories.py
++++ b/ckan/tests/factories.py
+@@ -126,7 +126,7 @@ def _get_action_user_name(kwargs: dict[str, Any]) -> Optional[str]:
+     if "user" in kwargs:
+         user = kwargs["user"]
+     else:
+-        user = helpers.call_action("get_site_user")
++        user = ckan.model.User.get_site_user().name
+ 
+     if user is None:
+         user_name = None
+diff --git a/ckan/tests/lib/test_datapreview.py b/ckan/tests/lib/test_datapreview.py
+index d103a8261..4d8e500f5 100644
+--- a/ckan/tests/lib/test_datapreview.py
++++ b/ckan/tests/lib/test_datapreview.py
+@@ -3,6 +3,7 @@
+ import pytest
+ from ckan.common import config
+ 
++import ckan.model as model
+ import ckan.plugins as p
+ import ckan.lib.datapreview as datapreview
+ 
+@@ -166,7 +167,7 @@ class TestDatapreview(object):
+                 },
+             ]
+         )
+-        context = {"user": helpers.call_action("get_site_user")["name"]}
++        context = {"user": model.User.get_site_user().name}
+         created_views = datapreview.add_views_to_dataset_resources(
+             context, dataset_dict, view_types=["image_view"]
+         )
+@@ -198,7 +199,7 @@ class TestDatapreview(object):
+         # Change default views config setting
+         config["ckan.views.default_views"] = ["image_view"]
+ 
+-        context = {"user": helpers.call_action("get_site_user")["name"]}
++        context = {"user": model.User.get_site_user().name}
+         created_views = datapreview.add_views_to_dataset_resources(
+             context, dataset_dict, view_types=[]
+         )
+@@ -215,7 +216,7 @@ class TestDatapreview(object):
+             url="http://some.image.png", format="png"
+         )
+ 
+-        context = {"user": helpers.call_action("get_site_user")["name"]}
++        context = {"user": model.User.get_site_user().name}
+ 
+         created_views = datapreview.add_views_to_resource(
+             context, resource_dict, view_types=["image_view"]
+@@ -235,7 +236,7 @@ class TestDatapreview(object):
+         # Change default views config setting
+         config["ckan.views.default_views"] = ["image_view"]
+ 
+-        context = {"user": helpers.call_action("get_site_user")["name"]}
++        context = {"user": model.User.get_site_user().name}
+         created_views = datapreview.add_views_to_resource(
+             context, resource_dict
+         )
+diff --git a/ckan/tests/logic/action/test_create.py b/ckan/tests/logic/action/test_create.py
+index 1cef904e6..7e3169fe8 100644
+--- a/ckan/tests/logic/action/test_create.py
++++ b/ckan/tests/logic/action/test_create.py
+@@ -343,7 +343,7 @@ class TestCreateDefaultResourceViews(object):
+         # Change default views config setting
+         config["ckan.views.default_views"] = ["image_view"]
+ 
+-        context = {"user": helpers.call_action("get_site_user")["name"]}
++        context = {"user": model.User.get_site_user().name}
+         created_views = helpers.call_action(
+             "package_create_default_resource_views",
+             context,
+@@ -368,7 +368,7 @@ class TestCreateDefaultResourceViews(object):
+         # Change default views config setting
+         config["ckan.views.default_views"] = ["image_view"]
+ 
+-        context = {"user": helpers.call_action("get_site_user")["name"]}
++        context = {"user": model.User.get_site_user().name}
+         created_views = helpers.call_action(
+             "resource_create_default_resource_views",
+             context,
+@@ -393,7 +393,7 @@ class TestCreateDefaultResourceViews(object):
+         # Change default views config setting
+         config["ckan.views.default_views"] = ["image_view"]
+ 
+-        context = {"user": helpers.call_action("get_site_user")["name"]}
++        context = {"user": model.User.get_site_user().name}
+         created_views = helpers.call_action(
+             "resource_create_default_resource_views",
+             context,
+diff --git a/ckan/tests/logic/action/test_get.py b/ckan/tests/logic/action/test_get.py
+index f54188646..9a0d93c61 100644
+--- a/ckan/tests/logic/action/test_get.py
++++ b/ckan/tests/logic/action/test_get.py
+@@ -512,7 +512,7 @@ class TestGroupShow(object):
+             helpers.call_action("group_show", id=org["id"])
+ 
+     def test_group_show_packages_returned(self):
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = model.User.get_site_user().name
+ 
+         group = factories.Group(user=factories.User())
+ 
+@@ -535,7 +535,7 @@ class TestGroupShow(object):
+ 
+     def test_group_show_packages_returned_for_view(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = model.User.get_site_user().name
+ 
+         group = factories.Group(user=factories.User())
+ 
+@@ -561,7 +561,7 @@ class TestGroupShow(object):
+ 
+     def test_group_show_no_packages_returned(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = model.User.get_site_user().name
+ 
+         group = factories.Group(user=factories.User())
+ 
+@@ -805,7 +805,7 @@ class TestOrganizationShow(object):
+ 
+     def test_organization_show_packages_returned(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = model.User.get_site_user().name
+ 
+         org = factories.Organization()
+ 
+@@ -828,7 +828,7 @@ class TestOrganizationShow(object):
+ 
+     def test_organization_show_private_packages_not_returned(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = model.User.get_site_user().name
+ 
+         org = factories.Organization()
+         dataset1 = factories.Dataset.stub().name
+@@ -974,7 +974,7 @@ class TestUserList(object):
+         assert got_user == user_a["name"]
+ 
+     def test_user_list_order_by_default(self):
+-        default_user = helpers.call_action("get_site_user", ignore_auth=True)
++        default_user = model.User.get_site_user()
+ 
+         users = [
+             factories.User(fullname="Xander Bird", name="bird_x"),
+@@ -994,13 +994,13 @@ class TestUserList(object):
+ 
+         got_users = helpers.call_action("user_list")
+         got_names = [
+-            u["name"] for u in got_users if u["name"] != default_user["name"]
++            u["name"] for u in got_users if u["name"] != default_user.name
+         ]
+ 
+         assert got_names == expected_names
+ 
+     def test_user_list_order_by_fullname_only(self):
+-        default_user = helpers.call_action("get_site_user", ignore_auth=True)
++        default_user = model.User.get_site_user()
+ 
+         users = [
+             factories.User(fullname="Xander Bird", name="bird_x"),
+@@ -1014,13 +1014,13 @@ class TestUserList(object):
+         got_fullnames = [
+             u["fullname"]
+             for u in got_users
+-            if u["name"] != default_user["name"]
++            if u["name"] != default_user.name
+         ]
+ 
+         assert got_fullnames == expected_fullnames
+ 
+     def test_user_list_order_by_created_datasets(self):
+-        default_user = helpers.call_action("get_site_user", ignore_auth=True)
++        default_user = model.User.get_site_user()
+ 
+         users = [
+             factories.User(fullname="Xander Bird", name="bird_x"),
+@@ -1050,7 +1050,7 @@ class TestUserList(object):
+             "user_list", order_by="number_created_packages"
+         )
+         got_names = [
+-            u["name"] for u in got_users if u["name"] != default_user["name"]
++            u["name"] for u in got_users if u["name"] != default_user.name
+         ]
+ 
+         assert got_names == expected_names
+@@ -3534,6 +3534,18 @@ class TestGetSiteUser:
+             "get_site_user", {"model": model, "user": "", "ignore_auth": True}
+         )
+ 
++    def test_sysadmin_not_authorized(self):
++        sysadmin = factories.Sysadmin()
++        with pytest.raises(logic.NotAuthorized):
++            helpers.call_auth(
++                "get_site_user", {"model": model, "user": sysadmin["name"]}
++            )
++
++    def test_does_not_expose_apikey(self):
++        result = helpers.call_action("get_site_user")
++        assert set(result) == {"name", "id"}
++        assert result["id"] == model.User.get_site_user().id
++
+ 
+ @pytest.mark.usefixtures("clean_db", "clean_index")
+ class TestPackageList:
+diff --git a/ckan/tests/logic/action/test_patch.py b/ckan/tests/logic/action/test_patch.py
+index 90d3844aa..db54d2a06 100644
+--- a/ckan/tests/logic/action/test_patch.py
++++ b/ckan/tests/logic/action/test_patch.py
+@@ -298,13 +298,19 @@ class TestPatch(object):
+ 
+         # cannot change system user privs
+         site_id = config.get('ckan.site_id')
+-        with pytest.raises(ValidationError):
++        with pytest.raises(ValidationError) as e:
+             helpers.call_action(
+                 "user_patch",
+                 id=site_id,
+                 sysadmin=False,
+                 context={"user": sysadmin["name"]},
+             )
++        assert e.value.error_dict == {
++            "sysadmin": ["Cannot modify sysadmin privileges for system user"]
++        }
++        assert e.value.error_summary == {
++            "Sysadmin": "Cannot modify sysadmin privileges for system user"
++        }
+ 
+         assert user["sysadmin"] is False
+ 
+diff --git a/ckan/tests/logic/auth/test_init.py b/ckan/tests/logic/auth/test_init.py
+index 714fb4033..d50934c0c 100644
+--- a/ckan/tests/logic/auth/test_init.py
++++ b/ckan/tests/logic/auth/test_init.py
+@@ -67,7 +67,7 @@ def test_get_group_object_id_none():
+ class TestInit(object):
+     def test_get_package_object_with_id(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = core_model.User.get_site_user().name
+         dataset = helpers.call_action(
+             "package_create",
+             context={"user": user_name},
+@@ -80,7 +80,7 @@ class TestInit(object):
+ 
+     def test_get_resource_object_with_id(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = core_model.User.get_site_user().name
+         dataset = helpers.call_action(
+             "package_create",
+             context={"user": user_name},
+@@ -100,7 +100,7 @@ class TestInit(object):
+ 
+     def test_get_user_object_with_id(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = core_model.User.get_site_user().name
+         stub = factories.User.stub()
+         user = helpers.call_action(
+             "user_create",
+@@ -116,7 +116,7 @@ class TestInit(object):
+ 
+     def test_get_group_object_with_id(self):
+ 
+-        user_name = helpers.call_action("get_site_user")["name"]
++        user_name = core_model.User.get_site_user().name
+         group = helpers.call_action(
+             "group_create",
+             context={"user": user_name},
+diff --git a/ckan/tests/model/test_user.py b/ckan/tests/model/test_user.py
+index 9e5f43fb1..77742faed 100644
+--- a/ckan/tests/model/test_user.py
++++ b/ckan/tests/model/test_user.py
+@@ -9,6 +9,7 @@ from passlib.hash import pbkdf2_sha512
+ from faker import Faker
+ 
+ import ckan.model as model
++from ckan.exceptions import SiteUserNotFound
+ import ckan.tests.factories as factories
+ 
+ 
+@@ -270,3 +271,31 @@ class TestUser:
+             user = model.User.get(data["id"])
+             app.get(url_for("dataset.read", id=dataset["id"]), headers=headers)
+             assert user.last_active == datetime.datetime.utcnow()
++
++
++@pytest.mark.usefixtures("clean_db")
++class TestSiteUser:
++    def test_created_on_db_init(self, ckan_config):
++        user = model.User.get_site_user()
++        assert user.name == ckan_config["ckan.site_id"]
++        assert user.sysadmin
++
++    def test_get_does_not_create_missing_user(self):
++        model.Session.delete(model.User.get_site_user())
++        model.Session.commit()
++
++        with pytest.raises(SiteUserNotFound):
++            model.User.get_site_user()
++
++    def test_ensure_creates_missing_user(self, ckan_config):
++        model.Session.delete(model.User.get_site_user())
++        model.Session.commit()
++
++        user = model.User.ensure_site_user()
++        assert user.name == ckan_config["ckan.site_id"]
++        assert user.sysadmin
++        assert model.User.get_site_user().id == user.id
++
++    def test_ensure_is_idempotent(self):
++        existing = model.User.get_site_user()
++        assert model.User.ensure_site_user().id == existing.id
+diff --git a/ckan/tests/test_coding_standards.py b/ckan/tests/test_coding_standards.py
+index 4f20ee643..08e014d91 100644
+--- a/ckan/tests/test_coding_standards.py
++++ b/ckan/tests/test_coding_standards.py
+@@ -284,7 +284,7 @@ class TestActionAuth(object):
+         "update: revision_change_state",
+     ]
+ 
+-    ACTION_NO_DOC_STR_BLACKLIST = ["get: get_site_user"]
++    ACTION_NO_DOC_STR_BLACKLIST: list[str] = []
+ 
+     @pytest.fixture(scope="class")
+     def results(self):
+diff --git a/ckan/views/user.py b/ckan/views/user.py
+index 3e2acb4fc..ae31796e1 100644
+--- a/ckan/views/user.py
++++ b/ckan/views/user.py
+@@ -789,8 +789,7 @@ class PerformResetView(MethodView):
+             # Users can not change their own state, so we need another edit
+             if (updated_user["state"] == model.State.PENDING):
+                 patch_context: Context = {
+-                    'user': logic.get_action("get_site_user")(
+-                        {"ignore_auth": True}, {})["name"]
++                    'user': model.User.get_site_user().name
+                 }
+                 logic.get_action("user_patch")(
+                     patch_context,
+diff --git a/ckanext/activity/cli.py b/ckanext/activity/cli.py
+index 19c9d4772..8684e5295 100644
+--- a/ckanext/activity/cli.py
++++ b/ckanext/activity/cli.py
+@@ -4,6 +4,7 @@ from typing import Any
+ 
+ from ckan.cli.clean import clean
+ from ckan import logic, types
++import ckan.plugins.toolkit as tk
+ 
+ # ISO 8601 date and datetime formats (date-only and with time)
+ _DATE_FORMATS = ["%Y-%m-%d", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"]
+@@ -76,12 +77,8 @@ def activities(
+                 click.secho("Operation cancelled.", fg="yellow")
+                 return
+ 
+-        site_user = logic.get_action("get_site_user")(
+-            {"ignore_auth": True}, {}
+-        )
+-        context: types.Context = {
+-            "user": site_user["name"],
+-        }
++        context = types.Context(user=tk.get_site_user().name)
++
+         data_dict: dict[str, Any] = {
+             "start_date": start_date,
+             "end_date": end_date,
+diff --git a/ckanext/activity/model/activity.py b/ckanext/activity/model/activity.py
+index aa2b1b5c3..3d43dd5ce 100644
+--- a/ckanext/activity/model/activity.py
++++ b/ckanext/activity/model/activity.py
+@@ -833,11 +833,7 @@ def _activity_stream_get_filtered_users() -> list[str]:
+     """
+     users_list = config.get("ckan.hide_activity_from_users")
+     if not users_list:
+-        from ckan.logic import get_action
+-
+-        context: Context = {"ignore_auth": True}
+-        site_user = get_action("get_site_user")(context, {})
+-        users_list = [site_user.get("name")]
++        users_list = [config["ckan.site_id"]]
+ 
+     return model.User.user_ids_for_name_or_id(users_list)
+ 
+diff --git a/ckanext/datapusher/cli.py b/ckanext/datapusher/cli.py
+index 06be0a3a3..a89aed3ae 100644
+--- a/ckanext/datapusher/cli.py
++++ b/ckanext/datapusher/cli.py
+@@ -82,9 +82,7 @@ def submit(package: str, yes: bool):
+ 
+ def _submit(resources: list[str]):
+     click.echo(u'Submitting {} datastore resources'.format(len(resources)))
+-    user = tk.get_action(u'get_site_user')({
+-        'ignore_auth': True
+-    }, {})
++    user = tk.get_site_user()
+     datapusher_submit = tk.get_action(u'datapusher_submit')
+     for id in resources:
+         click.echo(u'Submitting {}...'.format(id), nl=False)
+@@ -92,7 +90,7 @@ def _submit(resources: list[str]):
+             u'resource_id': id,
+             u'ignore_hash': True,
+         }
+-        if datapusher_submit({u'user': user[u'name']}, data_dict):
++        if datapusher_submit({u'user': user.name}, data_dict):
+             click.echo(u'OK')
+         else:
+             click.echo(u'Fail')
+diff --git a/ckanext/datastore/cli.py b/ckanext/datastore/cli.py
+index 7ce74dad0..88c0904e0 100644
+--- a/ckanext/datastore/cli.py
++++ b/ckanext/datastore/cli.py
+@@ -11,6 +11,7 @@ import sqlalchemy as sa
+ from ckan.model import parse_db_config
+ from ckan.common import config
+ import ckan.logic as logic
++import ckan.plugins.toolkit as tk
+ 
+ import ckanext.datastore as datastore_module
+ from ckanext.datastore.backend import get_all_resources_ids_in_datastore
+@@ -103,8 +104,7 @@ def dump(ctx: Any, resource_id: str, output_file: Any, format: str,
+     u'''Dump a datastore resource.
+     '''
+     flask_app = ctx.meta['flask_app']
+-    user = logic.get_action('get_site_user')(
+-            {'ignore_auth': True}, {})
++    user = tk.get_site_user()
+     with flask_app.test_request_context():
+         for block in dump_to(resource_id,
+                              fmt=format,
+@@ -113,7 +113,7 @@ def dump(ctx: Any, resource_id: str, output_file: Any, format: str,
+                              options={u'bom': bom},
+                              sort=u'_id',
+                              search_params={},
+-                             user=user['name']):
++                             user=user.name):
+             output_file.write(block)
+ 
+ 
+@@ -137,13 +137,13 @@ def purge():
+     '''Purge orphaned resources from the datastore using the datastore_delete
+     action, which drops tables when called without filters.'''
+ 
+-    site_user = logic.get_action('get_site_user')({'ignore_auth': True}, {})
++    site_user = tk.get_site_user()
+ 
+     resource_id_list = []
+     for resid in get_all_resources_ids_in_datastore():
+         try:
+             logic.get_action('resource_show')(
+-                {'user': site_user['name']},
++                {'user': site_user.name},
+                 {'id': resid}
+             )
+         except logic.NotFound:
+@@ -166,7 +166,7 @@ def purge():
+     drop_count = 0
+     for resource_id in resource_id_list:
+         logic.get_action('datastore_delete')(
+-            {'user': site_user['name']},
++            {'user': site_user.name},
+             {'resource_id': resource_id, 'force': True}
+         )
+         click.echo("Table '%s' dropped)" % resource_id)
+@@ -235,13 +235,13 @@ def fts_index(timeout: float):
+     '''Use to create or remove full-text search indexes after changing
+     the ckan.datastore.default_fts_index_field_types setting.
+     '''
+-    site_user = logic.get_action('get_site_user')({'ignore_auth': True}, {})
++    site_user = tk.get_site_user()
+     resource_ids = get_all_resources_ids_in_datastore()
+ 
+     for i, resid in enumerate(get_all_resources_ids_in_datastore(), 1):
+         print(f'\r{resid} [{i}/{len(resource_ids)}] ...', end='')
+         logic.get_action('datastore_create')(
+-            {'user': site_user['name'],
++            {'user': site_user.name,
+              'query_timeout': int(timeout * 1000)},  # type: ignore
+             {'resource_id': resid, 'force': True}
+         )
+diff --git a/ckanext/datastore/logic/action.py b/ckanext/datastore/logic/action.py
+index 7f19822d8..e35aafc02 100644
+--- a/ckanext/datastore/logic/action.py
++++ b/ckanext/datastore/logic/action.py
+@@ -887,11 +887,8 @@ def _patch_resource_last_modified(resource_id: str, last_modified: datetime):
+     ''' Job to patch a resource's last_modified value using the site user
+     to prevent the creation of an activity record.
+     '''
+-    site_user = p.toolkit.get_action('get_site_user')(
+-        {'ignore_auth': True}, {}
+-    )
+     p.toolkit.get_action('resource_patch')(
+-        {'user': site_user['name'], 'ignore_auth': True},
++        {'user': p.toolkit.get_site_user().name, 'ignore_auth': True},
+         {'id': resource_id, 'last_modified': last_modified},
+     )
+ 
+diff --git a/ckanext/example_idatasetform/plugin.py b/ckanext/example_idatasetform/plugin.py
+index 69f8bdf22..8d4c570cb 100644
+--- a/ckanext/example_idatasetform/plugin.py
++++ b/ckanext/example_idatasetform/plugin.py
+@@ -21,8 +21,7 @@ def create_country_codes():
+     possible dataset country code values) using the API.
+ 
+     '''
+-    user = tk.get_action('get_site_user')({'ignore_auth': True}, {})
+-    context: Context = {'user': user['name']}
++    context = Context(user=tk.get_site_user().name)
+     try:
+         data = {'id': 'country_codes'}
+         tk.get_action('vocabulary_show')(context, data)
+diff --git a/ckanext/example_idatasetform/plugin_v4.py b/ckanext/example_idatasetform/plugin_v4.py
+index 84447c940..85e0ca98a 100644
+--- a/ckanext/example_idatasetform/plugin_v4.py
++++ b/ckanext/example_idatasetform/plugin_v4.py
+@@ -9,8 +9,7 @@ import ckan.plugins.toolkit as tk
+ 
+ 
+ def create_country_codes():
+-    user = tk.get_action('get_site_user')({'ignore_auth': True}, {})
+-    context: Context = {'user': user['name']}
++    context = Context(user=tk.get_site_user().name)
+     try:
+         data = {'id': 'country_codes'}
+         tk.get_action('vocabulary_show')(context, data)

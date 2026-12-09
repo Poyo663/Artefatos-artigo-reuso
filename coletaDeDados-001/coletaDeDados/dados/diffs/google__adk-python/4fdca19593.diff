@@ -1,0 +1,534 @@
+diff --git a/src/google/adk/agents/base_agent.py b/src/google/adk/agents/base_agent.py
+index 2eb977c2..80a2dfa9 100644
+--- a/src/google/adk/agents/base_agent.py
++++ b/src/google/adk/agents/base_agent.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ import abc
+ import asyncio
++from collections.abc import Iterator
+ import inspect
+ import logging
+ from typing import Any
+@@ -551,6 +552,11 @@ class BaseAgent(BaseNode, abc.ABC):
+         return result
+     return None
+ 
++  @override
++  def _iter_static_children(self) -> Iterator[BaseNode]:
++    """Yields direct static children (sub-agents) of this agent."""
++    yield from self.sub_agents
++
+   def _create_invocation_context(
+       self, parent_context: InvocationContext
+   ) -> InvocationContext:
+diff --git a/src/google/adk/agents/llm_agent.py b/src/google/adk/agents/llm_agent.py
+index f49e17df..5e643356 100644
+--- a/src/google/adk/agents/llm_agent.py
++++ b/src/google/adk/agents/llm_agent.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ import abc
+ import asyncio
++from collections.abc import Iterator
+ import inspect
+ import logging
+ import sys
+@@ -889,6 +890,18 @@ class LlmAgent(BaseAgent, abc.ABC):
+ 
+     return resolved_tools
+ 
++  @override
++  def _iter_static_children(self) -> Iterator[BaseNode]:
++    """Yields direct static children (sub-agents and node tools)."""
++    from ..tools._node_tool import NodeTool
++
++    yield from super()._iter_static_children()
++    for tool in self.tools:
++      if isinstance(tool, NodeTool):
++        yield tool.node
++      elif isinstance(tool, BaseNode):
++        yield tool
++
+   @property
+   def canonical_before_model_callbacks(
+       self,
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index 6535dc9a..b4e24bd6 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -68,6 +68,7 @@ from .utils import _lazy
+ from .utils._agent_mode import AgentMode as _AgentMode
+ from .utils._debug_output import print_event
+ from .utils._runner_utils import _notify_run_error
++from .workflow._base_node import _walk_static_nodes
+ from .workflow._base_node import BaseNode
+ 
+ if TYPE_CHECKING:
+@@ -2237,36 +2238,15 @@ class Runner:
+   def _collect_toolset(
+       self, root: BaseNode, visited: set[int] | None = None
+   ) -> set[BaseToolset]:
++    del visited  # Retained for subclass override compatibility.
+     if not isinstance(root, BaseNode):
+       return set()
+-    if visited is None:
+-      visited = set()
+-    root_id = id(root)
+-    if root_id in visited:
+-      return set()
+-    visited.add(root_id)
+-
+     toolsets: set[BaseToolset] = set()
+-    if hasattr(root, 'tools'):
+-      for tool_union in getattr(root, 'tools', ()) or ():
+-        if isinstance(tool_union, BaseToolset):
+-          toolsets.add(tool_union)
+-    if hasattr(root, 'sub_agents'):
+-      for sub_agent in getattr(root, 'sub_agents', ()) or ():
+-        toolsets.update(self._collect_toolset(sub_agent, visited))
+-    if hasattr(root, 'graph') and getattr(root, 'graph', None):
+-      graph = getattr(root, 'graph')
+-      nodes = getattr(graph, 'nodes', None)
+-      if nodes:
+-        node_iter = nodes.values() if isinstance(nodes, dict) else nodes
+-        for node in node_iter:
+-          toolsets.update(self._collect_toolset(node, visited))
+-    if hasattr(root, '_node') and getattr(root, '_node', None):
+-      toolsets.update(self._collect_toolset(getattr(root, '_node'), visited))
+-    if hasattr(root, '_inner_node') and getattr(root, '_inner_node', None):
+-      toolsets.update(
+-          self._collect_toolset(getattr(root, '_inner_node'), visited)
+-      )
++    for node in _walk_static_nodes(root):
++      if hasattr(node, 'tools'):
++        for tool_union in getattr(node, 'tools', ()) or ():
++          if isinstance(tool_union, BaseToolset):
++            toolsets.add(tool_union)
+     return toolsets
+ 
+   async def _cleanup_toolsets(
+diff --git a/src/google/adk/workflow/_base_node.py b/src/google/adk/workflow/_base_node.py
+index b4665ada..8a4ae20c 100644
+--- a/src/google/adk/workflow/_base_node.py
++++ b/src/google/adk/workflow/_base_node.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ import abc
+ from collections.abc import AsyncGenerator
++from collections.abc import Iterator
+ from typing import Any
+ from typing import final
+ from typing import TYPE_CHECKING
+@@ -229,6 +230,20 @@ class BaseNode(BaseModel, abc.ABC):
+     )
+     yield  # AsyncGenerator requires at least one yield statement
+ 
++  def _iter_static_children(self) -> Iterator[BaseNode]:
++    """Yields direct static children declared on this node.
++
++    Private helper for internal ADK framework use only. Do not call or override
++    outside ADK.
++
++    A static child is declared on the node structure and runs within the same
++    application context (same Runner, session, and plugins). Nodes created
++    dynamically at runtime or executed in an isolated runner (e.g.
++    ``AgentTool``) are not static children.
++    """
++    return
++    yield
++
+   @property
+   def _requires_all_predecessors(self) -> bool:
+     """If True, the node waits for all predecessors to complete before running."""
+@@ -245,6 +260,29 @@ class BaseNode(BaseModel, abc.ABC):
+     """
+ 
+ 
++def _walk_static_nodes(root: BaseNode) -> Iterator[BaseNode]:
++  """Performs an iterative pre-order depth-first traversal of static nodes.
++
++  Private helper for internal ADK framework use only.
++
++  Yields ``root`` first, then each reachable static child discovered via
++  ``BaseNode._iter_static_children()``. Tracks visited nodes by identity
++  (``id()``) to avoid duplicate visits in directed acyclic graphs and prevent
++  infinite loops on cyclic references.
++  """
++  visited: set[int] = set()
++  stack: list[BaseNode] = [root]
++  while stack:
++    curr = stack.pop()
++    curr_id = id(curr)
++    if curr_id in visited:
++      continue
++    visited.add(curr_id)
++    yield curr
++    children = list(curr._iter_static_children())
++    stack.extend(reversed(children))
++
++
+ def find_static_node_path(root: BaseNode, target: BaseNode) -> str | None:
+   """Returns the static (run-id-free) path of ``target`` within ``root``.
+ 
+@@ -253,8 +291,8 @@ def find_static_node_path(root: BaseNode, target: BaseNode) -> str | None:
+   tree independently of any particular run. Returns ``None`` when ``target`` is
+   not reachable from ``root``.
+ 
+-  Children are discovered through the node's Pydantic fields, so nodes held in
+-  a list or dict field are traversed as well.
++  Children are discovered via ``_iter_static_children()`` as well as the node's
++  Pydantic fields, so nodes held in a list or dict field are traversed as well.
+   """
+   visited: set[int] = set()
+ 
+@@ -266,6 +304,11 @@ def find_static_node_path(root: BaseNode, target: BaseNode) -> str | None:
+     if curr is target:
+       return [curr.name]
+ 
++    for child in curr._iter_static_children():
++      path = _recurse(child)
++      if path:
++        return [curr.name] + path
++
+     for _, val in curr:
+       if isinstance(val, BaseNode):
+         path = _recurse(val)
+diff --git a/src/google/adk/workflow/_node.py b/src/google/adk/workflow/_node.py
+index 9d7c011a..dd325b6b 100644
+--- a/src/google/adk/workflow/_node.py
++++ b/src/google/adk/workflow/_node.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ 
+ from collections.abc import AsyncGenerator
+ from collections.abc import Callable
++from collections.abc import Iterator
+ from collections.abc import Mapping
+ from typing import Any
+ from typing import Literal
+@@ -250,6 +251,12 @@ class Node(base_node.BaseNode):
+ 
+     return copied
+ 
++  @override
++  def _iter_static_children(self) -> Iterator[base_node.BaseNode]:
++    """Yields the inner node if configured as a parallel worker."""
++    if self._inner_node is not None:
++      yield self._inner_node
++
+   async def run_node_impl(
+       self, *, ctx: Context, node_input: Any
+   ) -> AsyncGenerator[Any, None]:
+diff --git a/src/google/adk/workflow/_parallel_worker.py b/src/google/adk/workflow/_parallel_worker.py
+index ceeeebde..74afd506 100644
+--- a/src/google/adk/workflow/_parallel_worker.py
++++ b/src/google/adk/workflow/_parallel_worker.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ from collections.abc import AsyncGenerator
++from collections.abc import Iterator
+ import logging
+ from typing import Any
+ 
+@@ -103,6 +104,11 @@ class _ParallelWorker(BaseNode):
+     self._node = built_node
+     self.max_parallel_workers = max_parallel_workers
+ 
++  @override
++  def _iter_static_children(self) -> Iterator[BaseNode]:
++    """Yields the wrapped node."""
++    yield self._node
++
+   @override
+   async def _run_impl(
+       self,
+diff --git a/src/google/adk/workflow/_workflow.py b/src/google/adk/workflow/_workflow.py
+index aea1ace1..5bdb3e7b 100644
+--- a/src/google/adk/workflow/_workflow.py
++++ b/src/google/adk/workflow/_workflow.py
+@@ -22,6 +22,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ from collections.abc import AsyncGenerator
++from collections.abc import Iterator
+ from dataclasses import dataclass
+ from dataclasses import field
+ import logging
+@@ -29,6 +30,7 @@ from typing import Any
+ from typing import TYPE_CHECKING
+ 
+ from pydantic import Field
++from typing_extensions import override
+ 
+ from ..events._branch_path import _BranchPath
+ from ..events._node_path_builder import _NodePathBuilder
+@@ -216,6 +218,15 @@ class Workflow(BaseNode):
+       )
+     return self.graph
+ 
++  @override
++  def _iter_static_children(self) -> Iterator[BaseNode]:
++    """Yields direct static children (nodes in the compiled graph)."""
++    if self.graph is None:
++      return
++    for node in self.graph.nodes:
++      if node.name != START.name:
++        yield node
++
+   # --- _run_impl: the orchestration loop ---
+ 
+   async def _run_impl(
+diff --git a/tests/unittests/agents/test_base_agent.py b/tests/unittests/agents/test_base_agent.py
+index 2b15b5f3..f13136c8 100644
+--- a/tests/unittests/agents/test_base_agent.py
++++ b/tests/unittests/agents/test_base_agent.py
+@@ -189,6 +189,15 @@ def test_user_agent_name_validation():
+   assert agent_all_caps.name == 'USER'
+ 
+ 
++def test_base_agent_iter_static_children_yields_sub_agents():
++  """BaseAgent._iter_static_children yields direct sub-agents in order."""
++  sub1 = _TestingAgent(name='sub1')
++  sub2 = _TestingAgent(name='sub2')
++  parent = _TestingAgent(name='parent', sub_agents=[sub1, sub2])
++
++  assert list(parent._iter_static_children()) == [sub1, sub2]
++
++
+ @pytest.mark.asyncio
+ async def test_run_async(request: pytest.FixtureRequest):
+   agent = _TestingAgent(name=f'{request.function.__name__}_test_agent')
+diff --git a/tests/unittests/agents/test_llm_agent_fields.py b/tests/unittests/agents/test_llm_agent_fields.py
+index 1d19a14e..738eb5ab 100644
+--- a/tests/unittests/agents/test_llm_agent_fields.py
++++ b/tests/unittests/agents/test_llm_agent_fields.py
+@@ -1381,3 +1381,35 @@ async def test_canonical_live_model_async_matches_the_property():
+   assert (
+       await agent.canonical_live_model_async(ctx) is agent.canonical_live_model
+   )
++
++
++def test_llm_agent_iter_static_children_sub_agents_and_node_tools():
++  """LlmAgent._iter_static_children yields sub-agents and NodeTool/BaseNode tools."""
++  from google.adk.tools.agent_tool import AgentTool
++  from google.adk.workflow import BaseNode
++  from google.adk.workflow import START
++  from google.adk.workflow import Workflow
++
++  sub_agent = LlmAgent(name='sub')
++  wf_as_tool = Workflow(
++      name='tool_wf',
++      input_schema=str,
++      edges=[(START, BaseNode(name='wf_node'))],
++  )
++  agent_tool_agent = LlmAgent(name='standalone_agent')
++  agent_tool = AgentTool(agent=agent_tool_agent)
++  standalone_node = BaseNode(name='appended_node')
++
++  def my_tool():
++    pass
++
++  parent = LlmAgent(
++      name='parent',
++      sub_agents=[sub_agent],
++      tools=[wf_as_tool, agent_tool, my_tool],
++  )
++  parent.tools.append(standalone_node)
++
++  children = list(parent._iter_static_children())
++  assert [c.name for c in children] == ['sub', 'tool_wf', 'appended_node']
++  assert agent_tool_agent not in children
+diff --git a/tests/unittests/test_runners.py b/tests/unittests/test_runners.py
+index 00670f4b..7d6427b2 100644
+--- a/tests/unittests/test_runners.py
++++ b/tests/unittests/test_runners.py
+@@ -1928,6 +1928,52 @@ class TestRunnerWithPlugins:
+ 
+     runner.plugin_manager.close.assert_awaited_once()
+ 
++  @pytest.mark.asyncio
++  async def test_runner_close_closes_toolsets_in_agent_inside_workflow_as_tool(
++      self,
++  ):
++    """Toolset in an agent inside a Workflow used as a tool is closed."""
++
++    class RecordingToolset(BaseToolset):
++
++      def __init__(self):
++        super().__init__()
++        self.closed = False
++
++      async def get_tools(self, readonly_context=None):
++        del readonly_context
++        return []
++
++      async def close(self) -> None:
++        self.closed = True
++
++    toolset = RecordingToolset()
++    mock_model = testing_utils.MockModel.create(responses=["hello"])
++    inner_agent = LlmAgent(
++        name="inner_agent", model=mock_model, tools=[toolset]
++    )
++    tool_workflow = Workflow(
++        name="tool_wf",
++        input_schema=str,
++        edges=[(START, inner_agent)],
++    )
++    root_agent = LlmAgent(
++        name="root_agent",
++        model=mock_model,
++        tools=[tool_workflow],
++    )
++    runner = Runner(
++        app_name="test_app",
++        agent=root_agent,
++        session_service=self.session_service,
++        artifact_service=self.artifact_service,
++        auto_create_session=True,
++    )
++
++    assert not toolset.closed
++    await runner.close()
++    assert toolset.closed
++
+   @pytest.mark.asyncio
+   async def test_runner_passes_plugin_close_timeout(self):
+     """Test that runner passes plugin_close_timeout to PluginManager."""
+diff --git a/tests/unittests/workflow/test_base_node.py b/tests/unittests/workflow/test_base_node.py
+index 67e94c85..ed2ad15b 100644
+--- a/tests/unittests/workflow/test_base_node.py
++++ b/tests/unittests/workflow/test_base_node.py
+@@ -16,6 +16,7 @@
+ 
+ from __future__ import annotations
+ 
++from google.adk.workflow._base_node import _walk_static_nodes
+ from google.adk.workflow._base_node import BaseNode
+ from google.adk.workflow._base_node import find_static_node_path
+ import pydantic
+@@ -91,3 +92,62 @@ def test_base_node_rejects_non_identifier_name():
+       pydantic.ValidationError, match='must be a valid Python identifier'
+   ):
+     BaseNode(name='invalid-node-name')
++
++
++class _Composite(BaseNode):
++  children: list[BaseNode] = Field(default_factory=list)
++
++  def _iter_static_children(self):
++    yield from self.children
++
++
++def test_base_node_iter_static_children_default_empty():
++  """A leaf BaseNode yields no static children by default."""
++  node = BaseNode(name='leaf')
++  assert list(node._iter_static_children()) == []
++
++
++def test_walk_static_nodes_pre_order_dfs():
++  """_walk_static_nodes visits nodes in pre-order depth-first order."""
++  c = _Composite(name='c')
++  d = _Composite(name='d')
++  b = _Composite(name='b', children=[c, d])
++  e = _Composite(name='e')
++  a = _Composite(name='a', children=[b, e])
++
++  nodes = list(_walk_static_nodes(a))
++  assert [n.name for n in nodes] == ['a', 'b', 'c', 'd', 'e']
++
++
++def test_walk_static_nodes_shared_node_in_dag():
++  """_walk_static_nodes deduplicates shared nodes in a DAG."""
++  shared = BaseNode(name='shared')
++  b = _Composite(name='b', children=[shared])
++  c = _Composite(name='c', children=[shared])
++  a = _Composite(name='a', children=[b, c])
++
++  nodes = list(_walk_static_nodes(a))
++  assert [n.name for n in nodes] == ['a', 'b', 'shared', 'c']
++  assert sum(1 for n in nodes if n.name == 'shared') == 1
++
++
++def test_walk_static_nodes_handles_cycles():
++  """_walk_static_nodes terminates cleanly when nodes form a cycle."""
++  a = _Composite(name='a')
++  b = _Composite(name='b')
++  a.children.append(b)
++  b.children.append(a)
++
++  nodes = list(_walk_static_nodes(a))
++  assert [n.name for n in nodes] == ['a', 'b']
++
++
++def test_find_static_node_path_traverses_iter_static_children():
++  """find_static_node_path resolves nodes yielded by _iter_static_children."""
++  from google.adk.workflow._base_node import START
++  from google.adk.workflow._workflow import Workflow
++
++  leaf = BaseNode(name='leaf')
++  wf = Workflow(name='wf', edges=[(START, leaf)])
++
++  assert find_static_node_path(wf, leaf) == 'wf/leaf'
+diff --git a/tests/unittests/workflow/test_workflow.py b/tests/unittests/workflow/test_workflow.py
+index 161d30bf..ecbf38c0 100644
+--- a/tests/unittests/workflow/test_workflow.py
++++ b/tests/unittests/workflow/test_workflow.py
+@@ -2797,3 +2797,19 @@ async def test_workflow_abort_yields_abort_event_and_runs_after_run():
+ 
+   assert [e.error_code for e in events] == ['INVOCATION_ABORTED']
+   assert after_run_called is True
++
++
++def test_workflow_iter_static_children_yields_graph_nodes_without_start():
++  """Workflow._iter_static_children yields compiled graph nodes excluding START."""
++  node_a = BaseNode(name='a')
++  node_b = BaseNode(name='b')
++  wf = Workflow(name='my_wf', edges=[(START, node_a), (node_a, node_b)])
++
++  children = list(wf._iter_static_children())
++  assert [c.name for c in children] == ['a', 'b']
++
++
++def test_workflow_iter_static_children_empty_when_no_graph():
++  """Workflow._iter_static_children yields nothing when the workflow has no graph."""
++  wf = Workflow(name='empty_wf')
++  assert list(wf._iter_static_children()) == []
+diff --git a/tests/unittests/workflow/test_workflow_node.py b/tests/unittests/workflow/test_workflow_node.py
+index dd9970e3..b59709c0 100644
+--- a/tests/unittests/workflow/test_workflow_node.py
++++ b/tests/unittests/workflow/test_workflow_node.py
+@@ -1067,3 +1067,16 @@ async def test_node_require_confirmation_runs_before_auth_gate(confirmed: bool):
+   )
+   assert calls == ["secret_key_123"]
+   assert any(e.output == "authed_done" for e in events3)
++
++
++def test_node_iter_static_children_parallel_worker():
++  """Node._iter_static_children yields _inner_node when parallel_worker is True."""
++  node_inst = _CustomNode(name="subclass", parallel_worker=True)
++  children = list(node_inst._iter_static_children())
++  assert children == [node_inst._inner_node]
++
++
++def test_node_iter_static_children_plain_node():
++  """Node._iter_static_children yields nothing when parallel_worker is False."""
++  node_inst = _CustomNode(name="subclass", parallel_worker=False)
++  assert list(node_inst._iter_static_children()) == []
+diff --git a/tests/unittests/workflow/test_workflow_parallel_worker.py b/tests/unittests/workflow/test_workflow_parallel_worker.py
+index f4892115..f685a6c8 100644
+--- a/tests/unittests/workflow/test_workflow_parallel_worker.py
++++ b/tests/unittests/workflow/test_workflow_parallel_worker.py
+@@ -1571,3 +1571,11 @@ async def test_parallel_worker_fans_out_json_list_without_thoughts(
+       if structured
+       else ['first', 'second']
+   )
++
++
++def test_parallel_worker_iter_static_children():
++  """_ParallelWorker._iter_static_children yields the wrapped node."""
++  inner = BaseNode(name='wrapped_node')
++  worker = ParallelWorker(node=inner)
++  children = list(worker._iter_static_children())
++  assert children == [inner]

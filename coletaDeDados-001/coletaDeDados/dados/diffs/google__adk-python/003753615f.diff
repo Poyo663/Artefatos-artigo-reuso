@@ -1,0 +1,193 @@
+diff --git a/src/google/adk/agents/invocation_context.py b/src/google/adk/agents/invocation_context.py
+index 07ab0d08..f79f4ca2 100644
+--- a/src/google/adk/agents/invocation_context.py
++++ b/src/google/adk/agents/invocation_context.py
+@@ -250,7 +250,10 @@ class InvocationContext(BaseModel):
+   """The compaction config for this invocation."""
+ 
+   token_compaction_checked: bool = False
+-  """Whether token-threshold compaction ran during this invocation."""
++  """Whether the compaction request processor compacted before a model call.
++
++  Set on the context that call used, so parent contexts do not see it.
++  """
+ 
+   plugin_manager: PluginManager = Field(default_factory=PluginManager)
+   """The manager for keeping track of plugins in this invocation."""
+diff --git a/src/google/adk/apps/compaction.py b/src/google/adk/apps/compaction.py
+index 2014e64b..6aa0256f 100644
+--- a/src/google/adk/apps/compaction.py
++++ b/src/google/adk/apps/compaction.py
+@@ -484,8 +484,6 @@ async def _run_compaction_for_sliding_window(
+     app: App,
+     session: Session,
+     session_service: BaseSessionService,
+-    *,
+-    skip_token_compaction: bool = False,
+ ) -> AsyncGenerator[Event, None]:
+   """Runs sliding-window compaction over the session's events.
+ 
+@@ -511,7 +509,6 @@ async def _run_compaction_for_sliding_window(
+     session: The session containing events to compact.
+     session_service: The session service, used by the token-threshold path,
+       which appends its own event directly.
+-    skip_token_compaction: Whether to skip token-threshold compaction.
+ 
+   Yields:
+     The sliding-window compaction event, if one is produced. The caller (the
+@@ -531,7 +528,7 @@ async def _run_compaction_for_sliding_window(
+     return
+ 
+   # Prefer token-threshold compaction if configured and triggered.
+-  if not skip_token_compaction and _has_token_threshold_config(config):
++  if _has_token_threshold_config(config):
+     token_compacted = await _run_compaction_for_token_threshold(
+         app, session, session_service
+     )
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index 5f40d313..fabeed43 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -937,7 +937,6 @@ class Runner:
+       self,
+       *,
+       session: Session,
+-      skip_token_compaction: bool,
+   ) -> None:
+     """Run best-effort derived compaction after a completed invocation.
+ 
+@@ -958,7 +957,6 @@ class Runner:
+               self.app,
+               session,
+               self.session_service,
+-              skip_token_compaction=skip_token_compaction,
+           )
+       ) as compaction_events:
+         async for compaction_event in compaction_events:
+@@ -1380,9 +1378,6 @@ class Runner:
+           # the end of an invocation.)
+           await self._run_post_invocation_compaction(
+               session=invocation_context.session,
+-              skip_token_compaction=(
+-                  invocation_context.token_compaction_checked
+-              ),
+           )
+ 
+     # For BaseAgent root agents running via _run_with_trace, events flow
+diff --git a/src/google/adk/workflow/_node_runner_utils.py b/src/google/adk/workflow/_node_runner_utils.py
+index a78c8816..59fab6a9 100644
+--- a/src/google/adk/workflow/_node_runner_utils.py
++++ b/src/google/adk/workflow/_node_runner_utils.py
+@@ -367,7 +367,6 @@ async def run_node_async(
+             if not ic.is_aborted:
+               await runner._run_post_invocation_compaction(  # pylint: disable=protected-access
+                   session=session,
+-                  skip_token_compaction=ic.token_compaction_checked,
+               )
+           except Exception as e:
+             await _notify_run_error(ic.plugin_manager, ic, e)
+diff --git a/tests/unittests/apps/test_compaction.py b/tests/unittests/apps/test_compaction.py
+index 33ffa4cd..a4dc587e 100644
+--- a/tests/unittests/apps/test_compaction.py
++++ b/tests/unittests/apps/test_compaction.py
+@@ -743,38 +743,6 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         session=session, event=mock_compacted_event
+     )
+ 
+-  async def test_run_compaction_skip_token_compaction(self):
+-    app = App(
+-        name='test',
+-        root_agent=Mock(spec=BaseAgent),
+-        events_compaction_config=EventsCompactionConfig(
+-            summarizer=self.mock_compactor,
+-            compaction_interval=999,
+-            overlap_size=0,
+-            token_threshold=50,
+-            event_retention_size=1,
+-        ),
+-    )
+-    session = Session(
+-        app_name='test',
+-        user_id='u1',
+-        id='s1',
+-        events=[
+-            self._create_event(1.0, 'inv1', 'e1'),
+-            self._create_event(2.0, 'inv2', 'e2', prompt_token_count=100),
+-        ],
+-    )
+-
+-    await self._run_sliding_window(
+-        app,
+-        session,
+-        self.mock_session_service,
+-        skip_token_compaction=True,
+-    )
+-
+-    self.mock_compactor.maybe_summarize_events.assert_not_called()
+-    self.mock_session_service.append_event.assert_not_called()
+-
+   async def test_run_compaction_for_token_threshold_seeds_previous_compaction(
+       self,
+   ):
+diff --git a/tests/unittests/apps/test_compaction_runner_e2e.py b/tests/unittests/apps/test_compaction_runner_e2e.py
+index 06fe9155..8ba682bc 100644
+--- a/tests/unittests/apps/test_compaction_runner_e2e.py
++++ b/tests/unittests/apps/test_compaction_runner_e2e.py
+@@ -395,3 +395,57 @@ async def test_mid_workflow_compaction_does_not_stale_later_node_append():
+   assert (
+       len(persisted_agent2_events) == 2
+   ), "agent2's response was not persisted to storage"
++
++
++@pytest.mark.asyncio
++async def test_turn_that_regrows_after_mid_turn_compaction_is_compacted_again():
++  """A turn that grows past the threshold again is compacted when it ends."""
++
++  def tool() -> dict[str, str]:
++    return {"result": "ok"}
++
++  agent = Agent(
++      name="agent",
++      model=testing_utils.MockModel.create(
++          responses=[
++              Part.from_function_call(name="tool", args={}),
++              "final answer",
++          ],
++          usage_metadata=types.GenerateContentResponseUsageMetadata(
++              prompt_token_count=100
++          ),
++      ),
++      tools=[tool],
++  )
++  app = App(
++      name="test_app",
++      root_agent=agent,
++      events_compaction_config=EventsCompactionConfig(
++          token_threshold=50,
++          event_retention_size=1,
++          summarizer=LlmEventSummarizer(
++              llm=testing_utils.MockModel.create(
++                  responses=["summary one", "summary two"]
++              )
++          ),
++      ),
++  )
++  session_service = InMemorySessionService()
++  await session_service.create_session(
++      app_name="test_app", user_id="u1", session_id="s1"
++  )
++  runner = Runner(app=app, session_service=session_service)
++
++  async for _ in runner.run_async(
++      user_id="u1", session_id="s1", new_message=types.UserContent("hi")
++  ):
++    pass
++
++  refreshed = await session_service.get_session(
++      app_name="test_app", user_id="u1", session_id="s1"
++  )
++  compaction_events = [
++      event for event in refreshed.events if event.actions.compaction
++  ]
++  assert len(compaction_events) == 2
++  assert refreshed.events[-1].actions.compaction

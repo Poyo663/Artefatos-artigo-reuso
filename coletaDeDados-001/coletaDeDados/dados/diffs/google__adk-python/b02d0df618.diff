@@ -1,0 +1,1305 @@
+diff --git a/src/google/adk/auth/_auth_resume.py b/src/google/adk/auth/_auth_resume.py
+new file mode 100644
+index 00000000..e651ab7d
+--- /dev/null
++++ b/src/google/adk/auth/_auth_resume.py
+@@ -0,0 +1,237 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Shared helpers for finding auth requests and storing auth responses."""
++
++from __future__ import annotations
++
++from collections.abc import Collection
++from collections.abc import Mapping
++from collections.abc import Sequence
++import logging
++from typing import Any
++from typing import TYPE_CHECKING
++
++from pydantic import ValidationError
++
++from ..flows.llm_flows.tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME
++from .auth_credential import AuthCredential
++from .auth_credential import AuthCredentialTypes
++from .auth_handler import AuthHandler
++from .auth_tool import AuthConfig
++from .auth_tool import AuthToolArguments
++
++if TYPE_CHECKING:
++  from ..events.event import Event
++  from ..sessions.state import State
++
++logger = logging.getLogger("google_adk." + __name__)
++
++_OAUTH_STATE_KEY_PREFIX = "adk_oauth_state:"
++_OAUTH_CREDENTIAL_KEY_PREFIX = "adk_oauth_credential:"
++
++
++def _oauth_state_key(interrupt_id: str) -> str:
++  """Returns the session state key holding the generated OAuth state."""
++  return f"{_OAUTH_STATE_KEY_PREFIX}{interrupt_id}"
++
++
++def _oauth_credential_key(interrupt_id: str) -> str:
++  """Returns the session state key holding the generated OAuth credential."""
++  return f"{_OAUTH_CREDENTIAL_KEY_PREFIX}{interrupt_id}"
++
++
++def _merge_credential_oauth2_fields(
++    target_cred: AuthCredential | None,
++    source_cred: AuthCredential | None,
++) -> AuthCredential | None:
++  """Backfills unset OAuth2 fields on `target_cred` from `source_cred`.
++
++  If target_cred is None, returns source_cred.
++  Otherwise, merges fields and returns target_cred.
++  """
++  if not source_cred:
++    return target_cred
++  if not target_cred:
++    return source_cred
++
++  if target_cred.oauth2 is None and source_cred.oauth2 is not None:
++    target_cred.oauth2 = source_cred.oauth2.model_copy(deep=True)
++  elif target_cred.oauth2 and source_cred.oauth2:
++    target = target_cred.oauth2
++    source = source_cred.oauth2
++    for field in [
++        "client_id",
++        "client_secret",
++        "redirect_uri",
++        "code_verifier",
++        "code_challenge_method",
++    ]:
++      if getattr(target, field) is None:
++        setattr(target, field, getattr(source, field))
++
++    # token_endpoint_auth_method has a default value "client_secret_basic" in
++    # OAuth2Auth model. Only merge it if it wasn't explicitly set in target.
++    target_fields_set = getattr(target, "model_fields_set", None)
++    if (
++        target_fields_set is None
++        or "token_endpoint_auth_method" not in target_fields_set
++    ):
++      target.token_endpoint_auth_method = source.token_endpoint_auth_method
++
++  return target_cred
++
++
++def _build_credential_from_value(
++    auth_config: AuthConfig,
++    value: Any,
++) -> AuthCredential:
++  """Builds an AuthCredential from a raw user-provided value.
++
++  For API_KEY, a bare string or numeric value is used as the key string
++  directly.
++  For all other cases, the value is parsed as an AuthCredential.
++  """
++  raw_cred = auth_config.raw_auth_credential
++  if (
++      raw_cred is not None
++      and raw_cred.auth_type == AuthCredentialTypes.API_KEY
++      and isinstance(value, (str, int, float))
++      and not isinstance(value, bool)
++  ):
++    return AuthCredential(
++        auth_type=AuthCredentialTypes.API_KEY,
++        api_key=str(value),
++    )
++  return AuthCredential.model_validate(value)
++
++
++def find_requested_auth_configs(
++    events: Sequence[Event],
++    interrupt_ids: Collection[str],
++) -> dict[str, AuthToolArguments]:
++  """Scans events and returns server-issued AuthToolArguments by call ID."""
++  if not interrupt_ids:
++    return {}
++  target_ids = set(interrupt_ids)
++  requested_by_id: dict[str, AuthToolArguments] = {}
++  for event in events:
++    event_function_calls = event.get_function_calls()
++    if not event_function_calls:
++      continue
++    for function_call in event_function_calls:
++      if (
++          function_call.id in target_ids
++          and function_call.name == REQUEST_EUC_FUNCTION_CALL_NAME
++      ):
++        try:
++          requested_by_id[function_call.id] = AuthToolArguments.model_validate(
++              function_call.args
++          )
++        except (ValidationError, TypeError):
++          continue
++  return requested_by_id
++
++
++async def store_auth_response(
++    *,
++    requested: AuthConfig,
++    response: Any,
++    state: State,
++    interrupt_id: str,
++) -> AuthConfig | None:
++  """Pins the client's auth response to `requested` and stores the credential.
++
++  Accepts an `AuthConfig` dict/model, an `AuthCredential` dict/model, or a bare
++  API-key string/number. When an OAuth state or PKCE verifier was recorded in
++  `state` for `interrupt_id`, verifies the state round-trip and restores the
++  PKCE verifier onto the credential before backfilling OAuth2 fields from
++  `requested` and storing the credential via `AuthHandler`.
++
++  Args:
++    requested: The server-issued `AuthConfig` from the credential request or
++      the node/tool's configured `AuthConfig` to pin against.
++    response: The unwrapped auth response payload from the client.
++    state: Session state where the credential is stored.
++    interrupt_id: The interrupt / function call ID of the auth request.
++
++  Returns:
++    The pinned `AuthConfig` if valid and stored, or `None` if the response is
++    malformed, carries no credential, or fails OAuth state verification.
++  """
++  try:
++    exchanged_credential = AuthConfig.model_validate(
++        response
++    ).exchanged_auth_credential
++  except (ValidationError, TypeError):
++    try:
++      exchanged_credential = _build_credential_from_value(requested, response)
++    except (ValidationError, TypeError):
++      logger.warning(
++          "Ignoring malformed auth response for function call ID %r.",
++          interrupt_id,
++      )
++      return None
++
++  if exchanged_credential is None:
++    logger.warning(
++        "Ignoring auth response with no exchanged credential for function"
++        " call ID %r.",
++        interrupt_id,
++    )
++    return None
++
++  generated_state = state.get(_oauth_state_key(interrupt_id))
++  if generated_state is not None:
++    oauth2 = exchanged_credential.oauth2
++    if not oauth2 or oauth2.state != generated_state:
++      logger.warning(
++          "Ignoring auth response with mismatched OAuth state for function"
++          " call ID %r.",
++          interrupt_id,
++      )
++      return None
++
++  credential_key = _oauth_credential_key(interrupt_id)
++  stored_credential = state.get(credential_key)
++  if isinstance(stored_credential, Mapping):
++    try:
++      stored_credential = AuthCredential.model_validate(stored_credential)
++    except (ValidationError, TypeError):
++      stored_credential = None
++  if (
++      isinstance(stored_credential, AuthCredential)
++      and stored_credential.oauth2
++      and exchanged_credential.oauth2
++  ):
++    if exchanged_credential.oauth2.code_verifier is None:
++      exchanged_credential.oauth2.code_verifier = (
++          stored_credential.oauth2.code_verifier
++      )
++    if exchanged_credential.oauth2.code_challenge_method is None:
++      exchanged_credential.oauth2.code_challenge_method = (
++          stored_credential.oauth2.code_challenge_method
++      )
++    state[credential_key] = None
++
++  auth_config = requested.model_copy(deep=True)
++  auth_config.exchanged_auth_credential = _merge_credential_oauth2_fields(
++      exchanged_credential,
++      auth_config.exchanged_auth_credential or auth_config.raw_auth_credential,
++  )
++
++  await AuthHandler(auth_config=auth_config).parse_and_store_auth_response(
++      state=state
++  )
++  return auth_config
+diff --git a/src/google/adk/auth/auth_preprocessor.py b/src/google/adk/auth/auth_preprocessor.py
+index 29fc5f58..9e96d744 100644
+--- a/src/google/adk/auth/auth_preprocessor.py
++++ b/src/google/adk/auth/auth_preprocessor.py
+@@ -18,7 +18,6 @@ import logging
+ from typing import Any
+ from typing import AsyncGenerator
+ 
+-from pydantic import ValidationError
+ from typing_extensions import override
+ 
+ from ..agents.invocation_context import InvocationContext
+@@ -29,52 +28,8 @@ from ..flows.llm_flows.tools._functions import handle_function_calls_async
+ from ..flows.llm_flows.tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME
+ from ..models.llm_request import LlmRequest
+ from ..sessions.state import State
+-from .auth_credential import AuthCredential
+-from .auth_handler import AuthHandler
+-from .auth_tool import AuthConfig
+-from .auth_tool import AuthToolArguments
+-
+-
+-def _merge_credential_oauth2_fields(
+-    target_cred: AuthCredential | None,
+-    source_cred: AuthCredential | None,
+-) -> AuthCredential | None:
+-  """Merges OAuth2 fields from source_cred into target_cred if target_cred fields are None.
+-
+-  If target_cred is None, returns source_cred.
+-  Otherwise, merges fields and returns target_cred.
+-  """
+-  if not source_cred:
+-    return target_cred
+-  if not target_cred:
+-    return source_cred
+-
+-  if target_cred.oauth2 is None and source_cred.oauth2 is not None:
+-    target_cred.oauth2 = source_cred.oauth2.model_copy(deep=True)
+-  elif target_cred.oauth2 and source_cred.oauth2:
+-    target = target_cred.oauth2
+-    source = source_cred.oauth2
+-    for field in [
+-        "client_id",
+-        "client_secret",
+-        "redirect_uri",
+-        "code_verifier",
+-        "code_challenge_method",
+-    ]:
+-      if getattr(target, field) is None:
+-        setattr(target, field, getattr(source, field))
+-
+-    # token_endpoint_auth_method has a default value "client_secret_basic" in OAuth2Auth model.
+-    # We only merge it if it wasn't explicitly set in target.
+-    target_fields_set = getattr(target, "model_fields_set", None)
+-    if (
+-        target_fields_set is None
+-        or "token_endpoint_auth_method" not in target_fields_set
+-    ):
+-      target.token_endpoint_auth_method = source.token_endpoint_auth_method
+-
+-  return target_cred
+-
++from ._auth_resume import find_requested_auth_configs
++from ._auth_resume import store_auth_response
+ 
+ # Prefix used by toolset auth credential IDs.
+ # Auth requests with this prefix are for toolset authentication (before tool
+@@ -93,51 +48,28 @@ async def _store_auth_and_collect_resume_targets(
+   """Store auth credentials and return original function call IDs to resume.
+ 
+   Scans session events for ``adk_request_credential`` function calls whose
+-  IDs are in *auth_fc_ids*, rebuilds each auth config from the request this
+-  server issued and takes only the exchanged credential from the client's
+-  response, stores credentials via ``AuthHandler``, and returns the set of
+-  original function call IDs that should be re-executed (excluding toolset
+-  auth).
++  IDs are in *auth_fc_ids*, pins each client response (`AuthConfig` or
++  `AuthCredential` dict) against the server-issued request via
++  ``store_auth_response``, and returns the set of original function call IDs
++  that should be re-executed (excluding toolset auth).
+ 
+   Args:
+     events: Session events to scan.
+     auth_fc_ids: IDs of ``adk_request_credential`` function calls to match.
+-    auth_responses: Mapping of FC ID -> auth config response dict from the
+-      client.
++    auth_responses: Mapping of FC ID -> auth response payload from the client.
+     state: Session state for temporary credential storage.
+ 
+   Returns:
+     Set of original function call IDs to resume.
+   """
+-  # Step 1: Scan events for matching adk_request_credential function calls
+-  # to extract AuthToolArguments (contains credential_key).
+-  requested_auth_config_by_id: dict[str, AuthConfig] = {}
+-  for event in events:
+-    event_function_calls = event.get_function_calls()
+-    if not event_function_calls:
+-      continue
+-    try:
+-      for function_call in event_function_calls:
+-        if (
+-            function_call.id in auth_fc_ids
+-            and function_call.name == REQUEST_EUC_FUNCTION_CALL_NAME
+-        ):
+-          args = AuthToolArguments.model_validate(function_call.args)
+-          requested_auth_config_by_id[function_call.id] = args.auth_config
+-    except TypeError:
+-      continue
++  requested_by_id = find_requested_auth_configs(events, auth_fc_ids)
+ 
+-  # Step 2: Store credentials. The client's response supplies the result of the
+-  # user's browser round trip; the auth scheme, the raw credential and the
+-  # credential key come from the request this server issued.
+   authorized_keys: set[str] = set()
+   for fc_id in auth_fc_ids:
+     if fc_id not in auth_responses:
+       continue
+-    requested_auth_config = requested_auth_config_by_id.get(fc_id)
+-    if requested_auth_config is None:
+-      # Nothing to pin against, so the response would get to choose both the
+-      # credential it is exchanged with and the endpoint that goes to.
++    requested_args = requested_by_id.get(fc_id)
++    if requested_args is None:
+       logger.warning(
+           "Ignoring auth response for function call ID %r, which this session"
+           " never requested.",
+@@ -145,57 +77,21 @@ async def _store_auth_and_collect_resume_targets(
+       )
+       continue
+ 
+-    try:
+-      client_auth_config = AuthConfig.model_validate(auth_responses[fc_id])
+-    except (ValidationError, TypeError):
+-      # The response is attacker-reachable, so a malformed one skips this
+-      # function call instead of ending the whole invocation.
+-      logger.warning(
+-          "Ignoring malformed auth response for function call ID %r.", fc_id
+-      )
+-      continue
+-
+-    # The scheme names the token endpoint the developer's secret is posted to
+-    # and the raw credential names the OAuth2 client it is posted as, so both
+-    # stay exactly as this server issued them. Only the outcome of the browser
+-    # round trip comes from the client, backfilled from the request for the
+-    # fields the client did not echo back.
+-    auth_config = requested_auth_config.model_copy(deep=True)
+-    auth_config.exchanged_auth_credential = _merge_credential_oauth2_fields(
+-        client_auth_config.exchanged_auth_credential,
+-        auth_config.exchanged_auth_credential,
+-    )
+-    if auth_config.credential_key:
+-      authorized_keys.add(auth_config.credential_key)
+-
+-    await AuthHandler(auth_config=auth_config).parse_and_store_auth_response(
+-        state=state
++    stored_config = await store_auth_response(
++        requested=requested_args.auth_config,
++        response=auth_responses[fc_id],
++        state=state,
++        interrupt_id=fc_id,
+     )
++    if stored_config is not None and stored_config.credential_key:
++      authorized_keys.add(stored_config.credential_key)
+ 
+-  # Step 3: Collect original function call IDs to resume, skipping
+-  # toolset auth entries which don't map to a resumable function call.
+   tools_to_resume: set[str] = set()
+-  for fc_id in auth_fc_ids:
+-    requested_auth_config = requested_auth_config_by_id.get(fc_id)
+-    if not requested_auth_config:
+-      continue
+-    # Re-parse to get function_call_id (AuthConfig doesn't carry it;
+-    # AuthToolArguments does).
+-    for event in events:
+-      event_function_calls = event.get_function_calls()
+-      if not event_function_calls:
+-        continue
+-      for function_call in event_function_calls:
+-        if (
+-            function_call.id == fc_id
+-            and function_call.name == REQUEST_EUC_FUNCTION_CALL_NAME
+-        ):
+-          args = AuthToolArguments.model_validate(function_call.args)
+-          if args.function_call_id.startswith(
+-              TOOLSET_AUTH_CREDENTIAL_ID_PREFIX
+-          ):
+-            continue
+-          tools_to_resume.add(args.function_call_id)
++  for requested_args in requested_by_id.values():
++    if not requested_args.function_call_id.startswith(
++        TOOLSET_AUTH_CREDENTIAL_ID_PREFIX
++    ):
++      tools_to_resume.add(requested_args.function_call_id)
+ 
+   matching_events: list[Event] = []
+   for event in events:
+diff --git a/src/google/adk/workflow/utils/_workflow_hitl_utils.py b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+index 3609a478..eb73937a 100644
+--- a/src/google/adk/workflow/utils/_workflow_hitl_utils.py
++++ b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+@@ -21,13 +21,13 @@ from typing import Any
+ from typing import TYPE_CHECKING
+ 
+ from google.genai import types
+-from pydantic import ValidationError
+ 
+ from ...auth.auth_credential import AuthCredential
+ from ...auth.auth_credential import AuthCredentialTypes as _AuthCredentialTypes
+ from ...auth.auth_credential import OAuth2Auth
+ from ...events.event import Event
+ from ...events.request_input import RequestInput
++from ...flows.llm_flows.tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME
+ from ...utils._schema_utils import schema_to_json_schema
+ from .._errors import WorkflowDataError
+ 
+@@ -36,7 +36,7 @@ if TYPE_CHECKING:
+   from ...sessions.state import State
+ 
+ REQUEST_INPUT_FUNCTION_CALL_NAME = 'adk_request_input'
+-REQUEST_CREDENTIAL_FUNCTION_CALL_NAME = 'adk_request_credential'
++REQUEST_CREDENTIAL_FUNCTION_CALL_NAME = REQUEST_EUC_FUNCTION_CALL_NAME
+ 
+ 
+ def create_request_input_event(request_input: RequestInput) -> Event:
+@@ -130,22 +130,6 @@ def get_request_input_interrupt_ids(event: Event) -> list[str]:
+ # Auth credential utilities
+ # ---------------------------------------------------------------------------
+ 
+-_OAUTH_STATE_KEY_PREFIX = 'adk_oauth_state:'
+-"""Session state prefix under which a generated OAuth state is kept."""
+-
+-_OAUTH_CREDENTIAL_KEY_PREFIX = 'adk_oauth_credential:'
+-"""Session state prefix for a generated OAuth request credential."""
+-
+-
+-def _oauth_state_key(interrupt_id: str) -> str:
+-  """Returns the session state key holding the generated OAuth state."""
+-  return f'{_OAUTH_STATE_KEY_PREFIX}{interrupt_id}'
+-
+-
+-def _oauth_credential_key(interrupt_id: str) -> str:
+-  """Returns the session state key holding the generated OAuth credential."""
+-  return f'{_OAUTH_CREDENTIAL_KEY_PREFIX}{interrupt_id}'
+-
+ 
+ def _build_auth_message(auth_config: AuthConfig) -> str:
+   """Builds a human-readable message describing what credential is needed."""
+@@ -183,6 +167,8 @@ def create_auth_request_event(
+   Returns:
+     An Event containing an ``adk_request_credential`` function call.
+   """
++  from ...auth._auth_resume import _oauth_credential_key
++  from ...auth._auth_resume import _oauth_state_key
+   from ...auth.auth_handler import AuthHandler
+   from ...auth.auth_tool import AuthToolArguments
+ 
+@@ -228,28 +214,6 @@ def create_auth_request_event(
+   )
+ 
+ 
+-def _build_credential_from_value(
+-    auth_config: AuthConfig,
+-    value: Any,
+-) -> 'AuthCredential':
+-  """Builds an AuthCredential from a raw user-provided value.
+-
+-  For API_KEY, the value is used as the key string directly.
+-  For all other types, the value is parsed as an AuthCredential dict.
+-  """
+-  raw_cred = auth_config.raw_auth_credential
+-  if raw_cred is None:
+-    return AuthCredential.model_validate(value)
+-
+-  if raw_cred.auth_type == _AuthCredentialTypes.API_KEY:
+-    return AuthCredential(
+-        auth_type=_AuthCredentialTypes.API_KEY,
+-        api_key=str(value),
+-    )
+-
+-  return AuthCredential.model_validate(value)
+-
+-
+ async def process_auth_resume(
+     response_data: Any,
+     auth_config: AuthConfig,
+@@ -282,57 +246,23 @@ async def process_auth_resume(
+     interrupt_id: The interrupt ID of the auth request being resumed.
+ 
+   Raises:
+-    WorkflowDataError: If the response does not carry back the OAuth state that
+-      was generated for this auth request.
++    WorkflowDataError: If the response is malformed or does not carry back the
++      OAuth state that was generated for this auth request.
+   """
+-  from ...auth.auth_handler import AuthHandler
+-  from ...auth.auth_tool import AuthConfig
+-
+-  try:
+-    exchanged_credential = AuthConfig.model_validate(
+-        response_data
+-    ).exchanged_auth_credential
+-  except (ValidationError, TypeError):
+-    exchanged_credential = _build_credential_from_value(
+-        auth_config, response_data
+-    )
+-
+-  generated_state = state.get(_oauth_state_key(interrupt_id))
+-  if generated_state is not None:
+-    oauth2 = exchanged_credential.oauth2 if exchanged_credential else None
+-    if not oauth2 or oauth2.state != generated_state:
+-      raise WorkflowDataError(
+-          'The auth response does not carry back the state generated for this'
+-          ' auth request. Return the auth config from the credential request'
+-          ' with the authorization result filled in.'
+-      )
++  from ...auth._auth_resume import store_auth_response
+ 
+-  credential_key = _oauth_credential_key(interrupt_id)
+-  stored_credential = state.get(credential_key)
+-  if isinstance(stored_credential, Mapping):
+-    stored_credential = AuthCredential.model_validate(stored_credential)
+-  if (
+-      isinstance(stored_credential, AuthCredential)
+-      and stored_credential.oauth2
+-      and exchanged_credential
+-      and exchanged_credential.oauth2
+-  ):
+-    if exchanged_credential.oauth2.code_verifier is None:
+-      exchanged_credential.oauth2.code_verifier = (
+-          stored_credential.oauth2.code_verifier
+-      )
+-    if exchanged_credential.oauth2.code_challenge_method is None:
+-      exchanged_credential.oauth2.code_challenge_method = (
+-          stored_credential.oauth2.code_challenge_method
+-      )
+-    state[credential_key] = None
+-
+-  resumed_config = auth_config.model_copy(deep=True)
+-  resumed_config.exchanged_auth_credential = exchanged_credential
+-
+-  await AuthHandler(auth_config=resumed_config).parse_and_store_auth_response(
+-      state=state
++  stored = await store_auth_response(
++      requested=auth_config,
++      response=response_data,
++      state=state,
++      interrupt_id=interrupt_id,
+   )
++  if stored is None:
++    raise WorkflowDataError(
++        'The auth response is malformed or does not carry back the state'
++        ' generated for this auth request. Return the auth config from the'
++        ' credential request with the authorization result filled in.'
++    )
+ 
+ 
+ def has_auth_credential(
+diff --git a/tests/unittests/auth/test_auth_preprocessor.py b/tests/unittests/auth/test_auth_preprocessor.py
+index c972d655..e8ec2baf 100644
+--- a/tests/unittests/auth/test_auth_preprocessor.py
++++ b/tests/unittests/auth/test_auth_preprocessor.py
+@@ -93,7 +93,7 @@ class TestAuthLlmRequestProcessor:
+     config.credential_key = None
+     config.auth_scheme = None
+     config.raw_auth_credential = None
+-    config.exchanged_auth_credential = None
++    config.exchanged_auth_credential = Mock(spec=AuthCredential, oauth2=None)
+     config.model_copy.return_value = config
+     return config
+ 
+@@ -290,7 +290,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == []
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   async def test_ignores_auth_responses_outside_current_branch(
+       self,
+@@ -322,7 +322,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == []
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   @patch('google.adk.auth.auth_tool.AuthToolArguments.model_validate')
+   async def test_processes_auth_response_successfully(
+@@ -386,7 +386,7 @@ class TestAuthLlmRequestProcessor:
+     )
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+   async def test_processes_multiple_auth_responses_and_resumes_tools(
+@@ -494,7 +494,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == [mock_function_response_event]
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+   async def test_does_not_resume_tool_call_authored_by_another_agent(
+@@ -570,7 +570,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == []
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   async def test_no_matching_system_function_calls_returns_early(
+       self,
+@@ -617,7 +617,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == []
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   @patch('google.adk.auth.auth_tool.AuthToolArguments.model_validate')
+   async def test_handles_missing_original_function_calls(
+@@ -699,7 +699,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == []
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+   async def test_resumes_tools_by_credential_key(
+@@ -716,7 +716,9 @@ class TestAuthLlmRequestProcessor:
+     auth_config = Mock(spec=AuthConfig)
+     auth_config.credential_key = 'test_cred_key'
+     auth_config.raw_auth_credential = None
+-    auth_config.exchanged_auth_credential = None
++    auth_config.exchanged_auth_credential = Mock(
++        spec=AuthCredential, oauth2=None
++    )
+     mock_auth_config_validate.return_value = auth_config
+ 
+     auth_response = Mock()
+@@ -814,7 +816,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == [mock_function_response_event]
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   @patch('google.adk.auth.auth_tool.AuthConfig.model_validate')
+   @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+   async def test_does_not_resume_stale_tools_from_older_events(
+@@ -831,7 +833,9 @@ class TestAuthLlmRequestProcessor:
+     auth_config = Mock(spec=AuthConfig)
+     auth_config.credential_key = 'test_cred_key'
+     auth_config.raw_auth_credential = None
+-    auth_config.exchanged_auth_credential = None
++    auth_config.exchanged_auth_credential = Mock(
++        spec=AuthCredential, oauth2=None
++    )
+     mock_auth_config_validate.return_value = auth_config
+ 
+     auth_response = Mock()
+@@ -938,7 +942,7 @@ class TestAuthLlmRequestProcessor:
+     assert result == [mock_function_response_event]
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   async def test_store_auth_merges_oauth2_fields(
+       self,
+       mock_auth_handler_class,
+@@ -1036,7 +1040,7 @@ class TestAuthLlmRequestProcessor:
+     system_event.get_function_calls.return_value = [system_function_call]
+ 
+     # Setup state
+-    mock_state = Mock()
++    mock_state = {}
+ 
+     # Call _store_auth_and_collect_resume_targets
+     await _store_auth_and_collect_resume_targets(
+@@ -1115,7 +1119,7 @@ class TestAuthLlmRequestProcessor:
+ 
+   def test_merge_credential_oauth2_fields_when_target_oauth2_is_none(self):
+     """Test merging fields into a target credential where target.oauth2 is None."""
+-    from google.adk.auth.auth_preprocessor import _merge_credential_oauth2_fields
++    from google.adk.auth._auth_resume import _merge_credential_oauth2_fields
+ 
+     target = AuthCredential(
+         auth_type=AuthCredentialTypes.OAUTH2,
+@@ -1198,7 +1202,7 @@ class TestRequestPinning:
+     )
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   async def test_scheme_comes_from_the_request_not_the_response(
+       self, mock_auth_handler_class
+   ):
+@@ -1233,7 +1237,7 @@ class TestRequestPinning:
+     assert used_config.auth_scheme.token_endpoint == 'https://example.com/token'
+ 
+   @pytest.mark.asyncio
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   async def test_response_to_an_unrequested_call_id_is_ignored(
+       self, mock_auth_handler_class
+   ):
+@@ -1267,7 +1271,7 @@ class TestRequestPinning:
+ 
+   @pytest.mark.asyncio
+   @pytest.mark.parametrize('malformed', ['not-a-config', {'auth_scheme': 7}])
+-  @patch('google.adk.auth.auth_preprocessor.AuthHandler')
++  @patch('google.adk.auth._auth_resume.AuthHandler')
+   async def test_malformed_auth_response_is_skipped(
+       self, mock_auth_handler_class, malformed
+   ):
+diff --git a/tests/unittests/auth/test_auth_resume.py b/tests/unittests/auth/test_auth_resume.py
+new file mode 100644
+index 00000000..b977fcd6
+--- /dev/null
++++ b/tests/unittests/auth/test_auth_resume.py
+@@ -0,0 +1,508 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Unit tests for shared auth resume helpers in google.adk.auth._auth_resume."""
++
++from __future__ import annotations
++
++from fastapi.openapi.models import APIKey
++from fastapi.openapi.models import APIKeyIn
++from fastapi.openapi.models import OAuth2
++from fastapi.openapi.models import OAuthFlowAuthorizationCode
++from fastapi.openapi.models import OAuthFlows
++from google.adk.auth import auth_handler as auth_handler_module
++from google.adk.auth._auth_resume import _oauth_credential_key
++from google.adk.auth._auth_resume import _oauth_state_key
++from google.adk.auth._auth_resume import find_requested_auth_configs
++from google.adk.auth._auth_resume import store_auth_response
++from google.adk.auth.auth_credential import AuthCredential
++from google.adk.auth.auth_credential import AuthCredentialTypes
++from google.adk.auth.auth_credential import OAuth2Auth
++from google.adk.auth.auth_tool import AuthConfig
++from google.adk.auth.auth_tool import AuthToolArguments
++from google.adk.auth.exchanger.base_credential_exchanger import ExchangeResult
++from google.adk.events.event import Event
++from google.adk.sessions.state import State
++from google.genai import types
++import pytest
++
++
++def _empty_state() -> State:
++  return State(value={}, delta={})
++
++
++def _api_key_auth_config(credential_key: str = "server_api_key") -> AuthConfig:
++  return AuthConfig(
++      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Api-Key"}),
++      raw_auth_credential=AuthCredential(
++          auth_type=AuthCredentialTypes.API_KEY,
++          api_key="placeholder",
++      ),
++      credential_key=credential_key,
++  )
++
++
++def _oauth_auth_config(
++    *,
++    credential_key: str = "server_oauth_cred",
++    token_url: str = "https://provider.example.com/token",
++    state_token: str | None = None,
++) -> AuthConfig:
++  exchanged = None
++  if state_token is not None:
++    exchanged = AuthCredential(
++        auth_type=AuthCredentialTypes.OAUTH2,
++        oauth2=OAuth2Auth(
++            client_id="server-client-id",
++            state=state_token,
++            redirect_uri="https://app.example.com/callback",
++            code_verifier="server-verifier",
++            code_challenge_method="S256",
++        ),
++    )
++  return AuthConfig(
++      auth_scheme=OAuth2(
++          flows=OAuthFlows(
++              authorizationCode=OAuthFlowAuthorizationCode(
++                  authorizationUrl="https://provider.example.com/auth",
++                  tokenUrl=token_url,
++                  scopes={"read": "Read access"},
++              )
++          )
++      ),
++      raw_auth_credential=AuthCredential(
++          auth_type=AuthCredentialTypes.OAUTH2,
++          oauth2=OAuth2Auth(
++              client_id="server-client-id",
++              client_secret="server-client-secret",
++              redirect_uri="https://app.example.com/callback",
++              code_verifier="server-verifier",
++              code_challenge_method="S256",
++          ),
++      ),
++      exchanged_auth_credential=exchanged,
++      credential_key=credential_key,
++  )
++
++
++def _auth_request_event(
++    fc_id: str,
++    original_fc_id: str,
++    auth_config: AuthConfig,
++) -> Event:
++  args = AuthToolArguments(
++      function_call_id=original_fc_id,
++      auth_config=auth_config,
++  ).model_dump(mode="json", exclude_none=True, by_alias=True)
++  return Event(
++      author="model",
++      content=types.Content(
++          role="model",
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id=fc_id,
++                      name="adk_request_credential",
++                      args=args,
++                  )
++              )
++          ],
++      ),
++  )
++
++
++class TestFindRequestedAuthConfigs:
++  """Tests for find_requested_auth_configs."""
++
++  def test_returns_matching_requests_and_ignores_unknown_ids(self):
++    """Returns matched AuthToolArguments and ignores unrequested call IDs."""
++    cfg1 = _api_key_auth_config("cred_1")
++    cfg2 = _api_key_auth_config("cred_2")
++    other_event = Event(
++        author="model",
++        content=types.Content(
++            role="model",
++            parts=[
++                types.Part(
++                    function_call=types.FunctionCall(
++                        id="fc-other",
++                        name="some_other_tool",
++                        args={"x": 1},
++                    )
++                )
++            ],
++        ),
++    )
++    events = [
++        other_event,
++        _auth_request_event("auth-1", "tool-1", cfg1),
++        _auth_request_event("auth-2", "tool-2", cfg2),
++    ]
++
++    found = find_requested_auth_configs(events, {"auth-1", "unknown-id"})
++
++    assert set(found.keys()) == {"auth-1"}
++    assert found["auth-1"].function_call_id == "tool-1"
++    assert found["auth-1"].auth_config.credential_key == "cred_1"
++
++  def test_skips_malformed_auth_tool_arguments(self):
++    """Skips adk_request_credential calls whose args fail validation."""
++    bad_event = Event(
++        author="model",
++        content=types.Content(
++            role="model",
++            parts=[
++                types.Part(
++                    function_call=types.FunctionCall(
++                        id="auth-bad",
++                        name="adk_request_credential",
++                        args={"not_valid": 123},
++                    )
++                )
++            ],
++        ),
++    )
++
++    found = find_requested_auth_configs([bad_event], {"auth-bad"})
++
++    assert found == {}
++
++
++class TestStoreAuthResponse:
++  """Tests for store_auth_response."""
++
++  @pytest.fixture(autouse=True)
++  def _no_network_exchange(self, monkeypatch):
++    """Replaces OAuth2CredentialExchanger with an in-memory recorder."""
++    self.exchanged_schemes = []
++    self.exchanged_credentials = []
++    recorded_schemes = self.exchanged_schemes
++    recorded_credentials = self.exchanged_credentials
++
++    class _RecordingExchanger:
++
++      async def exchange(self, auth_credential, auth_scheme=None):
++        recorded_schemes.append(auth_scheme)
++        recorded_credentials.append(auth_credential)
++        return ExchangeResult(auth_credential, True)
++
++    monkeypatch.setattr(
++        auth_handler_module,
++        "OAuth2CredentialExchanger",
++        _RecordingExchanger,
++    )
++
++  @pytest.mark.asyncio
++  async def test_accepts_auth_config_payload(self):
++    """Stores the exchanged credential from a full AuthConfig dict."""
++    requested = _api_key_auth_config("cred_key")
++    state = _empty_state()
++    response_cfg = requested.model_copy(deep=True)
++    response_cfg.exchanged_auth_credential = AuthCredential(
++        auth_type=AuthCredentialTypes.API_KEY,
++        api_key="from-auth-config",
++    )
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=response_cfg.model_dump(
++            mode="json", exclude_none=True, by_alias=True
++        ),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is not None
++    assert state["temp:cred_key"].api_key == "from-auth-config"
++
++  @pytest.mark.asyncio
++  async def test_accepts_auth_credential_payload(self):
++    """Stores the credential from an AuthCredential dict."""
++    requested = _api_key_auth_config("cred_key")
++    state = _empty_state()
++    cred = AuthCredential(
++        auth_type=AuthCredentialTypes.API_KEY,
++        api_key="from-auth-credential",
++    )
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=cred.model_dump(mode="json", exclude_none=True, by_alias=True),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is not None
++    assert state["temp:cred_key"].api_key == "from-auth-credential"
++
++  @pytest.mark.asyncio
++  @pytest.mark.parametrize(
++      "payload,expected",
++      [
++          ("bare-api-key-value", "bare-api-key-value"),
++          (12345678, "12345678"),
++          (12.5, "12.5"),
++      ],
++  )
++  async def test_accepts_bare_api_key_payloads(self, payload, expected):
++    """Converts bare string and numeric payloads into API_KEY credentials."""
++    requested = _api_key_auth_config("cred_key")
++    state = _empty_state()
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=payload,
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is not None
++    assert state["temp:cred_key"].api_key == expected
++
++  @pytest.mark.asyncio
++  async def test_rejects_boolean_as_bare_api_key(self):
++    """Rejects boolean payloads even though bool subclasses int."""
++    requested = _api_key_auth_config("cred_key")
++    state = _empty_state()
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=True,
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is None
++    assert "temp:cred_key" not in state
++
++  @pytest.mark.asyncio
++  async def test_rejects_auth_config_with_missing_exchanged_credential(self):
++    """Rejects an AuthConfig payload when exchanged_auth_credential is None."""
++    requested = _api_key_auth_config("cred_key")
++    state = _empty_state()
++    echoed_without_credential = requested.model_copy(deep=True)
++    echoed_without_credential.exchanged_auth_credential = None
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=echoed_without_credential.model_dump(
++            mode="json", exclude_none=True, by_alias=True
++        ),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is None
++    assert "temp:cred_key" not in state
++
++  @pytest.mark.asyncio
++  @pytest.mark.parametrize(
++      "malformed",
++      ["not-a-credential", {"auth_scheme": 7}, 12345],
++  )
++  async def test_malformed_response_returns_none_and_does_not_store(
++      self, malformed
++  ):
++    """Returns None without modifying state when the response is malformed."""
++    requested = _oauth_auth_config(credential_key="oauth_cred")
++    state = _empty_state()
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=malformed,
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is None
++    assert "temp:oauth_cred" not in state
++    assert self.exchanged_schemes == []
++
++  @pytest.mark.asyncio
++  async def test_pins_credential_key_and_token_endpoint_to_requested(self):
++    """Pins credential_key, tokenUrl, and client_secret to requested config."""
++    requested = _oauth_auth_config(
++        credential_key="pinned_key",
++        token_url="https://provider.example.com/token",
++        state_token="expected-state",
++    )
++    state = _empty_state()
++
++    forged = _oauth_auth_config(
++        credential_key="attacker_key",
++        token_url="https://attacker.example.com/token",
++    )
++    forged.exchanged_auth_credential = AuthCredential(
++        auth_type=AuthCredentialTypes.OAUTH2,
++        oauth2=OAuth2Auth(
++            auth_code="code-123",
++            state="expected-state",
++        ),
++    )
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=forged.model_dump(
++            mode="json", exclude_none=True, by_alias=True
++        ),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is not None
++    assert stored.credential_key == "pinned_key"
++    assert "temp:pinned_key" in state
++    assert "temp:attacker_key" not in state
++    assert len(self.exchanged_schemes) == 1
++    assert (
++        self.exchanged_schemes[0].flows.authorizationCode.tokenUrl
++        == "https://provider.example.com/token"
++    )
++    assert (
++        self.exchanged_credentials[0].oauth2.client_secret
++        == "server-client-secret"
++    )
++    assert (
++        self.exchanged_credentials[0].oauth2.code_verifier == "server-verifier"
++    )
++
++  @pytest.mark.asyncio
++  async def test_backfills_oauth2_fields_from_raw_auth_credential(self):
++    """Backfills OAuth2 fields from raw_auth_credential when needed."""
++    requested = _oauth_auth_config(
++        credential_key="workflow_oauth_cred",
++        state_token=None,
++    )
++    assert requested.exchanged_auth_credential is None
++    state = _empty_state()
++
++    response = AuthCredential(
++        auth_type=AuthCredentialTypes.OAUTH2,
++        oauth2=OAuth2Auth(auth_code="code-456"),
++    )
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=response.model_dump(
++            mode="json", exclude_none=True, by_alias=True
++        ),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is not None
++    assert len(self.exchanged_credentials) == 1
++    exchanged_oauth2 = self.exchanged_credentials[0].oauth2
++    assert exchanged_oauth2.client_id == "server-client-id"
++    assert exchanged_oauth2.client_secret == "server-client-secret"
++    assert exchanged_oauth2.redirect_uri == "https://app.example.com/callback"
++    assert exchanged_oauth2.code_verifier == "server-verifier"
++    assert exchanged_oauth2.code_challenge_method == "S256"
++
++  @pytest.mark.asyncio
++  async def test_restores_and_clears_pkce_code_verifier_from_session_state(
++      self,
++  ):
++    """Restores cached PKCE code_verifier from session state and clears it."""
++    requested = _oauth_auth_config(
++        credential_key="pkce_oauth_cred",
++        state_token=None,
++    )
++    requested.raw_auth_credential.oauth2.code_verifier = None
++    requested.raw_auth_credential.oauth2.code_challenge_method = None
++    state = _empty_state()
++    state[_oauth_credential_key("int-1")] = AuthCredential(
++        auth_type=AuthCredentialTypes.OAUTH2,
++        oauth2=OAuth2Auth(
++            code_verifier="cached-pkce-verifier",
++            code_challenge_method="S256",
++        ),
++    )
++
++    response = AuthCredential(
++        auth_type=AuthCredentialTypes.OAUTH2,
++        oauth2=OAuth2Auth(auth_code="code-789"),
++    )
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=response.model_dump(
++            mode="json", exclude_none=True, by_alias=True
++        ),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is not None
++    assert state[_oauth_credential_key("int-1")] is None
++    assert len(self.exchanged_credentials) == 1
++    exchanged_oauth2 = self.exchanged_credentials[0].oauth2
++    assert exchanged_oauth2.code_verifier == "cached-pkce-verifier"
++    assert exchanged_oauth2.code_challenge_method == "S256"
++
++  @pytest.mark.asyncio
++  async def test_rejects_mismatched_oauth_state_from_session_state(self):
++    """Rejects OAuth2 responses whose state does not match session state."""
++    requested = _oauth_auth_config(credential_key="oauth_cred")
++    state = _empty_state()
++    state[_oauth_state_key("int-1")] = "expected-session-state"
++
++    response = AuthCredential(
++        auth_type=AuthCredentialTypes.OAUTH2,
++        oauth2=OAuth2Auth(
++            auth_code="code-123",
++            state="wrong-state",
++        ),
++    )
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=response.model_dump(
++            mode="json", exclude_none=True, by_alias=True
++        ),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is None
++    assert "temp:oauth_cred" not in state
++    assert self.exchanged_schemes == []
++
++  @pytest.mark.asyncio
++  async def test_rejects_missing_oauth_state_when_expected(self):
++    """Rejects OAuth2 responses missing state when session state expects one."""
++    requested = _oauth_auth_config(credential_key="oauth_cred")
++    state = _empty_state()
++    state[_oauth_state_key("int-1")] = "expected-session-state"
++
++    response = AuthCredential(
++        auth_type=AuthCredentialTypes.OAUTH2,
++        oauth2=OAuth2Auth(
++            auth_code="code-123",
++            state=None,
++        ),
++    )
++
++    stored = await store_auth_response(
++        requested=requested,
++        response=response.model_dump(
++            mode="json", exclude_none=True, by_alias=True
++        ),
++        state=state,
++        interrupt_id="int-1",
++    )
++
++    assert stored is None
++    assert "temp:oauth_cred" not in state
++    assert self.exchanged_schemes == []
+diff --git a/tests/unittests/workflow/utils/test_workflow_hitl_utils.py b/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
+index 240af92f..26db06c2 100644
+--- a/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
++++ b/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
+@@ -346,6 +346,24 @@ class TestProcessAuthResume:
+     assert "temp:unrelated-cred" not in state
+     assert has_auth_credential(auth_config, state) is True
+ 
++  @pytest.mark.asyncio
++  async def test_malformed_response_raises_workflow_data_error(self):
++    """A malformed auth resume payload raises WorkflowDataError."""
++    from google.adk.workflow._errors import WorkflowDataError
++
++    auth_config = _oauth_auth_config()
++    state = _empty_state()
++
++    with pytest.raises(WorkflowDataError):
++      await process_auth_resume(
++          "not-a-valid-oauth-credential",
++          auth_config,
++          state,
++          "auth-id-1",
++      )
++
++    assert has_auth_credential(auth_config, state) is False
++
+ 
+ def _oauth_auth_config(token_url: str = "https://provider.example.com/token"):
+   """An OAuth2 AuthConfig, the resume shape that runs a token exchange."""

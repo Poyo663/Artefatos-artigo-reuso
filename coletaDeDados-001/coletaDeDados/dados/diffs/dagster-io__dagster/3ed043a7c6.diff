@@ -1,0 +1,2502 @@
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/__init__.py b/python_modules/libraries/dagster-looker/dagster_looker/__init__.py
+index 688c2b5c41..def1db1c9b 100644
+--- a/python_modules/libraries/dagster-looker/dagster_looker/__init__.py
++++ b/python_modules/libraries/dagster-looker/dagster_looker/__init__.py
+@@ -1,11 +1,11 @@
+ from dagster._core.libraries import DagsterLibraryRegistry
+ 
+-from dagster_looker.asset_specs import build_looker_asset_specs as build_looker_asset_specs
+-from dagster_looker.dagster_looker_translator import (
++from dagster_looker.api.resource import LookerResource as LookerResource
++from dagster_looker.lkml.asset_specs import build_looker_asset_specs as build_looker_asset_specs
++from dagster_looker.lkml.dagster_looker_translator import (
+     DagsterLookerTranslator as DagsterLookerTranslator,
+     LookMLStructureType as LookMLStructureType,
+ )
+-from dagster_looker.resource import LookerResource as LookerResource
+ from dagster_looker.version import __version__ as __version__
+ 
+ DagsterLibraryRegistry.register("dagster-looker", __version__)
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/api/__init__.py b/python_modules/libraries/dagster-looker/dagster_looker/api/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/api/cacheable_assets.py b/python_modules/libraries/dagster-looker/dagster_looker/api/cacheable_assets.py
+new file mode 100644
+index 0000000000..d05222453f
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker/api/cacheable_assets.py
+@@ -0,0 +1,62 @@
++from typing import TYPE_CHECKING, Sequence
++
++from dagster import (
++    AssetsDefinition,
++    AssetSpec,
++    _check as check,
++    external_assets_from_specs,
++)
++from dagster._core.definitions.cacheable_assets import (
++    AssetsDefinitionCacheableData,
++    CacheableAssetsDefinition,
++)
++from looker_sdk.sdk.api40.models import LookmlModelExplore
++
++from dagster_looker.api.translator import LookerInstanceData
++
++if TYPE_CHECKING:
++    from dagster_looker.api.resource import LookerResource
++
++
++class LookerCacheableAssetsDefinition(CacheableAssetsDefinition):
++    def __init__(self, looker: "LookerResource"):
++        self._looker = looker
++        super().__init__(unique_id=self._looker.client_id)
++
++    def compute_cacheable_data(self) -> Sequence[AssetsDefinitionCacheableData]:
++        looker_instance_data = self._looker.fetch_looker_data()
++        return [
++            AssetsDefinitionCacheableData(
++                extra_metadata={
++                    explore_id: (
++                        self._looker.get_sdk()
++                        .serialize(api_model=explore_data)  # type: ignore
++                        .decode()
++                    )
++                }
++            )
++            for explore_id, explore_data in looker_instance_data.explores_by_id.items()
++        ]
++
++    def build_definitions(
++        self,
++        data: Sequence[AssetsDefinitionCacheableData],
++    ) -> Sequence[AssetsDefinition]:
++        a = LookerInstanceData(
++            explores_by_id={
++                explore_id: (
++                    self._looker.get_sdk().deserialize(
++                        data=explore_data,  # type: ignore
++                        structure=LookmlModelExplore,
++                    )
++                )
++                for entry in data
++                for explore_id, explore_data in check.not_none(entry.extra_metadata).items()
++            }
++        )
++
++        return [
++            *external_assets_from_specs(
++                [AssetSpec(key=explore_id) for explore_id, explore_data in a.explores_by_id.items()]
++            )
++        ]
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/api/resource.py b/python_modules/libraries/dagster-looker/dagster_looker/api/resource.py
+new file mode 100644
+index 0000000000..2c6d0bffc1
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker/api/resource.py
+@@ -0,0 +1,77 @@
++from typing import TYPE_CHECKING, List, Sequence
++
++from dagster import ConfigurableResource
++from dagster._core.definitions.cacheable_assets import CacheableAssetsDefinition
++from dagster._core.definitions.definitions_class import Definitions
++from dagster._utils.cached_method import cached_method
++from dagster._utils.log import get_dagster_logger
++from looker_sdk import init40
++from looker_sdk.rtl.api_settings import ApiSettings, SettingsConfig
++from looker_sdk.sdk.api40.methods import Looker40SDK
++from pydantic import Field
++
++from dagster_looker.api.cacheable_assets import LookerCacheableAssetsDefinition
++from dagster_looker.api.translator import LookerInstanceData
++
++if TYPE_CHECKING:
++    from looker_sdk.sdk.api40.models import LookmlModelExplore
++
++logger = get_dagster_logger("dagster-looker")
++
++
++class LookerResource(ConfigurableResource):
++    """Represents a connection to a Looker instance and provides methods
++    to interact with the Looker API.
++    """
++
++    base_url: str = Field(
++        ...,
++        description="Base URL for the Looker API. For example, https://your.cloud.looker.com.",
++    )
++    client_id: str = Field(..., description="Client ID for the Looker API.")
++    client_secret: str = Field(..., description="Client secret for the Looker API.")
++
++    @cached_method
++    def get_sdk(self) -> Looker40SDK:
++        class DagsterLookerApiSettings(ApiSettings):
++            def read_config(_self) -> SettingsConfig:
++                return {
++                    **super().read_config(),
++                    "base_url": self.base_url,
++                    "client_id": self.client_id,
++                    "client_secret": self.client_secret,
++                }
++
++        return init40(config_settings=DagsterLookerApiSettings())
++
++    def fetch_looker_data(self) -> LookerInstanceData:
++        sdk = self.get_sdk()
++
++        # Get explore names from models
++        explores_for_model = {
++            model.name: [explore.name for explore in (model.explores or []) if explore.name]
++            for model in sdk.all_lookml_models()
++            if model.name
++        }
++
++        # TODO: Fetch explores in parallel using asyncio
++        explore_data: List["LookmlModelExplore"] = []
++        for model_name, explore_names in explores_for_model.items():
++            for explore_name in explore_names:
++                try:
++                    explore_data.append(sdk.lookml_model_explore(model_name, explore_name))
++                except:
++                    logger.warning(
++                        f"Failed to fetch LookML explore '{explore_name}' for model '{model_name}'."
++                    )
++
++        # TODO: Get all the LookML views upstream of the explores
++        return LookerInstanceData(
++            explores_by_id={explore.id: explore for explore in explore_data if explore.id}
++        )
++
++    def build_assets(self) -> Sequence[CacheableAssetsDefinition]:
++        return [LookerCacheableAssetsDefinition(self)]
++
++    def build_defs(self) -> Definitions:
++        return Definitions(assets=self.build_assets())
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/api/translator.py b/python_modules/libraries/dagster-looker/dagster_looker/api/translator.py
+new file mode 100644
+index 0000000000..3ac9ab2912
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker/api/translator.py
+@@ -0,0 +1,14 @@
++from typing import Dict
++
++from dagster._record import record
++from looker_sdk.sdk.api40.models import LookmlModelExplore
++
++
++@record
++class LookerInstanceData:
++    """A record representing all content in a Looker instance.
++
++    Provided as context for the translator so that it can resolve dependencies between structures.
++    """
++
++    explores_by_id: Dict[str, LookmlModelExplore]
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/asset_specs.py b/python_modules/libraries/dagster-looker/dagster_looker/asset_specs.py
+deleted file mode 100644
+index 8a203fe48b..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker/asset_specs.py
++++ /dev/null
+@@ -1,48 +0,0 @@
+-from pathlib import Path
+-from typing import Optional, Sequence
+-
+-from dagster import AssetSpec
+-from dagster._annotations import experimental
+-
+-from dagster_looker.asset_utils import (
+-    build_looker_dashboard_specs,
+-    build_looker_explore_specs,
+-    build_looker_view_specs,
+-)
+-from dagster_looker.dagster_looker_translator import DagsterLookerTranslator
+-
+-
+-@experimental
+-def build_looker_asset_specs(
+-    *,
+-    project_dir: Path,
+-    dagster_looker_translator: Optional[DagsterLookerTranslator] = None,
+-) -> Sequence[AssetSpec]:
+-    """Build a list of asset specs from a set of Looker structures defined in a Looker project.
+-
+-    Args:
+-        project_dir (Path): The path to the Looker project directory.
+-        dagster_looker_translator (Optional[DagsterLookerTranslator]): Allows customizing how to
+-            map looker structures to asset keys and asset metadata.
+-
+-    Examples:
+-        .. code-block:: python
+-
+-            from pathlib import Path
+-
+-            from dagster import external_assets_from_specs
+-            from dagster_looker import build_looker_asset_specs
+-
+-
+-            looker_specs = build_looker_asset_specs(project_dir=Path("my_looker_project"))
+-            looker_assets = external_assets_from_specs(looker_specs)
+-    """
+-    dagster_looker_translator = dagster_looker_translator or DagsterLookerTranslator()
+-
+-    specs = [
+-        *build_looker_dashboard_specs(project_dir, dagster_looker_translator),
+-        *build_looker_explore_specs(project_dir, dagster_looker_translator),
+-        *build_looker_view_specs(project_dir, dagster_looker_translator),
+-    ]
+-
+-    return specs
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/asset_utils.py b/python_modules/libraries/dagster-looker/dagster_looker/asset_utils.py
+deleted file mode 100644
+index e504e12541..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker/asset_utils.py
++++ /dev/null
+@@ -1,86 +0,0 @@
+-from pathlib import Path
+-from typing import List, Sequence
+-
+-import lkml
+-import yaml
+-from dagster import AssetSpec
+-
+-from dagster_looker.dagster_looker_translator import DagsterLookerTranslator
+-
+-
+-def build_looker_dashboard_specs(
+-    project_dir: Path,
+-    dagster_looker_translator: DagsterLookerTranslator,
+-) -> Sequence[AssetSpec]:
+-    looker_dashboard_specs: List[AssetSpec] = []
+-
+-    # https://cloud.google.com/looker/docs/reference/param-lookml-dashboard
+-    for lookml_dashboard_path in project_dir.rglob("*.dashboard.lookml"):
+-        for lookml_dashboard_props in yaml.safe_load(lookml_dashboard_path.read_bytes()):
+-            lookml_dashboard = (lookml_dashboard_path, "dashboard", lookml_dashboard_props)
+-
+-            looker_dashboard_specs.append(
+-                AssetSpec(
+-                    key=dagster_looker_translator.get_asset_key(lookml_dashboard),
+-                    deps=dagster_looker_translator.get_deps(lookml_dashboard),
+-                    description=dagster_looker_translator.get_description(lookml_dashboard),
+-                    metadata=dagster_looker_translator.get_metadata(lookml_dashboard),
+-                    group_name=dagster_looker_translator.get_group_name(lookml_dashboard),
+-                    owners=dagster_looker_translator.get_owners(lookml_dashboard),
+-                    tags=dagster_looker_translator.get_tags(lookml_dashboard),
+-                )
+-            )
+-
+-    return looker_dashboard_specs
+-
+-
+-def build_looker_explore_specs(
+-    project_dir: Path,
+-    dagster_looker_translator: DagsterLookerTranslator,
+-) -> Sequence[AssetSpec]:
+-    looker_explore_specs: List[AssetSpec] = []
+-
+-    # https://cloud.google.com/looker/docs/reference/param-explore
+-    for lookml_model_path in project_dir.rglob("*.model.lkml"):
+-        for lookml_explore_props in lkml.load(lookml_model_path.read_text()).get("explores", []):
+-            lookml_explore = (lookml_model_path, "explore", lookml_explore_props)
+-
+-            looker_explore_specs.append(
+-                AssetSpec(
+-                    key=dagster_looker_translator.get_asset_key(lookml_explore),
+-                    deps=dagster_looker_translator.get_deps(lookml_explore),
+-                    description=dagster_looker_translator.get_description(lookml_explore),
+-                    metadata=dagster_looker_translator.get_metadata(lookml_explore),
+-                    group_name=dagster_looker_translator.get_group_name(lookml_explore),
+-                    owners=dagster_looker_translator.get_owners(lookml_explore),
+-                    tags=dagster_looker_translator.get_tags(lookml_explore),
+-                )
+-            )
+-
+-    return looker_explore_specs
+-
+-
+-def build_looker_view_specs(
+-    project_dir: Path,
+-    dagster_looker_translator: DagsterLookerTranslator,
+-) -> Sequence[AssetSpec]:
+-    looker_view_specs: List[AssetSpec] = []
+-
+-    # https://cloud.google.com/looker/docs/reference/param-view
+-    for lookml_view_path in project_dir.rglob("*.view.lkml"):
+-        for lookml_view_props in lkml.load(lookml_view_path.read_text()).get("views", []):
+-            lookml_view = (lookml_view_path, "view", lookml_view_props)
+-
+-            looker_view_specs.append(
+-                AssetSpec(
+-                    key=dagster_looker_translator.get_asset_key(lookml_view),
+-                    deps=dagster_looker_translator.get_deps(lookml_view),
+-                    description=dagster_looker_translator.get_description(lookml_view),
+-                    metadata=dagster_looker_translator.get_metadata(lookml_view),
+-                    group_name=dagster_looker_translator.get_group_name(lookml_view),
+-                    owners=dagster_looker_translator.get_owners(lookml_view),
+-                    tags=dagster_looker_translator.get_tags(lookml_view),
+-                )
+-            )
+-
+-    return looker_view_specs
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/cacheable_assets.py b/python_modules/libraries/dagster-looker/dagster_looker/cacheable_assets.py
+deleted file mode 100644
+index 05cdeecbb6..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker/cacheable_assets.py
++++ /dev/null
+@@ -1,62 +0,0 @@
+-from typing import TYPE_CHECKING, Sequence
+-
+-from dagster import (
+-    AssetsDefinition,
+-    AssetSpec,
+-    _check as check,
+-    external_assets_from_specs,
+-)
+-from dagster._core.definitions.cacheable_assets import (
+-    AssetsDefinitionCacheableData,
+-    CacheableAssetsDefinition,
+-)
+-from looker_sdk.sdk.api40.models import LookmlModelExplore
+-
+-from dagster_looker.translator import LookerInstanceData
+-
+-if TYPE_CHECKING:
+-    from dagster_looker.resource import LookerResource
+-
+-
+-class LookerCacheableAssetsDefinition(CacheableAssetsDefinition):
+-    def __init__(self, looker: "LookerResource"):
+-        self._looker = looker
+-        super().__init__(unique_id=self._looker.client_id)
+-
+-    def compute_cacheable_data(self) -> Sequence[AssetsDefinitionCacheableData]:
+-        looker_instance_data = self._looker.fetch_looker_data()
+-        return [
+-            AssetsDefinitionCacheableData(
+-                extra_metadata={
+-                    explore_id: (
+-                        self._looker.get_sdk()
+-                        .serialize(api_model=explore_data)  # type: ignore
+-                        .decode()
+-                    )
+-                }
+-            )
+-            for explore_id, explore_data in looker_instance_data.explores_by_id.items()
+-        ]
+-
+-    def build_definitions(
+-        self,
+-        data: Sequence[AssetsDefinitionCacheableData],
+-    ) -> Sequence[AssetsDefinition]:
+-        a = LookerInstanceData(
+-            explores_by_id={
+-                explore_id: (
+-                    self._looker.get_sdk().deserialize(
+-                        data=explore_data,  # type: ignore
+-                        structure=LookmlModelExplore,
+-                    )
+-                )
+-                for entry in data
+-                for explore_id, explore_data in check.not_none(entry.extra_metadata).items()
+-            }
+-        )
+-
+-        return [
+-            *external_assets_from_specs(
+-                [AssetSpec(key=explore_id) for explore_id, explore_data in a.explores_by_id.items()]
+-            )
+-        ]
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/dagster_looker_translator.py b/python_modules/libraries/dagster-looker/dagster_looker/dagster_looker_translator.py
+deleted file mode 100644
+index f6dbd4946e..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker/dagster_looker_translator.py
++++ /dev/null
+@@ -1,403 +0,0 @@
+-import itertools
+-import logging
+-import re
+-from pathlib import Path
+-from typing import Any, Iterator, Literal, Mapping, Optional, Sequence, Tuple, cast
+-
+-from dagster import AssetKey
+-from dagster._annotations import experimental, public
+-from sqlglot import exp, parse_one, to_table
+-from sqlglot.optimizer import Scope, build_scope, optimize
+-
+-LookMLStructureType = Literal["dashboard", "explore", "table", "view"]
+-
+-logger = logging.getLogger("dagster_looker")
+-
+-
+-def build_deps_for_looker_dashboard(
+-    dagster_looker_translator: "DagsterLookerTranslator",
+-    lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]],
+-) -> Sequence[AssetKey]:
+-    lookml_view_path, _, lookml_dashboard_props = lookml_structure
+-
+-    return list(
+-        {
+-            dagster_looker_translator.get_asset_key(
+-                lookml_structure=(
+-                    lookml_view_path,
+-                    "explore",
+-                    lookml_element_from_dashboard_props,
+-                )
+-            )
+-            for lookml_element_from_dashboard_props in itertools.chain(
+-                # https://cloud.google.com/looker/docs/reference/param-lookml-dashboard#elements_2
+-                lookml_dashboard_props.get("elements", []),
+-                # https://cloud.google.com/looker/docs/reference/param-lookml-dashboard#filters
+-                lookml_dashboard_props.get("filters", []),
+-            )
+-            if lookml_element_from_dashboard_props.get("explore")
+-        }
+-    )
+-
+-
+-def build_deps_for_looker_explore(
+-    dagster_looker_translator: "DagsterLookerTranslator",
+-    lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]],
+-) -> Sequence[AssetKey]:
+-    lookml_explore_path, _, lookml_explore_props = lookml_structure
+-
+-    # https://cloud.google.com/looker/docs/reference/param-explore-from
+-    explore_base_view = [{"name": lookml_explore_props.get("from") or lookml_explore_props["name"]}]
+-
+-    # https://cloud.google.com/looker/docs/reference/param-explore-join
+-    explore_join_views: Sequence[Mapping[str, Any]] = lookml_explore_props.get("joins", [])
+-
+-    return list(
+-        {
+-            dagster_looker_translator.get_asset_key(
+-                lookml_structure=(
+-                    lookml_explore_path,
+-                    "view",
+-                    lookml_view_from_explore_props,
+-                )
+-            )
+-            for lookml_view_from_explore_props in itertools.chain(
+-                explore_base_view, explore_join_views
+-            )
+-        }
+-    )
+-
+-
+-def build_deps_for_looker_view(
+-    dagster_looker_translator: "DagsterLookerTranslator",
+-    lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]],
+-) -> Sequence[AssetKey]:
+-    lookml_view_path, _, lookml_view_props = lookml_structure
+-    sql_dialect = "bigquery"
+-
+-    # https://cloud.google.com/looker/docs/derived-tables
+-    derived_table_sql: Optional[str] = lookml_view_props.get("derived_table", {}).get("sql")
+-    if not derived_table_sql:
+-        # https://cloud.google.com/looker/docs/reference/param-view-sql-table-name
+-        sql_table_name = lookml_view_props.get("sql_table_name") or lookml_view_props["name"]
+-        sqlglot_table = to_table(sql_table_name.replace("`", ""), dialect=sql_dialect)
+-
+-        return [
+-            dagster_looker_translator.get_asset_key(
+-                lookml_structure=(
+-                    lookml_view_path,
+-                    "table",
+-                    {"table": sqlglot_table, "from_structure": lookml_view_props},
+-                )
+-            )
+-        ]
+-
+-    # We need to handle the Looker substitution operator ($) properly since the lkml
+-    # compatible SQL may not be parsable yet by sqlglot.
+-    #
+-    # https://cloud.google.com/looker/docs/sql-and-referring-to-lookml#substitution_operator_
+-    upstream_view_pattern = re.compile(r"\${(.*?)\.SQL_TABLE_NAME\}")
+-    if upstream_looker_views_from_substitution := upstream_view_pattern.findall(derived_table_sql):
+-        return [
+-            dagster_looker_translator.get_asset_key(
+-                lookml_structure=(
+-                    lookml_view_path,
+-                    "view",
+-                    {"name": upstream_looker_view_name},
+-                )
+-            )
+-            for upstream_looker_view_name in set(upstream_looker_views_from_substitution)
+-        ]
+-
+-    upstream_sqlglot_tables: Sequence[exp.Table] = []
+-    try:
+-        optimized_derived_table_ast = optimize(
+-            parse_one(sql=derived_table_sql, dialect=sql_dialect),
+-            dialect=sql_dialect,
+-            validate_qualify_columns=False,
+-        )
+-        root_scope = build_scope(optimized_derived_table_ast)
+-
+-        upstream_sqlglot_tables = [
+-            source
+-            for scope in cast(Iterator[Scope], root_scope.traverse() if root_scope else [])
+-            for (_, source) in scope.selected_sources.values()
+-            if isinstance(source, exp.Table)
+-        ]
+-    except Exception as e:
+-        logger.warn(
+-            f"Failed to optimize derived table SQL for view `{lookml_view_props['name']}`"
+-            f" in file `{lookml_view_path.name}`."
+-            " The upstream dependencies for the view will be omitted.\n\n"
+-            f"Exception: {e}"
+-        )
+-
+-    return list(
+-        {
+-            dagster_looker_translator.get_asset_key(
+-                lookml_structure=(
+-                    lookml_view_path,
+-                    "table",
+-                    {"table": sqlglot_table, "from_structure": lookml_view_props},
+-                )
+-            )
+-            for sqlglot_table in upstream_sqlglot_tables
+-        }
+-    )
+-
+-
+-@experimental
+-class DagsterLookerTranslator:
+-    """Holds a set of methods that derive Dagster asset definition metadata given a representation
+-    of a LookML structure (dashboards, explores, views).
+-
+-    This class is exposed so that methods can be overriden to customize how Dagster asset metadata
+-    is derived.
+-    """
+-
+-    @public
+-    def get_asset_key(
+-        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-    ) -> AssetKey:
+-        """A method that takes in a LookML structure (dashboards, explores, views) and
+-        returns the Dagster asset key that represents the structure.
+-
+-        The LookML structure is parsed using ``lkml``. You can learn more about this here:
+-        https://lkml.readthedocs.io/en/latest/simple.html.
+-
+-        You can learn more about LookML dashboards and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
+-
+-        You can learn more about LookML explores and views and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
+-
+-        This method can be overriden to provide a custom asset key for a LookML structure.
+-
+-        Args:
+-            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
+-                defining a LookML structure, the LookML structure type, and a dictionary
+-                representing a LookML structure.
+-
+-        Returns:
+-            AssetKey: The Dagster asset key that represents the LookML structure.
+-        """
+-        lookml_structure_path, lookml_structure_type, lookml_structure_props = lookml_structure
+-
+-        if lookml_structure_type == "dashboard":
+-            return AssetKey(["dashboard", lookml_structure_props["dashboard"]])
+-
+-        if lookml_structure_type == "view":
+-            return AssetKey(["view", lookml_structure_props["name"]])
+-
+-        if lookml_structure_type == "table":
+-            sqlglot_table = lookml_structure_props["table"]
+-
+-            return AssetKey([part.name.replace("*", "_star") for part in sqlglot_table.parts])
+-
+-        if lookml_structure_type == "explore":
+-            explore_name = lookml_structure_props.get("explore") or lookml_structure_props.get(
+-                "name"
+-            )
+-
+-            if not explore_name:
+-                raise ValueError(
+-                    f"Could not find `name` or `explore` property in LookML structure type `{lookml_structure_type}`"
+-                    f" at path `{lookml_structure_path}` with properties {lookml_structure_props}"
+-                )
+-
+-            return AssetKey(["explore", explore_name])
+-
+-        raise ValueError(
+-            f"Unsupported LookML structure type `{lookml_structure_type}` at path `{lookml_structure_path}`"
+-        )
+-
+-    @public
+-    def get_deps(
+-        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-    ) -> Sequence[AssetKey]:
+-        """A method that takes in a LookML structure (dashboards, explores, views) and
+-        returns the Dagster dependencies of that the structure.
+-
+-        The LookML structure is parsed using ``lkml``. You can learn more about this here:
+-        https://lkml.readthedocs.io/en/latest/simple.html.
+-
+-        You can learn more about LookML dashboards and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
+-
+-        You can learn more about LookML explores and views and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
+-
+-        This method can be overriden to provide custom dependencies for a LookML structure.
+-
+-        Args:
+-            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
+-                defining a LookML structure, the LookML structure type, and a dictionary
+-                representing a LookML structure.
+-
+-        Returns:
+-            AssetKey: The Dagster dependencies for the LookML structure.
+-        """
+-        lookml_structure_path, lookml_structure_type, _ = lookml_structure
+-
+-        if lookml_structure_type == "dashboard":
+-            return build_deps_for_looker_dashboard(
+-                dagster_looker_translator=self, lookml_structure=lookml_structure
+-            )
+-
+-        if lookml_structure_type == "explore":
+-            return build_deps_for_looker_explore(
+-                dagster_looker_translator=self, lookml_structure=lookml_structure
+-            )
+-
+-        if lookml_structure_type == "view":
+-            return build_deps_for_looker_view(
+-                dagster_looker_translator=self, lookml_structure=lookml_structure
+-            )
+-
+-        raise ValueError(
+-            f"Unsupported LookML structure type `{lookml_structure_type}` at path `{lookml_structure_path}`"
+-        )
+-
+-    @public
+-    def get_description(
+-        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-    ) -> Optional[str]:
+-        """A method that takes in a LookML structure (dashboards, explores, views) and
+-        returns the Dagster description of the structure.
+-
+-        The LookML structure is parsed using ``lkml``. You can learn more about this here:
+-        https://lkml.readthedocs.io/en/latest/simple.html.
+-
+-        You can learn more about LookML dashboards and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
+-
+-        You can learn more about LookML explores and views and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
+-
+-        This method can be overriden to provide a custom description for a LookML structure.
+-
+-        Args:
+-            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
+-                defining a LookML structure, the LookML structure type, and a dictionary
+-                representing a LookML structure.
+-
+-        Returns:
+-            Optional[str]: The Dagster description for the LookML structure.
+-        """
+-        _, _, lookml_structure_props = lookml_structure
+-
+-        return lookml_structure_props.get("description")
+-
+-    @public
+-    def get_metadata(
+-        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-    ) -> Optional[Mapping[str, Any]]:
+-        """A method that takes in a LookML structure (dashboards, explores, views) and
+-        returns the Dagster metadata of the structure.
+-
+-        The LookML structure is parsed using ``lkml``. You can learn more about this here:
+-        https://lkml.readthedocs.io/en/latest/simple.html.
+-
+-        You can learn more about LookML dashboards and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
+-
+-        You can learn more about LookML explores and views and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
+-
+-        This method can be overriden to provide custom metadata for a LookML structure.
+-
+-        Args:
+-            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
+-                defining a LookML structure, the LookML structure type, and a dictionary
+-                representing a LookML structure.
+-
+-        Returns:
+-            Optional[Mapping[str, Any]]: A dictionary representing the Dagster metadata for the
+-                LookML structure.
+-        """
+-        return None
+-
+-    @public
+-    def get_group_name(
+-        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-    ) -> Optional[str]:
+-        """A method that takes in a LookML structure (dashboards, explores, views) and
+-        returns the Dagster group name of the structure.
+-
+-        The LookML structure is parsed using ``lkml``. You can learn more about this here:
+-        https://lkml.readthedocs.io/en/latest/simple.html.
+-
+-        You can learn more about LookML dashboards and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
+-
+-        You can learn more about LookML explores and views and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
+-
+-        This method can be overriden to provide a custom group name for a LookML structure.
+-
+-        Args:
+-            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
+-                defining a LookML structure, the LookML structure type, and a dictionary
+-                representing a LookML structure.
+-
+-        Returns:
+-            Optional[str]: A Dagster group name for the LookML structure.
+-        """
+-        return None
+-
+-    @public
+-    def get_owners(
+-        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-    ) -> Optional[Sequence[str]]:
+-        """A method that takes in a LookML structure (dashboards, explores, views) and
+-        returns the Dagster owners of the structure.
+-
+-        The LookML structure is parsed using ``lkml``. You can learn more about this here:
+-        https://lkml.readthedocs.io/en/latest/simple.html.
+-
+-        You can learn more about LookML dashboards and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
+-
+-        You can learn more about LookML explores and views and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
+-
+-        This method can be overriden to provide custom owners for a LookML structure.
+-
+-        Args:
+-            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
+-                defining a LookML structure, the LookML structure type, and a dictionary
+-                representing a LookML structure.
+-
+-        Returns:
+-            Optional[Sequence[str]]: A sequence of Dagster owners for the LookML structure.
+-        """
+-        return None
+-
+-    @public
+-    def get_tags(
+-        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-    ) -> Optional[Mapping[str, str]]:
+-        """A method that takes in a LookML structure (dashboards, explores, views) and
+-        returns the Dagster tags of the structure.
+-
+-        The LookML structure is parsed using ``lkml``. You can learn more about this here:
+-        https://lkml.readthedocs.io/en/latest/simple.html.
+-
+-        You can learn more about LookML dashboards and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
+-
+-        You can learn more about LookML explores and views and the properties available in this
+-        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
+-
+-        This method can be overriden to provide custom tags for a LookML structure.
+-
+-        Args:
+-            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
+-                defining a LookML structure, the LookML structure type, and a dictionary
+-                representing a LookML structure.
+-
+-        Returns:
+-            Optional[Mapping[str, str]]: A dictionary representing the Dagster tags for the
+-                LookML structure.
+-        """
+-        return None
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/lkml/__init__.py b/python_modules/libraries/dagster-looker/dagster_looker/lkml/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/lkml/asset_specs.py b/python_modules/libraries/dagster-looker/dagster_looker/lkml/asset_specs.py
+new file mode 100644
+index 0000000000..1d51f2cf49
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker/lkml/asset_specs.py
+@@ -0,0 +1,48 @@
++from pathlib import Path
++from typing import Optional, Sequence
++
++from dagster import AssetSpec
++from dagster._annotations import experimental
++
++from dagster_looker.lkml.asset_utils import (
++    build_looker_dashboard_specs,
++    build_looker_explore_specs,
++    build_looker_view_specs,
++)
++from dagster_looker.lkml.dagster_looker_translator import DagsterLookerTranslator
++
++
++@experimental
++def build_looker_asset_specs(
++    *,
++    project_dir: Path,
++    dagster_looker_translator: Optional[DagsterLookerTranslator] = None,
++) -> Sequence[AssetSpec]:
++    """Build a list of asset specs from a set of Looker structures defined in a Looker project.
++
++    Args:
++        project_dir (Path): The path to the Looker project directory.
++        dagster_looker_translator (Optional[DagsterLookerTranslator]): Allows customizing how to
++            map looker structures to asset keys and asset metadata.
++
++    Examples:
++        .. code-block:: python
++
++            from pathlib import Path
++
++            from dagster import external_assets_from_specs
++            from dagster_looker import build_looker_asset_specs
++
++
++            looker_specs = build_looker_asset_specs(project_dir=Path("my_looker_project"))
++            looker_assets = external_assets_from_specs(looker_specs)
++    """
++    dagster_looker_translator = dagster_looker_translator or DagsterLookerTranslator()
++
++    specs = [
++        *build_looker_dashboard_specs(project_dir, dagster_looker_translator),
++        *build_looker_explore_specs(project_dir, dagster_looker_translator),
++        *build_looker_view_specs(project_dir, dagster_looker_translator),
++    ]
++
++    return specs
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/lkml/asset_utils.py b/python_modules/libraries/dagster-looker/dagster_looker/lkml/asset_utils.py
+new file mode 100644
+index 0000000000..34bafa384f
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker/lkml/asset_utils.py
+@@ -0,0 +1,86 @@
++from pathlib import Path
++from typing import List, Sequence
++
++import lkml
++import yaml
++from dagster import AssetSpec
++
++from dagster_looker.lkml.dagster_looker_translator import DagsterLookerTranslator
++
++
++def build_looker_dashboard_specs(
++    project_dir: Path,
++    dagster_looker_translator: DagsterLookerTranslator,
++) -> Sequence[AssetSpec]:
++    looker_dashboard_specs: List[AssetSpec] = []
++
++    # https://cloud.google.com/looker/docs/reference/param-lookml-dashboard
++    for lookml_dashboard_path in project_dir.rglob("*.dashboard.lookml"):
++        for lookml_dashboard_props in yaml.safe_load(lookml_dashboard_path.read_bytes()):
++            lookml_dashboard = (lookml_dashboard_path, "dashboard", lookml_dashboard_props)
++
++            looker_dashboard_specs.append(
++                AssetSpec(
++                    key=dagster_looker_translator.get_asset_key(lookml_dashboard),
++                    deps=dagster_looker_translator.get_deps(lookml_dashboard),
++                    description=dagster_looker_translator.get_description(lookml_dashboard),
++                    metadata=dagster_looker_translator.get_metadata(lookml_dashboard),
++                    group_name=dagster_looker_translator.get_group_name(lookml_dashboard),
++                    owners=dagster_looker_translator.get_owners(lookml_dashboard),
++                    tags=dagster_looker_translator.get_tags(lookml_dashboard),
++                )
++            )
++
++    return looker_dashboard_specs
++
++
++def build_looker_explore_specs(
++    project_dir: Path,
++    dagster_looker_translator: DagsterLookerTranslator,
++) -> Sequence[AssetSpec]:
++    looker_explore_specs: List[AssetSpec] = []
++
++    # https://cloud.google.com/looker/docs/reference/param-explore
++    for lookml_model_path in project_dir.rglob("*.model.lkml"):
++        for lookml_explore_props in lkml.load(lookml_model_path.read_text()).get("explores", []):
++            lookml_explore = (lookml_model_path, "explore", lookml_explore_props)
++
++            looker_explore_specs.append(
++                AssetSpec(
++                    key=dagster_looker_translator.get_asset_key(lookml_explore),
++                    deps=dagster_looker_translator.get_deps(lookml_explore),
++                    description=dagster_looker_translator.get_description(lookml_explore),
++                    metadata=dagster_looker_translator.get_metadata(lookml_explore),
++                    group_name=dagster_looker_translator.get_group_name(lookml_explore),
++                    owners=dagster_looker_translator.get_owners(lookml_explore),
++                    tags=dagster_looker_translator.get_tags(lookml_explore),
++                )
++            )
++
++    return looker_explore_specs
++
++
++def build_looker_view_specs(
++    project_dir: Path,
++    dagster_looker_translator: DagsterLookerTranslator,
++) -> Sequence[AssetSpec]:
++    looker_view_specs: List[AssetSpec] = []
++
++    # https://cloud.google.com/looker/docs/reference/param-view
++    for lookml_view_path in project_dir.rglob("*.view.lkml"):
++        for lookml_view_props in lkml.load(lookml_view_path.read_text()).get("views", []):
++            lookml_view = (lookml_view_path, "view", lookml_view_props)
++
++            looker_view_specs.append(
++                AssetSpec(
++                    key=dagster_looker_translator.get_asset_key(lookml_view),
++                    deps=dagster_looker_translator.get_deps(lookml_view),
++                    description=dagster_looker_translator.get_description(lookml_view),
++                    metadata=dagster_looker_translator.get_metadata(lookml_view),
++                    group_name=dagster_looker_translator.get_group_name(lookml_view),
++                    owners=dagster_looker_translator.get_owners(lookml_view),
++                    tags=dagster_looker_translator.get_tags(lookml_view),
++                )
++            )
++
++    return looker_view_specs
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/lkml/dagster_looker_translator.py b/python_modules/libraries/dagster-looker/dagster_looker/lkml/dagster_looker_translator.py
+new file mode 100644
+index 0000000000..f6dbd4946e
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker/lkml/dagster_looker_translator.py
+@@ -0,0 +1,403 @@
++import itertools
++import logging
++import re
++from pathlib import Path
++from typing import Any, Iterator, Literal, Mapping, Optional, Sequence, Tuple, cast
++
++from dagster import AssetKey
++from dagster._annotations import experimental, public
++from sqlglot import exp, parse_one, to_table
++from sqlglot.optimizer import Scope, build_scope, optimize
++
++LookMLStructureType = Literal["dashboard", "explore", "table", "view"]
++
++logger = logging.getLogger("dagster_looker")
++
++
++def build_deps_for_looker_dashboard(
++    dagster_looker_translator: "DagsterLookerTranslator",
++    lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]],
++) -> Sequence[AssetKey]:
++    lookml_view_path, _, lookml_dashboard_props = lookml_structure
++
++    return list(
++        {
++            dagster_looker_translator.get_asset_key(
++                lookml_structure=(
++                    lookml_view_path,
++                    "explore",
++                    lookml_element_from_dashboard_props,
++                )
++            )
++            for lookml_element_from_dashboard_props in itertools.chain(
++                # https://cloud.google.com/looker/docs/reference/param-lookml-dashboard#elements_2
++                lookml_dashboard_props.get("elements", []),
++                # https://cloud.google.com/looker/docs/reference/param-lookml-dashboard#filters
++                lookml_dashboard_props.get("filters", []),
++            )
++            if lookml_element_from_dashboard_props.get("explore")
++        }
++    )
++
++
++def build_deps_for_looker_explore(
++    dagster_looker_translator: "DagsterLookerTranslator",
++    lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]],
++) -> Sequence[AssetKey]:
++    lookml_explore_path, _, lookml_explore_props = lookml_structure
++
++    # https://cloud.google.com/looker/docs/reference/param-explore-from
++    explore_base_view = [{"name": lookml_explore_props.get("from") or lookml_explore_props["name"]}]
++
++    # https://cloud.google.com/looker/docs/reference/param-explore-join
++    explore_join_views: Sequence[Mapping[str, Any]] = lookml_explore_props.get("joins", [])
++
++    return list(
++        {
++            dagster_looker_translator.get_asset_key(
++                lookml_structure=(
++                    lookml_explore_path,
++                    "view",
++                    lookml_view_from_explore_props,
++                )
++            )
++            for lookml_view_from_explore_props in itertools.chain(
++                explore_base_view, explore_join_views
++            )
++        }
++    )
++
++
++def build_deps_for_looker_view(
++    dagster_looker_translator: "DagsterLookerTranslator",
++    lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]],
++) -> Sequence[AssetKey]:
++    lookml_view_path, _, lookml_view_props = lookml_structure
++    sql_dialect = "bigquery"
++
++    # https://cloud.google.com/looker/docs/derived-tables
++    derived_table_sql: Optional[str] = lookml_view_props.get("derived_table", {}).get("sql")
++    if not derived_table_sql:
++        # https://cloud.google.com/looker/docs/reference/param-view-sql-table-name
++        sql_table_name = lookml_view_props.get("sql_table_name") or lookml_view_props["name"]
++        sqlglot_table = to_table(sql_table_name.replace("`", ""), dialect=sql_dialect)
++
++        return [
++            dagster_looker_translator.get_asset_key(
++                lookml_structure=(
++                    lookml_view_path,
++                    "table",
++                    {"table": sqlglot_table, "from_structure": lookml_view_props},
++                )
++            )
++        ]
++
++    # We need to handle the Looker substitution operator ($) properly since the lkml
++    # compatible SQL may not be parsable yet by sqlglot.
++    #
++    # https://cloud.google.com/looker/docs/sql-and-referring-to-lookml#substitution_operator_
++    upstream_view_pattern = re.compile(r"\${(.*?)\.SQL_TABLE_NAME\}")
++    if upstream_looker_views_from_substitution := upstream_view_pattern.findall(derived_table_sql):
++        return [
++            dagster_looker_translator.get_asset_key(
++                lookml_structure=(
++                    lookml_view_path,
++                    "view",
++                    {"name": upstream_looker_view_name},
++                )
++            )
++            for upstream_looker_view_name in set(upstream_looker_views_from_substitution)
++        ]
++
++    upstream_sqlglot_tables: Sequence[exp.Table] = []
++    try:
++        optimized_derived_table_ast = optimize(
++            parse_one(sql=derived_table_sql, dialect=sql_dialect),
++            dialect=sql_dialect,
++            validate_qualify_columns=False,
++        )
++        root_scope = build_scope(optimized_derived_table_ast)
++
++        upstream_sqlglot_tables = [
++            source
++            for scope in cast(Iterator[Scope], root_scope.traverse() if root_scope else [])
++            for (_, source) in scope.selected_sources.values()
++            if isinstance(source, exp.Table)
++        ]
++    except Exception as e:
++        logger.warn(
++            f"Failed to optimize derived table SQL for view `{lookml_view_props['name']}`"
++            f" in file `{lookml_view_path.name}`."
++            " The upstream dependencies for the view will be omitted.\n\n"
++            f"Exception: {e}"
++        )
++
++    return list(
++        {
++            dagster_looker_translator.get_asset_key(
++                lookml_structure=(
++                    lookml_view_path,
++                    "table",
++                    {"table": sqlglot_table, "from_structure": lookml_view_props},
++                )
++            )
++            for sqlglot_table in upstream_sqlglot_tables
++        }
++    )
++
++
++@experimental
++class DagsterLookerTranslator:
++    """Holds a set of methods that derive Dagster asset definition metadata given a representation
++    of a LookML structure (dashboards, explores, views).
++
++    This class is exposed so that methods can be overriden to customize how Dagster asset metadata
++    is derived.
++    """
++
++    @public
++    def get_asset_key(
++        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++    ) -> AssetKey:
++        """A method that takes in a LookML structure (dashboards, explores, views) and
++        returns the Dagster asset key that represents the structure.
++
++        The LookML structure is parsed using ``lkml``. You can learn more about this here:
++        https://lkml.readthedocs.io/en/latest/simple.html.
++
++        You can learn more about LookML dashboards and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
++
++        You can learn more about LookML explores and views and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
++
++        This method can be overriden to provide a custom asset key for a LookML structure.
++
++        Args:
++            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
++                defining a LookML structure, the LookML structure type, and a dictionary
++                representing a LookML structure.
++
++        Returns:
++            AssetKey: The Dagster asset key that represents the LookML structure.
++        """
++        lookml_structure_path, lookml_structure_type, lookml_structure_props = lookml_structure
++
++        if lookml_structure_type == "dashboard":
++            return AssetKey(["dashboard", lookml_structure_props["dashboard"]])
++
++        if lookml_structure_type == "view":
++            return AssetKey(["view", lookml_structure_props["name"]])
++
++        if lookml_structure_type == "table":
++            sqlglot_table = lookml_structure_props["table"]
++
++            return AssetKey([part.name.replace("*", "_star") for part in sqlglot_table.parts])
++
++        if lookml_structure_type == "explore":
++            explore_name = lookml_structure_props.get("explore") or lookml_structure_props.get(
++                "name"
++            )
++
++            if not explore_name:
++                raise ValueError(
++                    f"Could not find `name` or `explore` property in LookML structure type `{lookml_structure_type}`"
++                    f" at path `{lookml_structure_path}` with properties {lookml_structure_props}"
++                )
++
++            return AssetKey(["explore", explore_name])
++
++        raise ValueError(
++            f"Unsupported LookML structure type `{lookml_structure_type}` at path `{lookml_structure_path}`"
++        )
++
++    @public
++    def get_deps(
++        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++    ) -> Sequence[AssetKey]:
++        """A method that takes in a LookML structure (dashboards, explores, views) and
++        returns the Dagster dependencies of that the structure.
++
++        The LookML structure is parsed using ``lkml``. You can learn more about this here:
++        https://lkml.readthedocs.io/en/latest/simple.html.
++
++        You can learn more about LookML dashboards and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
++
++        You can learn more about LookML explores and views and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
++
++        This method can be overriden to provide custom dependencies for a LookML structure.
++
++        Args:
++            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
++                defining a LookML structure, the LookML structure type, and a dictionary
++                representing a LookML structure.
++
++        Returns:
++            AssetKey: The Dagster dependencies for the LookML structure.
++        """
++        lookml_structure_path, lookml_structure_type, _ = lookml_structure
++
++        if lookml_structure_type == "dashboard":
++            return build_deps_for_looker_dashboard(
++                dagster_looker_translator=self, lookml_structure=lookml_structure
++            )
++
++        if lookml_structure_type == "explore":
++            return build_deps_for_looker_explore(
++                dagster_looker_translator=self, lookml_structure=lookml_structure
++            )
++
++        if lookml_structure_type == "view":
++            return build_deps_for_looker_view(
++                dagster_looker_translator=self, lookml_structure=lookml_structure
++            )
++
++        raise ValueError(
++            f"Unsupported LookML structure type `{lookml_structure_type}` at path `{lookml_structure_path}`"
++        )
++
++    @public
++    def get_description(
++        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++    ) -> Optional[str]:
++        """A method that takes in a LookML structure (dashboards, explores, views) and
++        returns the Dagster description of the structure.
++
++        The LookML structure is parsed using ``lkml``. You can learn more about this here:
++        https://lkml.readthedocs.io/en/latest/simple.html.
++
++        You can learn more about LookML dashboards and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
++
++        You can learn more about LookML explores and views and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
++
++        This method can be overriden to provide a custom description for a LookML structure.
++
++        Args:
++            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
++                defining a LookML structure, the LookML structure type, and a dictionary
++                representing a LookML structure.
++
++        Returns:
++            Optional[str]: The Dagster description for the LookML structure.
++        """
++        _, _, lookml_structure_props = lookml_structure
++
++        return lookml_structure_props.get("description")
++
++    @public
++    def get_metadata(
++        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++    ) -> Optional[Mapping[str, Any]]:
++        """A method that takes in a LookML structure (dashboards, explores, views) and
++        returns the Dagster metadata of the structure.
++
++        The LookML structure is parsed using ``lkml``. You can learn more about this here:
++        https://lkml.readthedocs.io/en/latest/simple.html.
++
++        You can learn more about LookML dashboards and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
++
++        You can learn more about LookML explores and views and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
++
++        This method can be overriden to provide custom metadata for a LookML structure.
++
++        Args:
++            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
++                defining a LookML structure, the LookML structure type, and a dictionary
++                representing a LookML structure.
++
++        Returns:
++            Optional[Mapping[str, Any]]: A dictionary representing the Dagster metadata for the
++                LookML structure.
++        """
++        return None
++
++    @public
++    def get_group_name(
++        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++    ) -> Optional[str]:
++        """A method that takes in a LookML structure (dashboards, explores, views) and
++        returns the Dagster group name of the structure.
++
++        The LookML structure is parsed using ``lkml``. You can learn more about this here:
++        https://lkml.readthedocs.io/en/latest/simple.html.
++
++        You can learn more about LookML dashboards and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
++
++        You can learn more about LookML explores and views and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
++
++        This method can be overriden to provide a custom group name for a LookML structure.
++
++        Args:
++            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
++                defining a LookML structure, the LookML structure type, and a dictionary
++                representing a LookML structure.
++
++        Returns:
++            Optional[str]: A Dagster group name for the LookML structure.
++        """
++        return None
++
++    @public
++    def get_owners(
++        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++    ) -> Optional[Sequence[str]]:
++        """A method that takes in a LookML structure (dashboards, explores, views) and
++        returns the Dagster owners of the structure.
++
++        The LookML structure is parsed using ``lkml``. You can learn more about this here:
++        https://lkml.readthedocs.io/en/latest/simple.html.
++
++        You can learn more about LookML dashboards and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
++
++        You can learn more about LookML explores and views and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
++
++        This method can be overriden to provide custom owners for a LookML structure.
++
++        Args:
++            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
++                defining a LookML structure, the LookML structure type, and a dictionary
++                representing a LookML structure.
++
++        Returns:
++            Optional[Sequence[str]]: A sequence of Dagster owners for the LookML structure.
++        """
++        return None
++
++    @public
++    def get_tags(
++        self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++    ) -> Optional[Mapping[str, str]]:
++        """A method that takes in a LookML structure (dashboards, explores, views) and
++        returns the Dagster tags of the structure.
++
++        The LookML structure is parsed using ``lkml``. You can learn more about this here:
++        https://lkml.readthedocs.io/en/latest/simple.html.
++
++        You can learn more about LookML dashboards and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/param-lookml-dashboard.
++
++        You can learn more about LookML explores and views and the properties available in this
++        dictionary here: https://cloud.google.com/looker/docs/reference/lookml-quick-reference.
++
++        This method can be overriden to provide custom tags for a LookML structure.
++
++        Args:
++            lookml_structure (Tuple[Path, str, Mapping[str, Any]]): A tuple with the path to file
++                defining a LookML structure, the LookML structure type, and a dictionary
++                representing a LookML structure.
++
++        Returns:
++            Optional[Mapping[str, str]]: A dictionary representing the Dagster tags for the
++                LookML structure.
++        """
++        return None
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/resource.py b/python_modules/libraries/dagster-looker/dagster_looker/resource.py
+deleted file mode 100644
+index 401b2eb449..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker/resource.py
++++ /dev/null
+@@ -1,77 +0,0 @@
+-from typing import TYPE_CHECKING, List, Sequence
+-
+-from dagster import ConfigurableResource
+-from dagster._core.definitions.cacheable_assets import CacheableAssetsDefinition
+-from dagster._core.definitions.definitions_class import Definitions
+-from dagster._utils.cached_method import cached_method
+-from dagster._utils.log import get_dagster_logger
+-from looker_sdk import init40
+-from looker_sdk.rtl.api_settings import ApiSettings, SettingsConfig
+-from looker_sdk.sdk.api40.methods import Looker40SDK
+-from pydantic import Field
+-
+-from dagster_looker.cacheable_assets import LookerCacheableAssetsDefinition
+-from dagster_looker.translator import LookerInstanceData
+-
+-if TYPE_CHECKING:
+-    from looker_sdk.sdk.api40.models import LookmlModelExplore
+-
+-logger = get_dagster_logger("dagster-looker")
+-
+-
+-class LookerResource(ConfigurableResource):
+-    """Represents a connection to a Looker instance and provides methods
+-    to interact with the Looker API.
+-    """
+-
+-    base_url: str = Field(
+-        ...,
+-        description="Base URL for the Looker API. For example, https://your.cloud.looker.com.",
+-    )
+-    client_id: str = Field(..., description="Client ID for the Looker API.")
+-    client_secret: str = Field(..., description="Client secret for the Looker API.")
+-
+-    @cached_method
+-    def get_sdk(self) -> Looker40SDK:
+-        class DagsterLookerApiSettings(ApiSettings):
+-            def read_config(_self) -> SettingsConfig:
+-                return {
+-                    **super().read_config(),
+-                    "base_url": self.base_url,
+-                    "client_id": self.client_id,
+-                    "client_secret": self.client_secret,
+-                }
+-
+-        return init40(config_settings=DagsterLookerApiSettings())
+-
+-    def fetch_looker_data(self) -> LookerInstanceData:
+-        sdk = self.get_sdk()
+-
+-        # Get explore names from models
+-        explores_for_model = {
+-            model.name: [explore.name for explore in (model.explores or []) if explore.name]
+-            for model in sdk.all_lookml_models()
+-            if model.name
+-        }
+-
+-        # TODO: Fetch explores in parallel using asyncio
+-        explore_data: List["LookmlModelExplore"] = []
+-        for model_name, explore_names in explores_for_model.items():
+-            for explore_name in explore_names:
+-                try:
+-                    explore_data.append(sdk.lookml_model_explore(model_name, explore_name))
+-                except:
+-                    logger.warning(
+-                        f"Failed to fetch LookML explore '{explore_name}' for model '{model_name}'."
+-                    )
+-
+-        # TODO: Get all the LookML views upstream of the explores
+-        return LookerInstanceData(
+-            explores_by_id={explore.id: explore for explore in explore_data if explore.id}
+-        )
+-
+-    def build_assets(self) -> Sequence[CacheableAssetsDefinition]:
+-        return [LookerCacheableAssetsDefinition(self)]
+-
+-    def build_defs(self) -> Definitions:
+-        return Definitions(assets=self.build_assets())
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker/translator.py b/python_modules/libraries/dagster-looker/dagster_looker/translator.py
+deleted file mode 100644
+index 3ac9ab2912..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker/translator.py
++++ /dev/null
+@@ -1,14 +0,0 @@
+-from typing import Dict
+-
+-from dagster._record import record
+-from looker_sdk.sdk.api40.models import LookmlModelExplore
+-
+-
+-@record
+-class LookerInstanceData:
+-    """A record representing all content in a Looker instance.
+-
+-    Provided as context for the translator so that it can resolve dependencies between structures.
+-    """
+-
+-    explores_by_id: Dict[str, LookmlModelExplore]
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/api/__init__.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/api/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/api/mock_looker_data.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/api/mock_looker_data.py
+new file mode 100644
+index 0000000000..55e9276f27
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker_tests/api/mock_looker_data.py
+@@ -0,0 +1,12 @@
++from looker_sdk.sdk.api40.models import LookmlModel, LookmlModelExplore, LookmlModelNavExplore
++
++mock_lookml_models = [
++    LookmlModel(
++        explores=[
++            LookmlModelNavExplore(name="my_explore"),
++        ],
++        name="my_model",
++    )
++]
++
++mock_lookml_explore = LookmlModelExplore(id="my_model::my_explore")
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/api/test_cacheable_assets.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/api/test_cacheable_assets.py
+new file mode 100644
+index 0000000000..d1a5c54dd7
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker_tests/api/test_cacheable_assets.py
+@@ -0,0 +1,54 @@
++from typing import Iterator
++
++import pytest
++import responses
++from dagster_looker.api.resource import LookerResource
++
++from dagster_looker_tests.api.mock_looker_data import mock_lookml_explore, mock_lookml_models
++
++TEST_BASE_URL = "https://your.cloud.looker.com"
++
++
++@pytest.fixture(name="looker_resource")
++def looker_resource_fixture() -> LookerResource:
++    return LookerResource(
++        base_url=TEST_BASE_URL, client_id="client_id", client_secret="client_secret"
++    )
++
++
++@pytest.fixture(name="looker_instance_data_mocks")
++def looker_instance_data_mocks_fixture(
++    looker_resource: LookerResource,
++) -> Iterator[responses.RequestsMock]:
++    with responses.RequestsMock() as response:
++        # Mock the login request
++        responses.add(method=responses.POST, url=f"{TEST_BASE_URL}/api/4.0/login", json={})
++
++        # Mock the request for all lookml models
++        responses.add(
++            method=responses.GET,
++            url=f"{TEST_BASE_URL}/api/4.0/lookml_models",
++            body=looker_resource.get_sdk().serialize(api_model=mock_lookml_models),  # type: ignore
++        )
++
++        # Mock the request for a single lookml explore
++        responses.add(
++            method=responses.GET,
++            url=f"{TEST_BASE_URL}/api/4.0/lookml_models/my_model/explores/my_explore",
++            body=looker_resource.get_sdk().serialize(api_model=mock_lookml_explore),  # type: ignore
++        )
++
++        yield response
++
++
++@responses.activate
++def test_build_defs(
++    looker_resource: LookerResource, looker_instance_data_mocks: responses.RequestsMock
++) -> None:
++    all_assets = looker_resource.build_defs().get_asset_graph().assets_defs
++
++    assert len(all_assets) == 1
++
++    explore_asset = all_assets[0]
++
++    assert explore_asset.key.path == ["my_model::my_explore"]
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/api/test_resource.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/api/test_resource.py
+new file mode 100644
+index 0000000000..ba2620632e
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker_tests/api/test_resource.py
+@@ -0,0 +1,14 @@
++import responses
++from dagster_looker.api.resource import LookerResource
++
++
++@responses.activate(assert_all_requests_are_fired=True)
++def test_resource_request() -> None:
++    test_base_url = "https://your.cloud.looker.com"
++    resource = LookerResource(
++        base_url=test_base_url, client_id="client_id", client_secret="client_secret"
++    )
++
++    responses.add(method=responses.POST, url=f"{test_base_url}/api/4.0/login", json={})
++
++    resource.get_sdk().login()
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/lkml/__init__.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/lkml/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/lkml/test_asset_specs.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/lkml/test_asset_specs.py
+new file mode 100644
+index 0000000000..244a94390f
+--- /dev/null
++++ b/python_modules/libraries/dagster-looker/dagster_looker_tests/lkml/test_asset_specs.py
+@@ -0,0 +1,407 @@
++from pathlib import Path
++from typing import Any, Mapping, Optional, Sequence, Tuple
++
++import pytest
++from dagster import AssetKey, Definitions
++from dagster_looker.lkml.asset_specs import build_looker_asset_specs
++from dagster_looker.lkml.dagster_looker_translator import (
++    DagsterLookerTranslator,
++    LookMLStructureType,
++)
++
++from dagster_looker_tests.looker_projects import (
++    test_exception_derived_table_path,
++    test_retail_demo_path,
++)
++
++
++def test_build_looker_asset_specs_as_external_assets() -> None:
++    looker_specs = build_looker_asset_specs(project_dir=test_retail_demo_path)
++
++    Definitions.validate_loadable(Definitions(assets=looker_specs))
++
++
++def test_asset_deps() -> None:
++    my_looker_assets = build_looker_asset_specs(project_dir=test_retail_demo_path)
++    asset_deps = {}
++    for spec in my_looker_assets:
++        asset_deps[spec.key] = {dep.asset_key for dep in spec.deps}
++
++    assert asset_deps == {
++        # Dashboards
++        AssetKey(["dashboard", "address_deepdive"]): {
++            AssetKey(["explore", "transactions"]),
++        },
++        AssetKey(["dashboard", "campaign_activation"]): {
++            AssetKey(["explore", "omni_channel_transactions"])
++        },
++        AssetKey(["dashboard", "customer_360"]): {
++            AssetKey(["explore", "omni_channel_events"]),
++            AssetKey(["explore", "omni_channel_transactions"]),
++        },
++        AssetKey(["dashboard", "customer_deep_dive"]): {
++            AssetKey(["explore", "customer_transaction_fact"]),
++            AssetKey(["explore", "omni_channel_transactions"]),
++        },
++        AssetKey(["dashboard", "customer_segment_deepdive"]): {
++            AssetKey(["explore", "transactions"])
++        },
++        AssetKey(["dashboard", "group_overview"]): {
++            AssetKey(["explore", "transactions"]),
++        },
++        AssetKey(["dashboard", "item_affinity_analysis"]): {
++            AssetKey(["explore", "order_purchase_affinity"])
++        },
++        AssetKey(["dashboard", "store_deepdive"]): {
++            AssetKey(["explore", "stock_forecasting_explore_base"]),
++            AssetKey(["explore", "transactions"]),
++        },
++        # Explores
++        AssetKey(["explore", "customer_clustering_prediction"]): {
++            AssetKey(["view", "customer_clustering_prediction"]),
++            AssetKey(["view", "transactions"]),
++        },
++        AssetKey(["explore", "customer_event_fact"]): {AssetKey(["view", "customer_event_fact"])},
++        AssetKey(["explore", "customer_transaction_fact"]): {
++            AssetKey(["view", "customer_event_fact"]),
++            AssetKey(["view", "customer_support_fact"]),
++            AssetKey(["view", "customer_transaction_fact"]),
++        },
++        AssetKey(["explore", "omni_channel_events"]): {
++            AssetKey(["view", "c360"]),
++            AssetKey(["view", "omni_channel_events"]),
++            AssetKey(["view", "omni_channel_transactions"]),
++            AssetKey(["view", "omni_channel_transactions__transaction_details"]),
++            AssetKey(["view", "retail_clv_predict"]),
++        },
++        AssetKey(["explore", "omni_channel_support_calls"]): {
++            AssetKey(["view", "omni_channel_support_calls"]),
++        },
++        AssetKey(["explore", "omni_channel_transactions"]): {
++            AssetKey(["view", "c360"]),
++            AssetKey(["view", "customers"]),
++            AssetKey(["view", "omni_channel_transactions"]),
++            AssetKey(["view", "omni_channel_transactions__transaction_details"]),
++            AssetKey(["view", "retail_clv_predict"]),
++        },
++        AssetKey(["explore", "order_purchase_affinity"]): {
++            AssetKey(["view", "order_items_base"]),
++            AssetKey(["view", "order_purchase_affinity"]),
++            AssetKey(["view", "total_orders"]),
++        },
++        AssetKey(["explore", "stock_forecasting_explore_base"]): {
++            AssetKey(["view", "stock_forecasting_explore_base"]),
++            AssetKey(["view", "stock_forecasting_prediction"]),
++        },
++        AssetKey(["explore", "transactions"]): {
++            AssetKey(["view", "channels"]),
++            AssetKey(["view", "customer_clustering_prediction"]),
++            AssetKey(["view", "customer_facts"]),
++            AssetKey(["view", "customer_transaction_sequence"]),
++            AssetKey(["view", "customers"]),
++            AssetKey(["view", "products"]),
++            AssetKey(["view", "store_weather"]),
++            AssetKey(["view", "stores"]),
++            AssetKey(["view", "transactions"]),
++            AssetKey(["view", "transactions__line_items"]),
++        },
++        # Views
++        AssetKey(["view", "c360"]): {
++            AssetKey(["c360"]),
++        },
++        AssetKey(["view", "category_lookup"]): {
++            AssetKey(["looker-private-demo", "retail", "category_lookup"])
++        },
++        AssetKey(["view", "channels"]): {
++            AssetKey(["looker-private-demo", "retail", "channels"]),
++        },
++        AssetKey(["view", "customer_clustering_input"]): {
++            AssetKey(["customer_clustering_input"]),
++        },
++        AssetKey(["view", "customer_clustering_model"]): {
++            AssetKey(["customer_clustering_model"]),
++        },
++        AssetKey(["view", "customer_clustering_prediction"]): {
++            AssetKey(["view", "customer_clustering_prediction_base"]),
++            AssetKey(["view", "customer_clustering_prediction_centroid_ranks"]),
++        },
++        AssetKey(["view", "customer_clustering_prediction_aggregates"]): {
++            AssetKey(["view", "customer_clustering_prediction_base"])
++        },
++        AssetKey(["view", "customer_clustering_prediction_base"]): {
++            AssetKey(["view", "customer_clustering_input"]),
++            AssetKey(["view", "customer_clustering_model"]),
++        },
++        AssetKey(["view", "customer_clustering_prediction_centroid_ranks"]): {
++            AssetKey(["view", "customer_clustering_prediction_aggregates"])
++        },
++        AssetKey(["view", "customer_event_fact"]): {
++            AssetKey(["customer_event_fact"]),
++        },
++        AssetKey(["view", "customer_facts"]): {
++            AssetKey(["view", "transactions"]),
++        },
++        AssetKey(["view", "customer_support_fact"]): {
++            AssetKey(["customer_support_fact"]),
++        },
++        AssetKey(["view", "customer_transaction_fact"]): {
++            AssetKey(["customer_transaction_fact"]),
++        },
++        AssetKey(["view", "customer_transaction_sequence"]): {
++            AssetKey(["view", "products"]),
++            AssetKey(["view", "transactions"]),
++        },
++        AssetKey(["view", "customers"]): {
++            AssetKey(["looker-private-demo", "retail", "customers"]),
++        },
++        AssetKey(["view", "date_comparison"]): {
++            AssetKey(["date_comparison"]),
++        },
++        AssetKey(["view", "distances"]): {
++            AssetKey(["view", "stores"]),
++        },
++        AssetKey(["view", "events"]): {
++            AssetKey(["looker-private-demo", "retail", "events"]),
++        },
++        AssetKey(["view", "omni_channel_events"]): {
++            AssetKey(["looker-private-demo", "ecomm", "events"])
++        },
++        AssetKey(["view", "omni_channel_support_calls"]): {
++            AssetKey(["looker-private-demo", "call_center", "transcript_with_messages"])
++        },
++        AssetKey(["view", "omni_channel_support_calls__messages"]): {
++            AssetKey(["omni_channel_support_calls__messages"])
++        },
++        AssetKey(["view", "omni_channel_transactions"]): {
++            AssetKey(["looker-private-demo", "ecomm", "inventory_items"]),
++            AssetKey(["looker-private-demo", "ecomm", "order_items"]),
++            AssetKey(["looker-private-demo", "ecomm", "products"]),
++            AssetKey(["looker-private-demo", "ecomm", "users"]),
++            AssetKey(["looker-private-demo", "retail", "channels"]),
++            AssetKey(["looker-private-demo", "retail", "products"]),
++            AssetKey(["looker-private-demo", "retail", "transaction_detail"]),
++            AssetKey(["looker-private-demo", "retail", "us_stores"]),
++        },
++        AssetKey(["view", "omni_channel_transactions__transaction_details"]): {
++            AssetKey(["omni_channel_transactions__transaction_details"])
++        },
++        AssetKey(["view", "order_items"]): {
++            AssetKey(["view", "order_items_base"]),
++        },
++        AssetKey(["view", "order_items_base"]): {
++            AssetKey(["view", "products"]),
++            AssetKey(["view", "stores"]),
++            AssetKey(["view", "transactions"]),
++        },
++        AssetKey(["view", "order_metrics"]): {
++            AssetKey(["view", "order_items"]),
++        },
++        AssetKey(["view", "order_product"]): {
++            AssetKey(["view", "order_items"]),
++            AssetKey(["view", "orders"]),
++        },
++        AssetKey(["view", "order_purchase_affinity"]): {
++            AssetKey(["view", "order_product"]),
++            AssetKey(["view", "orders_by_product_loyal_users"]),
++            AssetKey(["view", "total_order_product"]),
++        },
++        AssetKey(["view", "orders"]): {
++            AssetKey(["view", "order_items"]),
++        },
++        AssetKey(["view", "orders_by_product_loyal_users"]): {
++            AssetKey(["view", "order_items"]),
++            AssetKey(["view", "product_loyal_users"]),
++        },
++        AssetKey(["view", "product_loyal_users"]): {
++            AssetKey(["view", "order_items"]),
++        },
++        AssetKey(["view", "products"]): {
++            AssetKey(["looker-private-demo", "retail", "products"]),
++        },
++        AssetKey(["view", "retail_clv_predict"]): {
++            AssetKey(["retail_ltv", "lpd_retail_clv_predict_tbl"])
++        },
++        AssetKey(["view", "stock_forecasting_category_week_facts_prior_year"]): {
++            AssetKey(["stock_forecasting_category_week_facts_prior_year"])
++        },
++        AssetKey(["view", "stock_forecasting_explore_base"]): {
++            AssetKey(["stock_forecasting_explore_base"])
++        },
++        AssetKey(["view", "stock_forecasting_input"]): {
++            AssetKey(["stock_forecasting_input"]),
++        },
++        AssetKey(["view", "stock_forecasting_prediction"]): {
++            AssetKey(["view", "stock_forecasting_input"]),
++            AssetKey(["view", "stock_forecasting_regression"]),
++        },
++        AssetKey(["view", "stock_forecasting_product_store_week_facts"]): {
++            AssetKey(["stock_forecasting_product_store_week_facts"])
++        },
++        AssetKey(["view", "stock_forecasting_product_store_week_facts_prior_year"]): {
++            AssetKey(["stock_forecasting_product_store_week_facts_prior_year"])
++        },
++        AssetKey(["view", "stock_forecasting_regression"]): {
++            AssetKey(["stock_forecasting_regression"])
++        },
++        AssetKey(["view", "stock_forecasting_store_week_facts_prior_year"]): {
++            AssetKey(["stock_forecasting_store_week_facts_prior_year"])
++        },
++        AssetKey(["view", "store_weather"]): {
++            AssetKey(["view", "distances"]),
++            AssetKey(["view", "weather_pivoted"]),
++        },
++        AssetKey(["view", "stores"]): {
++            AssetKey(["view", "transactions"]),
++        },
++        AssetKey(["view", "total_order_product"]): {
++            AssetKey(["view", "order_items"]),
++            AssetKey(["view", "order_metrics"]),
++            AssetKey(["view", "orders"]),
++        },
++        AssetKey(["view", "total_orders"]): {
++            AssetKey(["view", "orders"]),
++        },
++        AssetKey(["view", "transaction_detail"]): {
++            AssetKey(["transaction_detail"]),
++        },
++        AssetKey(["view", "transactions"]): {
++            AssetKey(["looker-private-demo", "retail", "transaction_detail"])
++        },
++        AssetKey(["view", "transactions__line_items"]): {
++            AssetKey(["transactions__line_items"]),
++        },
++        AssetKey(["view", "weather_pivoted"]): {
++            AssetKey(["view", "weather_raw"]),
++        },
++        AssetKey(["view", "weather_raw"]): {
++            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2016"]),
++            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2017"]),
++            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2018"]),
++            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2019"]),
++            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_202_star"]),
++        },
++    }
++
++
++def test_asset_deps_exception_derived_table(caplog: pytest.LogCaptureFixture) -> None:
++    [spec] = build_looker_asset_specs(project_dir=test_exception_derived_table_path)
++
++    assert spec.key == AssetKey(["view", "exception_derived_table"])
++    assert not spec.deps
++    assert (
++        "Failed to optimize derived table SQL for view `exception_derived_table`"
++        " in file `exception_derived_table.view.lkml`."
++        " The upstream dependencies for the view will be omitted."
++    ) in caplog.text
++
++
++def test_with_asset_key_replacements() -> None:
++    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
++        def get_asset_key(
++            self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
++        ) -> AssetKey:
++            return super().get_asset_key(lookml_structure).with_prefix("prefix")
++
++    my_looker_assets = build_looker_asset_specs(
++        project_dir=test_retail_demo_path,
++        dagster_looker_translator=CustomDagsterLookerTranslator(),
++    )
++
++    for spec in my_looker_assets:
++        assert spec.deps
++        assert spec.key.has_prefix(["prefix"])
++        assert all(dep.asset_key.has_prefix(["prefix"]) for dep in spec.deps)
++
++
++def test_with_deps_replacements() -> None:
++    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
++        def get_deps(self, _) -> Sequence[AssetKey]:
++            return []
++
++    my_looker_assets = build_looker_asset_specs(
++        project_dir=test_retail_demo_path,
++        dagster_looker_translator=CustomDagsterLookerTranslator(),
++    )
++
++    for spec in my_looker_assets:
++        assert not spec.deps
++
++
++def test_with_description_replacements() -> None:
++    expected_description = "customized description"
++
++    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
++        def get_description(self, _) -> Optional[str]:
++            return expected_description
++
++    my_looker_assets = build_looker_asset_specs(
++        project_dir=test_retail_demo_path,
++        dagster_looker_translator=CustomDagsterLookerTranslator(),
++    )
++
++    for spec in my_looker_assets:
++        assert spec.description == expected_description
++
++
++def test_with_metadata_replacements() -> None:
++    expected_metadata = {"customized": "metadata"}
++
++    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
++        def get_metadata(self, _) -> Optional[Mapping[str, Any]]:
++            return expected_metadata
++
++    my_looker_assets = build_looker_asset_specs(
++        project_dir=test_retail_demo_path,
++        dagster_looker_translator=CustomDagsterLookerTranslator(),
++    )
++
++    for spec in my_looker_assets:
++        assert spec.metadata == expected_metadata
++
++
++def test_with_group_replacements() -> None:
++    expected_group = "customized_group"
++
++    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
++        def get_group_name(self, _) -> Optional[str]:
++            return expected_group
++
++    my_looker_assets = build_looker_asset_specs(
++        project_dir=test_retail_demo_path,
++        dagster_looker_translator=CustomDagsterLookerTranslator(),
++    )
++
++    for spec in my_looker_assets:
++        assert spec.group_name == expected_group
++
++
++def test_with_owner_replacements() -> None:
++    expected_owners = ["custom@custom.com"]
++
++    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
++        def get_owners(self, _) -> Optional[Sequence[str]]:
++            return expected_owners
++
++    my_looker_assets = build_looker_asset_specs(
++        project_dir=test_retail_demo_path,
++        dagster_looker_translator=CustomDagsterLookerTranslator(),
++    )
++
++    for spec in my_looker_assets:
++        assert spec.owners == expected_owners
++
++
++def test_with_tag_replacements() -> None:
++    expected_tags = {"customized": "tag"}
++
++    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
++        def get_tags(self, _) -> Optional[Mapping[str, str]]:
++            return expected_tags
++
++    my_looker_assets = build_looker_asset_specs(
++        project_dir=test_retail_demo_path,
++        dagster_looker_translator=CustomDagsterLookerTranslator(),
++    )
++
++    for spec in my_looker_assets:
++        assert spec.tags == expected_tags
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/mock_looker_data.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/mock_looker_data.py
+deleted file mode 100644
+index 55e9276f27..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker_tests/mock_looker_data.py
++++ /dev/null
+@@ -1,12 +0,0 @@
+-from looker_sdk.sdk.api40.models import LookmlModel, LookmlModelExplore, LookmlModelNavExplore
+-
+-mock_lookml_models = [
+-    LookmlModel(
+-        explores=[
+-            LookmlModelNavExplore(name="my_explore"),
+-        ],
+-        name="my_model",
+-    )
+-]
+-
+-mock_lookml_explore = LookmlModelExplore(id="my_model::my_explore")
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/test_asset_specs.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/test_asset_specs.py
+deleted file mode 100644
+index a615809c30..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker_tests/test_asset_specs.py
++++ /dev/null
+@@ -1,404 +0,0 @@
+-from pathlib import Path
+-from typing import Any, Mapping, Optional, Sequence, Tuple
+-
+-import pytest
+-from dagster import AssetKey, Definitions
+-from dagster_looker.asset_specs import build_looker_asset_specs
+-from dagster_looker.dagster_looker_translator import DagsterLookerTranslator, LookMLStructureType
+-
+-from dagster_looker_tests.looker_projects import (
+-    test_exception_derived_table_path,
+-    test_retail_demo_path,
+-)
+-
+-
+-def test_build_looker_asset_specs_as_external_assets() -> None:
+-    looker_specs = build_looker_asset_specs(project_dir=test_retail_demo_path)
+-
+-    Definitions.validate_loadable(Definitions(assets=looker_specs))
+-
+-
+-def test_asset_deps() -> None:
+-    my_looker_assets = build_looker_asset_specs(project_dir=test_retail_demo_path)
+-    asset_deps = {}
+-    for spec in my_looker_assets:
+-        asset_deps[spec.key] = {dep.asset_key for dep in spec.deps}
+-
+-    assert asset_deps == {
+-        # Dashboards
+-        AssetKey(["dashboard", "address_deepdive"]): {
+-            AssetKey(["explore", "transactions"]),
+-        },
+-        AssetKey(["dashboard", "campaign_activation"]): {
+-            AssetKey(["explore", "omni_channel_transactions"])
+-        },
+-        AssetKey(["dashboard", "customer_360"]): {
+-            AssetKey(["explore", "omni_channel_events"]),
+-            AssetKey(["explore", "omni_channel_transactions"]),
+-        },
+-        AssetKey(["dashboard", "customer_deep_dive"]): {
+-            AssetKey(["explore", "customer_transaction_fact"]),
+-            AssetKey(["explore", "omni_channel_transactions"]),
+-        },
+-        AssetKey(["dashboard", "customer_segment_deepdive"]): {
+-            AssetKey(["explore", "transactions"])
+-        },
+-        AssetKey(["dashboard", "group_overview"]): {
+-            AssetKey(["explore", "transactions"]),
+-        },
+-        AssetKey(["dashboard", "item_affinity_analysis"]): {
+-            AssetKey(["explore", "order_purchase_affinity"])
+-        },
+-        AssetKey(["dashboard", "store_deepdive"]): {
+-            AssetKey(["explore", "stock_forecasting_explore_base"]),
+-            AssetKey(["explore", "transactions"]),
+-        },
+-        # Explores
+-        AssetKey(["explore", "customer_clustering_prediction"]): {
+-            AssetKey(["view", "customer_clustering_prediction"]),
+-            AssetKey(["view", "transactions"]),
+-        },
+-        AssetKey(["explore", "customer_event_fact"]): {AssetKey(["view", "customer_event_fact"])},
+-        AssetKey(["explore", "customer_transaction_fact"]): {
+-            AssetKey(["view", "customer_event_fact"]),
+-            AssetKey(["view", "customer_support_fact"]),
+-            AssetKey(["view", "customer_transaction_fact"]),
+-        },
+-        AssetKey(["explore", "omni_channel_events"]): {
+-            AssetKey(["view", "c360"]),
+-            AssetKey(["view", "omni_channel_events"]),
+-            AssetKey(["view", "omni_channel_transactions"]),
+-            AssetKey(["view", "omni_channel_transactions__transaction_details"]),
+-            AssetKey(["view", "retail_clv_predict"]),
+-        },
+-        AssetKey(["explore", "omni_channel_support_calls"]): {
+-            AssetKey(["view", "omni_channel_support_calls"]),
+-        },
+-        AssetKey(["explore", "omni_channel_transactions"]): {
+-            AssetKey(["view", "c360"]),
+-            AssetKey(["view", "customers"]),
+-            AssetKey(["view", "omni_channel_transactions"]),
+-            AssetKey(["view", "omni_channel_transactions__transaction_details"]),
+-            AssetKey(["view", "retail_clv_predict"]),
+-        },
+-        AssetKey(["explore", "order_purchase_affinity"]): {
+-            AssetKey(["view", "order_items_base"]),
+-            AssetKey(["view", "order_purchase_affinity"]),
+-            AssetKey(["view", "total_orders"]),
+-        },
+-        AssetKey(["explore", "stock_forecasting_explore_base"]): {
+-            AssetKey(["view", "stock_forecasting_explore_base"]),
+-            AssetKey(["view", "stock_forecasting_prediction"]),
+-        },
+-        AssetKey(["explore", "transactions"]): {
+-            AssetKey(["view", "channels"]),
+-            AssetKey(["view", "customer_clustering_prediction"]),
+-            AssetKey(["view", "customer_facts"]),
+-            AssetKey(["view", "customer_transaction_sequence"]),
+-            AssetKey(["view", "customers"]),
+-            AssetKey(["view", "products"]),
+-            AssetKey(["view", "store_weather"]),
+-            AssetKey(["view", "stores"]),
+-            AssetKey(["view", "transactions"]),
+-            AssetKey(["view", "transactions__line_items"]),
+-        },
+-        # Views
+-        AssetKey(["view", "c360"]): {
+-            AssetKey(["c360"]),
+-        },
+-        AssetKey(["view", "category_lookup"]): {
+-            AssetKey(["looker-private-demo", "retail", "category_lookup"])
+-        },
+-        AssetKey(["view", "channels"]): {
+-            AssetKey(["looker-private-demo", "retail", "channels"]),
+-        },
+-        AssetKey(["view", "customer_clustering_input"]): {
+-            AssetKey(["customer_clustering_input"]),
+-        },
+-        AssetKey(["view", "customer_clustering_model"]): {
+-            AssetKey(["customer_clustering_model"]),
+-        },
+-        AssetKey(["view", "customer_clustering_prediction"]): {
+-            AssetKey(["view", "customer_clustering_prediction_base"]),
+-            AssetKey(["view", "customer_clustering_prediction_centroid_ranks"]),
+-        },
+-        AssetKey(["view", "customer_clustering_prediction_aggregates"]): {
+-            AssetKey(["view", "customer_clustering_prediction_base"])
+-        },
+-        AssetKey(["view", "customer_clustering_prediction_base"]): {
+-            AssetKey(["view", "customer_clustering_input"]),
+-            AssetKey(["view", "customer_clustering_model"]),
+-        },
+-        AssetKey(["view", "customer_clustering_prediction_centroid_ranks"]): {
+-            AssetKey(["view", "customer_clustering_prediction_aggregates"])
+-        },
+-        AssetKey(["view", "customer_event_fact"]): {
+-            AssetKey(["customer_event_fact"]),
+-        },
+-        AssetKey(["view", "customer_facts"]): {
+-            AssetKey(["view", "transactions"]),
+-        },
+-        AssetKey(["view", "customer_support_fact"]): {
+-            AssetKey(["customer_support_fact"]),
+-        },
+-        AssetKey(["view", "customer_transaction_fact"]): {
+-            AssetKey(["customer_transaction_fact"]),
+-        },
+-        AssetKey(["view", "customer_transaction_sequence"]): {
+-            AssetKey(["view", "products"]),
+-            AssetKey(["view", "transactions"]),
+-        },
+-        AssetKey(["view", "customers"]): {
+-            AssetKey(["looker-private-demo", "retail", "customers"]),
+-        },
+-        AssetKey(["view", "date_comparison"]): {
+-            AssetKey(["date_comparison"]),
+-        },
+-        AssetKey(["view", "distances"]): {
+-            AssetKey(["view", "stores"]),
+-        },
+-        AssetKey(["view", "events"]): {
+-            AssetKey(["looker-private-demo", "retail", "events"]),
+-        },
+-        AssetKey(["view", "omni_channel_events"]): {
+-            AssetKey(["looker-private-demo", "ecomm", "events"])
+-        },
+-        AssetKey(["view", "omni_channel_support_calls"]): {
+-            AssetKey(["looker-private-demo", "call_center", "transcript_with_messages"])
+-        },
+-        AssetKey(["view", "omni_channel_support_calls__messages"]): {
+-            AssetKey(["omni_channel_support_calls__messages"])
+-        },
+-        AssetKey(["view", "omni_channel_transactions"]): {
+-            AssetKey(["looker-private-demo", "ecomm", "inventory_items"]),
+-            AssetKey(["looker-private-demo", "ecomm", "order_items"]),
+-            AssetKey(["looker-private-demo", "ecomm", "products"]),
+-            AssetKey(["looker-private-demo", "ecomm", "users"]),
+-            AssetKey(["looker-private-demo", "retail", "channels"]),
+-            AssetKey(["looker-private-demo", "retail", "products"]),
+-            AssetKey(["looker-private-demo", "retail", "transaction_detail"]),
+-            AssetKey(["looker-private-demo", "retail", "us_stores"]),
+-        },
+-        AssetKey(["view", "omni_channel_transactions__transaction_details"]): {
+-            AssetKey(["omni_channel_transactions__transaction_details"])
+-        },
+-        AssetKey(["view", "order_items"]): {
+-            AssetKey(["view", "order_items_base"]),
+-        },
+-        AssetKey(["view", "order_items_base"]): {
+-            AssetKey(["view", "products"]),
+-            AssetKey(["view", "stores"]),
+-            AssetKey(["view", "transactions"]),
+-        },
+-        AssetKey(["view", "order_metrics"]): {
+-            AssetKey(["view", "order_items"]),
+-        },
+-        AssetKey(["view", "order_product"]): {
+-            AssetKey(["view", "order_items"]),
+-            AssetKey(["view", "orders"]),
+-        },
+-        AssetKey(["view", "order_purchase_affinity"]): {
+-            AssetKey(["view", "order_product"]),
+-            AssetKey(["view", "orders_by_product_loyal_users"]),
+-            AssetKey(["view", "total_order_product"]),
+-        },
+-        AssetKey(["view", "orders"]): {
+-            AssetKey(["view", "order_items"]),
+-        },
+-        AssetKey(["view", "orders_by_product_loyal_users"]): {
+-            AssetKey(["view", "order_items"]),
+-            AssetKey(["view", "product_loyal_users"]),
+-        },
+-        AssetKey(["view", "product_loyal_users"]): {
+-            AssetKey(["view", "order_items"]),
+-        },
+-        AssetKey(["view", "products"]): {
+-            AssetKey(["looker-private-demo", "retail", "products"]),
+-        },
+-        AssetKey(["view", "retail_clv_predict"]): {
+-            AssetKey(["retail_ltv", "lpd_retail_clv_predict_tbl"])
+-        },
+-        AssetKey(["view", "stock_forecasting_category_week_facts_prior_year"]): {
+-            AssetKey(["stock_forecasting_category_week_facts_prior_year"])
+-        },
+-        AssetKey(["view", "stock_forecasting_explore_base"]): {
+-            AssetKey(["stock_forecasting_explore_base"])
+-        },
+-        AssetKey(["view", "stock_forecasting_input"]): {
+-            AssetKey(["stock_forecasting_input"]),
+-        },
+-        AssetKey(["view", "stock_forecasting_prediction"]): {
+-            AssetKey(["view", "stock_forecasting_input"]),
+-            AssetKey(["view", "stock_forecasting_regression"]),
+-        },
+-        AssetKey(["view", "stock_forecasting_product_store_week_facts"]): {
+-            AssetKey(["stock_forecasting_product_store_week_facts"])
+-        },
+-        AssetKey(["view", "stock_forecasting_product_store_week_facts_prior_year"]): {
+-            AssetKey(["stock_forecasting_product_store_week_facts_prior_year"])
+-        },
+-        AssetKey(["view", "stock_forecasting_regression"]): {
+-            AssetKey(["stock_forecasting_regression"])
+-        },
+-        AssetKey(["view", "stock_forecasting_store_week_facts_prior_year"]): {
+-            AssetKey(["stock_forecasting_store_week_facts_prior_year"])
+-        },
+-        AssetKey(["view", "store_weather"]): {
+-            AssetKey(["view", "distances"]),
+-            AssetKey(["view", "weather_pivoted"]),
+-        },
+-        AssetKey(["view", "stores"]): {
+-            AssetKey(["view", "transactions"]),
+-        },
+-        AssetKey(["view", "total_order_product"]): {
+-            AssetKey(["view", "order_items"]),
+-            AssetKey(["view", "order_metrics"]),
+-            AssetKey(["view", "orders"]),
+-        },
+-        AssetKey(["view", "total_orders"]): {
+-            AssetKey(["view", "orders"]),
+-        },
+-        AssetKey(["view", "transaction_detail"]): {
+-            AssetKey(["transaction_detail"]),
+-        },
+-        AssetKey(["view", "transactions"]): {
+-            AssetKey(["looker-private-demo", "retail", "transaction_detail"])
+-        },
+-        AssetKey(["view", "transactions__line_items"]): {
+-            AssetKey(["transactions__line_items"]),
+-        },
+-        AssetKey(["view", "weather_pivoted"]): {
+-            AssetKey(["view", "weather_raw"]),
+-        },
+-        AssetKey(["view", "weather_raw"]): {
+-            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2016"]),
+-            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2017"]),
+-            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2018"]),
+-            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_2019"]),
+-            AssetKey(["bigquery-public-data", "ghcn_d", "ghcnd_202_star"]),
+-        },
+-    }
+-
+-
+-def test_asset_deps_exception_derived_table(caplog: pytest.LogCaptureFixture) -> None:
+-    [spec] = build_looker_asset_specs(project_dir=test_exception_derived_table_path)
+-
+-    assert spec.key == AssetKey(["view", "exception_derived_table"])
+-    assert not spec.deps
+-    assert (
+-        "Failed to optimize derived table SQL for view `exception_derived_table`"
+-        " in file `exception_derived_table.view.lkml`."
+-        " The upstream dependencies for the view will be omitted."
+-    ) in caplog.text
+-
+-
+-def test_with_asset_key_replacements() -> None:
+-    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
+-        def get_asset_key(
+-            self, lookml_structure: Tuple[Path, LookMLStructureType, Mapping[str, Any]]
+-        ) -> AssetKey:
+-            return super().get_asset_key(lookml_structure).with_prefix("prefix")
+-
+-    my_looker_assets = build_looker_asset_specs(
+-        project_dir=test_retail_demo_path,
+-        dagster_looker_translator=CustomDagsterLookerTranslator(),
+-    )
+-
+-    for spec in my_looker_assets:
+-        assert spec.deps
+-        assert spec.key.has_prefix(["prefix"])
+-        assert all(dep.asset_key.has_prefix(["prefix"]) for dep in spec.deps)
+-
+-
+-def test_with_deps_replacements() -> None:
+-    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
+-        def get_deps(self, _) -> Sequence[AssetKey]:
+-            return []
+-
+-    my_looker_assets = build_looker_asset_specs(
+-        project_dir=test_retail_demo_path,
+-        dagster_looker_translator=CustomDagsterLookerTranslator(),
+-    )
+-
+-    for spec in my_looker_assets:
+-        assert not spec.deps
+-
+-
+-def test_with_description_replacements() -> None:
+-    expected_description = "customized description"
+-
+-    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
+-        def get_description(self, _) -> Optional[str]:
+-            return expected_description
+-
+-    my_looker_assets = build_looker_asset_specs(
+-        project_dir=test_retail_demo_path,
+-        dagster_looker_translator=CustomDagsterLookerTranslator(),
+-    )
+-
+-    for spec in my_looker_assets:
+-        assert spec.description == expected_description
+-
+-
+-def test_with_metadata_replacements() -> None:
+-    expected_metadata = {"customized": "metadata"}
+-
+-    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
+-        def get_metadata(self, _) -> Optional[Mapping[str, Any]]:
+-            return expected_metadata
+-
+-    my_looker_assets = build_looker_asset_specs(
+-        project_dir=test_retail_demo_path,
+-        dagster_looker_translator=CustomDagsterLookerTranslator(),
+-    )
+-
+-    for spec in my_looker_assets:
+-        assert spec.metadata == expected_metadata
+-
+-
+-def test_with_group_replacements() -> None:
+-    expected_group = "customized_group"
+-
+-    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
+-        def get_group_name(self, _) -> Optional[str]:
+-            return expected_group
+-
+-    my_looker_assets = build_looker_asset_specs(
+-        project_dir=test_retail_demo_path,
+-        dagster_looker_translator=CustomDagsterLookerTranslator(),
+-    )
+-
+-    for spec in my_looker_assets:
+-        assert spec.group_name == expected_group
+-
+-
+-def test_with_owner_replacements() -> None:
+-    expected_owners = ["custom@custom.com"]
+-
+-    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
+-        def get_owners(self, _) -> Optional[Sequence[str]]:
+-            return expected_owners
+-
+-    my_looker_assets = build_looker_asset_specs(
+-        project_dir=test_retail_demo_path,
+-        dagster_looker_translator=CustomDagsterLookerTranslator(),
+-    )
+-
+-    for spec in my_looker_assets:
+-        assert spec.owners == expected_owners
+-
+-
+-def test_with_tag_replacements() -> None:
+-    expected_tags = {"customized": "tag"}
+-
+-    class CustomDagsterLookerTranslator(DagsterLookerTranslator):
+-        def get_tags(self, _) -> Optional[Mapping[str, str]]:
+-            return expected_tags
+-
+-    my_looker_assets = build_looker_asset_specs(
+-        project_dir=test_retail_demo_path,
+-        dagster_looker_translator=CustomDagsterLookerTranslator(),
+-    )
+-
+-    for spec in my_looker_assets:
+-        assert spec.tags == expected_tags
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/test_cacheable_assets.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/test_cacheable_assets.py
+deleted file mode 100644
+index f8289cb4e7..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker_tests/test_cacheable_assets.py
++++ /dev/null
+@@ -1,54 +0,0 @@
+-from typing import Iterator
+-
+-import pytest
+-import responses
+-from dagster_looker.resource import LookerResource
+-
+-from dagster_looker_tests.mock_looker_data import mock_lookml_explore, mock_lookml_models
+-
+-TEST_BASE_URL = "https://your.cloud.looker.com"
+-
+-
+-@pytest.fixture(name="looker_resource")
+-def looker_resource_fixture() -> LookerResource:
+-    return LookerResource(
+-        base_url=TEST_BASE_URL, client_id="client_id", client_secret="client_secret"
+-    )
+-
+-
+-@pytest.fixture(name="looker_instance_data_mocks")
+-def looker_instance_data_mocks_fixture(
+-    looker_resource: LookerResource,
+-) -> Iterator[responses.RequestsMock]:
+-    with responses.RequestsMock() as response:
+-        # Mock the login request
+-        responses.add(method=responses.POST, url=f"{TEST_BASE_URL}/api/4.0/login", json={})
+-
+-        # Mock the request for all lookml models
+-        responses.add(
+-            method=responses.GET,
+-            url=f"{TEST_BASE_URL}/api/4.0/lookml_models",
+-            body=looker_resource.get_sdk().serialize(api_model=mock_lookml_models),  # type: ignore
+-        )
+-
+-        # Mock the request for a single lookml explore
+-        responses.add(
+-            method=responses.GET,
+-            url=f"{TEST_BASE_URL}/api/4.0/lookml_models/my_model/explores/my_explore",
+-            body=looker_resource.get_sdk().serialize(api_model=mock_lookml_explore),  # type: ignore
+-        )
+-
+-        yield response
+-
+-
+-@responses.activate
+-def test_build_defs(
+-    looker_resource: LookerResource, looker_instance_data_mocks: responses.RequestsMock
+-) -> None:
+-    all_assets = looker_resource.build_defs().get_asset_graph().assets_defs
+-
+-    assert len(all_assets) == 1
+-
+-    explore_asset = all_assets[0]
+-
+-    assert explore_asset.key.path == ["my_model::my_explore"]
+diff --git a/python_modules/libraries/dagster-looker/dagster_looker_tests/test_resource.py b/python_modules/libraries/dagster-looker/dagster_looker_tests/test_resource.py
+deleted file mode 100644
+index 3a13809820..0000000000
+--- a/python_modules/libraries/dagster-looker/dagster_looker_tests/test_resource.py
++++ /dev/null
+@@ -1,14 +0,0 @@
+-import responses
+-from dagster_looker.resource import LookerResource
+-
+-
+-@responses.activate(assert_all_requests_are_fired=True)
+-def test_resource_request() -> None:
+-    test_base_url = "https://your.cloud.looker.com"
+-    resource = LookerResource(
+-        base_url=test_base_url, client_id="client_id", client_secret="client_secret"
+-    )
+-
+-    responses.add(method=responses.POST, url=f"{test_base_url}/api/4.0/login", json={})
+-
+-    resource.get_sdk().login()

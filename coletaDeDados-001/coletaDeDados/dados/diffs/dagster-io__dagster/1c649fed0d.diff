@@ -1,0 +1,290 @@
+diff --git a/python_modules/dagster-graphql/dagster_graphql/schema/roots/query.py b/python_modules/dagster-graphql/dagster_graphql/schema/roots/query.py
+index 080d035c97..df67e27979 100644
+--- a/python_modules/dagster-graphql/dagster_graphql/schema/roots/query.py
++++ b/python_modules/dagster-graphql/dagster_graphql/schema/roots/query.py
+@@ -620,7 +620,7 @@ def resolve_schedulesOrError(
+         scheduleStatus: Optional[GrapheneInstigationStatus] = None,
+     ):
+         if scheduleStatus == GrapheneInstigationStatus.RUNNING:
+-            instigator_statuses = {InstigatorStatus.RUNNING, InstigatorStatus.AUTOMATICALLY_RUNNING}
++            instigator_statuses = {InstigatorStatus.RUNNING, InstigatorStatus.DECLARED_IN_CODE}
+         elif scheduleStatus == GrapheneInstigationStatus.STOPPED:
+             instigator_statuses = {InstigatorStatus.STOPPED}
+         else:
+@@ -665,7 +665,7 @@ def resolve_sensorsOrError(
+         sensorStatus: Optional[GrapheneInstigationStatus] = None,
+     ):
+         if sensorStatus == GrapheneInstigationStatus.RUNNING:
+-            instigator_statuses = {InstigatorStatus.RUNNING, InstigatorStatus.AUTOMATICALLY_RUNNING}
++            instigator_statuses = {InstigatorStatus.RUNNING, InstigatorStatus.DECLARED_IN_CODE}
+         elif sensorStatus == GrapheneInstigationStatus.STOPPED:
+             instigator_statuses = {InstigatorStatus.STOPPED}
+         else:
+diff --git a/python_modules/dagster-test/dagster_test/toys/sensors.py b/python_modules/dagster-test/dagster_test/toys/sensors.py
+index be56326a89..13a2776d4a 100644
+--- a/python_modules/dagster-test/dagster_test/toys/sensors.py
++++ b/python_modules/dagster-test/dagster_test/toys/sensors.py
+@@ -2,6 +2,7 @@
+ 
+ from dagster import (
+     AssetKey,
++    DefaultSensorStatus,
+     RunFailureSensorContext,
+     RunRequest,
+     SkipReason,
+@@ -149,7 +150,11 @@ def math_sensor(context):
+                 tags={"fee": "fifofum"},
+             )
+ 
+-    @sensor(job=simple_config_job, minimum_interval_seconds=2)
++    @sensor(
++        job=simple_config_job,
++        minimum_interval_seconds=2,
++        default_status=DefaultSensorStatus.STOPPED,
++    )
+     def tick_logging_sensor(context):
+         cursor = int(context.cursor) if context.cursor else 1
+         context.update_cursor(str(cursor + 1))
+diff --git a/python_modules/dagster/dagster/_core/host_representation/external.py b/python_modules/dagster/dagster/_core/host_representation/external.py
+index e6537ac40f..6269681cc7 100644
+--- a/python_modules/dagster/dagster/_core/host_representation/external.py
++++ b/python_modules/dagster/dagster/_core/host_representation/external.py
+@@ -775,15 +775,15 @@ def get_current_instigator_state(
+             return InstigatorState(
+                 self.get_external_origin(),
+                 InstigatorType.SCHEDULE,
+-                InstigatorStatus.AUTOMATICALLY_RUNNING,
++                InstigatorStatus.DECLARED_IN_CODE,
+                 ScheduleInstigatorData(self.cron_schedule, start_timestamp=None),
+             )
+         else:
+-            # Ignore AUTOMATICALLY_RUNNING states in the DB if the default status
++            # Ignore DECLARED_IN_CODE states in the DB if the default status
+             # isn't DefaultScheduleStatus.RUNNING - this would indicate that the schedule's
+-            # default has been changed in code but there's still a lingering AUTOMATICALLY_RUNNING
++            # default has been changed in code but there's still a lingering DECLARED_IN_CODE
+             # row in the database that can be ignored
+-            if stored_state and stored_state.status != InstigatorStatus.AUTOMATICALLY_RUNNING:
++            if stored_state and stored_state.status != InstigatorStatus.DECLARED_IN_CODE:
+                 return stored_state
+ 
+             return InstigatorState(
+@@ -915,7 +915,7 @@ def get_current_instigator_state(
+                 else InstigatorState(
+                     self.get_external_origin(),
+                     InstigatorType.SENSOR,
+-                    InstigatorStatus.AUTOMATICALLY_RUNNING,
++                    InstigatorStatus.DECLARED_IN_CODE,
+                     SensorInstigatorData(
+                         min_interval=self.min_interval_seconds,
+                         sensor_type=self.sensor_type,
+@@ -923,10 +923,10 @@ def get_current_instigator_state(
+                 )
+             )
+         else:
+-            # Ignore AUTOMATICALLY_RUNNING states in the DB if the default status
++            # Ignore DECLARED_IN_CODE states in the DB if the default status
+             # isn't DefaultSensorStatus.RUNNING - this would indicate that the schedule's
+             # default has changed
+-            if stored_state and stored_state.status != InstigatorStatus.AUTOMATICALLY_RUNNING:
++            if stored_state and stored_state.status != InstigatorStatus.DECLARED_IN_CODE:
+                 return stored_state
+ 
+             return InstigatorState(
+diff --git a/python_modules/dagster/dagster/_core/scheduler/instigation.py b/python_modules/dagster/dagster/_core/scheduler/instigation.py
+index 15509449e6..c881b2b648 100644
+--- a/python_modules/dagster/dagster/_core/scheduler/instigation.py
++++ b/python_modules/dagster/dagster/_core/scheduler/instigation.py
+@@ -21,6 +21,7 @@
+ from dagster._core.host_representation.origin import ExternalInstigatorOrigin
+ from dagster._serdes import create_snapshot_id
+ from dagster._serdes.serdes import (
++    EnumSerializer,
+     deserialize_value,
+     whitelist_for_serdes,
+ )
+@@ -31,15 +32,28 @@
+ InstigatorData: TypeAlias = Union["ScheduleInstigatorData", "SensorInstigatorData"]
+ 
+ 
+-@whitelist_for_serdes(old_storage_names={"JobStatus"})
++class InstigatorStatusBackcompatSerializer(EnumSerializer):
++    def unpack(self, value: str):
++        if value == InstigatorStatus.AUTOMATICALLY_RUNNING.name:
++            value = InstigatorStatus.DECLARED_IN_CODE.name
++
++        return super().unpack(value)
++
++
++@whitelist_for_serdes(
++    serializer=InstigatorStatusBackcompatSerializer,
++    old_storage_names={"JobStatus"},
++)
+ class InstigatorStatus(Enum):
+-    # User has taken some action to start the run instigator
++    # User has taken some manual action to change the status of the run instigator
+     RUNNING = "RUNNING"
++    STOPPED = "STOPPED"
+ 
+-    # The run instigator is running, but only because of its default setting
+-    AUTOMATICALLY_RUNNING = "AUTOMATICALLY_RUNNING"
++    # The run instigator status is controlled by its default setting in code
++    DECLARED_IN_CODE = "DECLARED_IN_CODE"
+ 
+-    STOPPED = "STOPPED"
++    # DEPRECATED: use InstigatorStatus.DECLARED_IN_CODE
++    AUTOMATICALLY_RUNNING = "AUTOMATICALLY_RUNNING"
+ 
+ 
+ @whitelist_for_serdes
+diff --git a/python_modules/dagster/dagster/_daemon/asset_daemon.py b/python_modules/dagster/dagster/_daemon/asset_daemon.py
+index 5cbdfd7792..47d4e106a8 100644
+--- a/python_modules/dagster/dagster/_daemon/asset_daemon.py
++++ b/python_modules/dagster/dagster/_daemon/asset_daemon.py
+@@ -409,7 +409,7 @@ def _run_iteration_impl(
+                     auto_materialize_state = InstigatorState(
+                         sensor.get_external_origin(),
+                         InstigatorType.SENSOR,
+-                        InstigatorStatus.AUTOMATICALLY_RUNNING,
++                        InstigatorStatus.DECLARED_IN_CODE,
+                         SensorInstigatorData(
+                             min_interval=sensor.min_interval_seconds,
+                             cursor=None,
+diff --git a/python_modules/dagster/dagster/_daemon/sensor.py b/python_modules/dagster/dagster/_daemon/sensor.py
+index fe1af230ec..6c314cb048 100644
+--- a/python_modules/dagster/dagster/_daemon/sensor.py
++++ b/python_modules/dagster/dagster/_daemon/sensor.py
+@@ -405,7 +405,7 @@ def execute_sensor_iteration(
+             sensor_state = InstigatorState(
+                 external_sensor.get_external_origin(),
+                 InstigatorType.SENSOR,
+-                InstigatorStatus.AUTOMATICALLY_RUNNING,
++                InstigatorStatus.DECLARED_IN_CODE,
+                 SensorInstigatorData(
+                     min_interval=external_sensor.min_interval_seconds,
+                     last_sensor_start_timestamp=pendulum.now("UTC").timestamp(),
+diff --git a/python_modules/dagster/dagster/_scheduler/scheduler.py b/python_modules/dagster/dagster/_scheduler/scheduler.py
+index 36434ae26d..7ee036d2a1 100644
+--- a/python_modules/dagster/dagster/_scheduler/scheduler.py
++++ b/python_modules/dagster/dagster/_scheduler/scheduler.py
+@@ -256,14 +256,14 @@ def launch_scheduled_runs(
+                 )
+             error_locations.add(location_entry.origin.location_name)
+ 
+-    # Remove any schedule states that were previously created with AUTOMATICALLY_RUNNING
++    # Remove any schedule states that were previously created with DECLARED_IN_CODE
+     # and can no longer be found in the workspace (so that if they are later added
+     # back again, their timestamps will start at the correct place)
+     states_to_delete = [
+         schedule_state
+         for selector_id, schedule_state in all_schedule_states.items()
+         if selector_id not in schedules
+-        and schedule_state.status == InstigatorStatus.AUTOMATICALLY_RUNNING
++        and schedule_state.status == InstigatorStatus.DECLARED_IN_CODE
+     ]
+     for state in states_to_delete:
+         location_name = state.origin.external_repository_origin.code_location_origin.location_name
+@@ -332,7 +332,7 @@ def launch_scheduled_runs(
+                 schedule_state = InstigatorState(
+                     external_schedule.get_external_origin(),
+                     InstigatorType.SCHEDULE,
+-                    InstigatorStatus.AUTOMATICALLY_RUNNING,
++                    InstigatorStatus.DECLARED_IN_CODE,
+                     ScheduleInstigatorData(
+                         external_schedule.cron_schedule,
+                         end_datetime_utc.timestamp(),
+diff --git a/python_modules/dagster/dagster/_utils/test/schedule_storage.py b/python_modules/dagster/dagster/_utils/test/schedule_storage.py
+index 14be603dc1..22d0dd9466 100644
+--- a/python_modules/dagster/dagster/_utils/test/schedule_storage.py
++++ b/python_modules/dagster/dagster/_utils/test/schedule_storage.py
+@@ -113,6 +113,28 @@ def test_basic_schedule_storage(self, storage):
+         assert schedule.instigator_data.cron_schedule == "* * * * *"
+         assert schedule.instigator_data.start_timestamp is None
+ 
++    def test_instigator_status_backcompat(self, storage):
++        assert storage
++
++        schedule = self.build_schedule(
++            "my_instigator_status_backcompat",
++            "* * * * *",
++            status=InstigatorStatus.AUTOMATICALLY_RUNNING,
++        )
++        storage.add_instigator_state(schedule)
++        schedules = storage.all_instigator_state(
++            self.fake_repo_target().get_id(),
++            self.fake_repo_target().get_selector_id(),
++            InstigatorType.SCHEDULE,
++        )
++        assert len(schedules) == 1
++
++        schedule = schedules[0]
++        assert schedule.instigator_name == "my_instigator_status_backcompat"
++        assert schedule.instigator_data.cron_schedule == "* * * * *"
++        assert schedule.instigator_data.start_timestamp is None
++        assert schedule.status == InstigatorStatus.DECLARED_IN_CODE
++
+     def test_add_multiple_schedules(self, storage):
+         assert storage
+ 
+@@ -121,7 +143,7 @@ def test_add_multiple_schedules(self, storage):
+             "my_schedule_2", "* * * * *", status=InstigatorStatus.STOPPED
+         )
+         schedule_3 = self.build_schedule(
+-            "my_schedule_3", "* * * * *", status=InstigatorStatus.AUTOMATICALLY_RUNNING
++            "my_schedule_3", "* * * * *", status=InstigatorStatus.DECLARED_IN_CODE
+         )
+ 
+         storage.add_instigator_state(schedule)
+@@ -143,7 +165,7 @@ def test_add_multiple_schedules(self, storage):
+             self.fake_repo_target().get_id(),
+             self.fake_repo_target().get_selector_id(),
+             InstigatorType.SCHEDULE,
+-            {InstigatorStatus.RUNNING, InstigatorStatus.AUTOMATICALLY_RUNNING},
++            {InstigatorStatus.RUNNING, InstigatorStatus.DECLARED_IN_CODE},
+         )
+         assert len(running) == 2
+         assert "my_schedule" in [state.instigator_name for state in running]
+diff --git a/python_modules/dagster/dagster_tests/daemon_sensor_tests/test_sensor_run.py b/python_modules/dagster/dagster_tests/daemon_sensor_tests/test_sensor_run.py
+index 54036c0d8f..2f96707340 100644
+--- a/python_modules/dagster/dagster_tests/daemon_sensor_tests/test_sensor_run.py
++++ b/python_modules/dagster/dagster_tests/daemon_sensor_tests/test_sensor_run.py
+@@ -2621,7 +2621,7 @@ def test_status_in_code_sensor(executor, instance):
+             instigator_state = instance.get_instigator_state(
+                 always_running_origin.get_id(), running_sensor.selector_id
+             )
+-            assert instigator_state.status == InstigatorStatus.AUTOMATICALLY_RUNNING
++            assert instigator_state.status == InstigatorStatus.DECLARED_IN_CODE
+ 
+             ticks = instance.get_ticks(
+                 running_sensor.get_external_origin_id(), running_sensor.selector_id
+diff --git a/python_modules/dagster/dagster_tests/scheduler_tests/test_scheduler_run.py b/python_modules/dagster/dagster_tests/scheduler_tests/test_scheduler_run.py
+index 3787efcac5..0b6c76bb80 100644
+--- a/python_modules/dagster/dagster_tests/scheduler_tests/test_scheduler_run.py
++++ b/python_modules/dagster/dagster_tests/scheduler_tests/test_scheduler_run.py
+@@ -888,7 +888,7 @@ def test_status_in_code_schedule(instance: DagsterInstance, executor: ThreadPool
+             assert instigator_state
+             assert isinstance(instigator_state.instigator_data, ScheduleInstigatorData)
+ 
+-            assert instigator_state.status == InstigatorStatus.AUTOMATICALLY_RUNNING
++            assert instigator_state.status == InstigatorStatus.DECLARED_IN_CODE
+             assert (
+                 instigator_state.instigator_data.start_timestamp == pendulum.now("UTC").timestamp()
+             )
+@@ -1005,7 +1005,7 @@ def test_change_default_status(instance: DagsterInstance, executor: ThreadPoolEx
+         schedule_state = InstigatorState(
+             not_running_schedule.get_external_origin(),
+             InstigatorType.SCHEDULE,
+-            InstigatorStatus.AUTOMATICALLY_RUNNING,
++            InstigatorStatus.DECLARED_IN_CODE,
+             ScheduleInstigatorData(
+                 not_running_schedule.cron_schedule,
+                 freeze_datetime.timestamp(),
+@@ -1023,7 +1023,7 @@ def test_change_default_status(instance: DagsterInstance, executor: ThreadPoolEx
+             )
+             assert len(ticks) == 0
+ 
+-            # AUTOMATICALLY_RUNNING row has been removed from the database
++            # DECLARED_IN_CODE row has been removed from the database
+             instigator_state = instance.get_instigator_state(
+                 never_running_origin.get_id(), not_running_schedule.selector_id
+             )

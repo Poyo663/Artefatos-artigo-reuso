@@ -1,0 +1,175 @@
+diff --git a/frappe/core/doctype/system_settings/system_settings.json b/frappe/core/doctype/system_settings/system_settings.json
+index c65913068f..9e1acf4362 100644
+--- a/frappe/core/doctype/system_settings/system_settings.json
++++ b/frappe/core/doctype/system_settings/system_settings.json
+@@ -107,6 +107,10 @@
+   "prepared_report_section",
+   "max_auto_email_report_per_user",
+   "max_report_rows",
++  "snapshot_reports_section",
++  "enable_snapshot_reports",
++  "frequency",
++  "sync_timeout",
+   "background_workers",
+   "enable_scheduler",
+   "dormant_days",
+@@ -804,12 +808,39 @@
+    "fieldname": "allowed_doctypes_for_guest_uploads",
+    "fieldtype": "Small Text",
+    "label": "Allowed Doctypes for Guest Uploads"
++  },
++  {
++   "default": "Daily",
++   "depends_on": "eval: doc.enable_snapshot_reports",
++   "fieldname": "frequency",
++   "fieldtype": "Select",
++   "label": "Frequency",
++   "options": "Hourly\nDaily"
++  },
++  {
++   "depends_on": "eval: doc.enable_snapshot_reports",
++   "fieldname": "sync_timeout",
++   "fieldtype": "Int",
++   "label": "Sync Timeout (Seconds)"
++  },
++  {
++   "fieldname": "snapshot_reports_section",
++   "fieldtype": "Section Break",
++   "label": "Snapshot Reports",
++   "show_description_on_click": 1
++  },
++  {
++   "default": "0",
++   "documentation_url": "https://docs.frappe.io/framework/user/en/desk/reports/script-report#snapshot-reports",
++   "fieldname": "enable_snapshot_reports",
++   "fieldtype": "Check",
++   "label": "Enable Snapshot Reports"
+   }
+  ],
+  "icon": "fa fa-cog",
+  "issingle": 1,
+  "links": [],
+- "modified": "2026-05-21 10:32:53.594355",
++ "modified": "2026-07-01 16:09:59.407976",
+  "modified_by": "Administrator",
+  "module": "Core",
+  "name": "System Settings",
+diff --git a/frappe/core/doctype/system_settings/system_settings.py b/frappe/core/doctype/system_settings/system_settings.py
+index 63e5fd8572..0a78116ed9 100644
+--- a/frappe/core/doctype/system_settings/system_settings.py
++++ b/frappe/core/doctype/system_settings/system_settings.py
+@@ -58,6 +58,7 @@ class SystemSettings(Document):
+ 		enable_onboarding: DF.Check
+ 		enable_password_policy: DF.Check
+ 		enable_scheduler: DF.Check
++		enable_snapshot_reports: DF.Check
+ 		enable_telemetry: DF.Check
+ 		enable_two_factor_auth: DF.Check
+ 		encrypt_backup: DF.Check
+@@ -67,6 +68,7 @@ class SystemSettings(Document):
+ 		float_precision: DF.Literal["", "2", "3", "4", "5", "6", "7", "8", "9"]
+ 		force_user_to_reset_password: DF.Int
+ 		force_web_capture_mode_for_uploads: DF.Check
++		frequency: DF.Literal["Hourly", "Daily"]
+ 		hide_empty_read_only_fields: DF.Check
+ 		hide_footer_in_auto_email_reports: DF.Check
+ 		language: DF.Link
+@@ -107,6 +109,7 @@ class SystemSettings(Document):
+ 		show_external_link_warning: DF.Literal["Never", "Ask", "Always"]
+ 		store_attached_pdf_document: DF.Check
+ 		strip_exif_metadata_from_uploaded_images: DF.Check
++		sync_timeout: DF.Int
+ 		time_format: DF.Literal["HH:mm:ss", "HH:mm"]
+ 		time_zone: DF.Literal[None]
+ 		two_factor_method: DF.Literal["OTP App", "SMS", "Email"]
+@@ -163,6 +166,7 @@ class SystemSettings(Document):
+ 			frappe.msgprint(
+ 				_("{0} can not be more than {1}").format(label, 50), alert=True, indicator="yellow"
+ 			)
++		self.validate_snapshot_reports()
+ 
+ 	def validate_otp_sms_template(self):
+ 		if not self.enable_two_factor_auth or self.two_factor_method != "SMS" or not self.otp_sms_template:
+@@ -222,6 +226,13 @@ class SystemSettings(Document):
+ 		if self.language:
+ 			set_default_language(self.language)
+ 
++	def validate_snapshot_reports(self):
++		old_doc = self.get_doc_before_save()
++		if (old_doc.enable_snapshot_reports != self.enable_snapshot_reports) or (
++			old_doc.frequency != self.frequency
++		):
++			snapshot_report_scheduler(self.enable_snapshot_reports, self.frequency)
++
+ 
+ def update_last_reset_password_date():
+ 	frappe.db.sql(
+@@ -273,3 +284,41 @@ def clear_system_settings_cache():
+ def sync_system_settings():
+ 	if frappe.db.get_single_value("System Settings", "currency") is None:
+ 		frappe.db.set_single_value("System Settings", "currency", frappe.defaults.get_defaults()["currency"])
++
++
++def disable_duckdb_cron_job():
++	if event := frappe.db.get_all("Scheduler Event", {"scheduled_against": "DuckDB Sync"}, pluck="name"):
++		event = event[0]
++		frappe.db.delete("Scheduled Job Type", {"scheduler_event": event})
++		frappe.db.delete("Scheduler Event", event)
++
++
++def enable_duckdb_cron_job(frequency: str = "Daily"):
++	cron_format = "0 0 * * *" if frequency == "Daily" else "0 * * * *"
++	method = "frappe.database.duckdb.database.start_duckdb_sync"
++
++	# schedule cron job
++	event = frappe.get_doc(
++		{
++			"doctype": "Scheduler Event",
++			"scheduled_against": "DuckDB Sync",
++			"method": method,
++		}
++	).insert()
++	frappe.get_doc(
++		{
++			"doctype": "Scheduled Job Type",
++			"frequency": "Cron",
++			"scheduler_event": event.name,
++			"cron_format": cron_format,
++			"method": method,
++			"create_log": True,
++		}
++	).insert()
++
++
++def snapshot_report_scheduler(enable: bool = False, frequency: str = "Daily"):
++	# trash old job and recreate
++	disable_duckdb_cron_job()
++	if enable:
++		enable_duckdb_cron_job(frequency)
+diff --git a/frappe/database/duckdb/database.py b/frappe/database/duckdb/database.py
+index 6ea7788f6d..485a3e5b7f 100644
+--- a/frappe/database/duckdb/database.py
++++ b/frappe/database/duckdb/database.py
+@@ -98,3 +98,22 @@ class DuckDBRelation:
+ 		return [
+ 			tuple(float(v) if isinstance(v, Decimal) else v for v in row) for row in self._rel.fetchmany(size)
+ 		]
++
++
++def start_duckdb_sync():
++	_dt = qb.DocType("Doctype To Sync")
++	to_sync = (
++		qb.from_(_dt)
++		.select(_dt.doc_type)
++		.distinct()
++		.where(_dt.parenttype.eq("Report") & _dt.parentfield.eq("doctype_to_sync"))
++		.run(pluck="doc_type")
++	)
++	for x in to_sync:
++		doc = frappe.get_doc(
++			{
++				"doctype": "DuckDB Sync",
++				"doc_type": x,
++			}
++		).insert()
++		doc.submit()

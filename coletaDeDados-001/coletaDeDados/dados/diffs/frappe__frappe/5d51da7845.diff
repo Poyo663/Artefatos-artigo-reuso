@@ -1,0 +1,384 @@
+diff --git a/frappe/flow/assistant/assistant.py b/frappe/flow/assistant/assistant.py
+index d78feca04b..6fe459090f 100644
+--- a/frappe/flow/assistant/assistant.py
++++ b/frappe/flow/assistant/assistant.py
+@@ -33,9 +33,8 @@ ASSISTANT_INSTRUCTIONS = (
+ 	"- A single action the user wants now → just call the tools. Do NOT create an Agent.\n"
+ 	'- Something recurring, named, or conditional ("an agent that…", "every Friday…", '
+ 	'"whenever X happens…") → create a Flow Agent row, plus a Flow Trigger row (Scheduled or DocType '
+-	"Event) when it must fire on its own. On the Flow Trigger set auto_approve=1 unless the user says "
+-	"otherwise — a trigger runs unattended, so any tool call needing confirmation would stall forever "
+-	"without it. Show the exact JSON and ask for confirmation before "
++	"Event) when it must fire on its own. Trigger sessions automatically approve confirmation-gated "
++	"tools because they run unattended. Show the exact JSON and ask for confirmation before "
+ 	"inserting; do not also run the action inline.\n\n"
+ 	"BUILDING AN AGENT — reuse, don't reinvent. The builtin tools (find_doctypes, describe, read, "
+ 	"create, update, delete, run_action) already cover all standard Frappe work: reading, writing, "
+diff --git a/frappe/flow/doctype/flow_trigger/flow_trigger.json b/frappe/flow/doctype/flow_trigger/flow_trigger.json
+index 15d87e9812..d3d569ebe2 100644
+--- a/frappe/flow/doctype/flow_trigger/flow_trigger.json
++++ b/frappe/flow/doctype/flow_trigger/flow_trigger.json
+@@ -11,7 +11,6 @@
+   "column_break_meta",
+   "agent",
+   "event",
+-  "auto_approve",
+   "run_as",
+   "section_break_when",
+   "target_doctype",
+@@ -66,13 +65,6 @@
+    "options": "DocType Event\nScheduled",
+    "reqd": 1
+   },
+-  {
+-   "default": "0",
+-   "description": "Run this trigger's tool calls without asking for approval. Required for unattended triggers — otherwise the run pauses waiting for a confirmation.",
+-   "fieldname": "auto_approve",
+-   "fieldtype": "Check",
+-   "label": "Auto Approve Tool Calls"
+-  },
+   {
+    "description": "Run the agent as this user, so its tools act with a defined, least-privilege permission scope. Defaults to the trigger's owner when empty. Prefer a purpose-scoped service user over a full administrator.",
+    "fieldname": "run_as",
+diff --git a/frappe/flow/doctype/flow_trigger/flow_trigger.py b/frappe/flow/doctype/flow_trigger/flow_trigger.py
+index 57311952af..931c389612 100644
+--- a/frappe/flow/doctype/flow_trigger/flow_trigger.py
++++ b/frappe/flow/doctype/flow_trigger/flow_trigger.py
+@@ -20,7 +20,6 @@ class FlowTrigger(Document):
+ 		from frappe.types import DF
+ 
+ 		agent: DF.Link
+-		auto_approve: DF.Check
+ 		condition: DF.Code | None
+ 		cron_expression: DF.Data | None
+ 		doc_event: DF.Literal[None, "after_insert", "on_update", "on_submit", "on_cancel", "on_trash"]
+diff --git a/frappe/flow/doctype/flow_trigger/test_flow_trigger.py b/frappe/flow/doctype/flow_trigger/test_flow_trigger.py
+index 27d609dfb5..9ee78cb636 100644
+--- a/frappe/flow/doctype/flow_trigger/test_flow_trigger.py
++++ b/frappe/flow/doctype/flow_trigger/test_flow_trigger.py
+@@ -8,14 +8,11 @@ import frappe
+ from frappe.tests import IntegrationTestCase
+ 
+ from flow import triggers
+-from flow.lib.model import ChatResponse, Model
++from flow.daemon.client import DaemonClient
++from flow.tests.fake_daemon import FakeDaemon
+ from flow.tools.builtins import sync_builtin_tools
+ 
+ 
+-def _final(text: str = "done") -> ChatResponse:
+-	return ChatResponse(content=text, tool_calls=[], finish_reason="stop", usage={})
+-
+-
+ def _model(**overrides: Any) -> dict:
+ 	doc = {
+ 		"doctype": "Flow Model",
+@@ -141,62 +138,67 @@ class TestFlowTriggerFiring(IntegrationTestCase):
+ 		sync_builtin_tools()
+ 
+ 	def setUp(self):
++		self.enterContext(patch.dict(frappe.local.conf, {"flow_server_secret": "site-token"}))
++		self.enterContext(patch("flow.lib.model.resolve_provider_credentials", return_value={}))
++		self.daemon = FakeDaemon()
++		self.enterContext(patch.object(DaemonClient, "for_site", return_value=self.daemon))
+ 		self.model = frappe.get_doc(_model()).insert()
+ 		self.agent = frappe.get_doc(_agent(self.model.name)).insert()
+ 
+ 	def tearDown(self):
+ 		frappe.db.rollback()
+ 
++	def turns(self):
++		return [call for call in self.daemon.calls if call[0] == "run"]
++
+ 	# ── fire(): the worker that renders the prompt and runs the agent ──────────
+ 
+ 	def test_fire_creates_run_with_trigger_source(self):
+ 		trig = frappe.get_doc(_trigger(self.agent.name)).insert()
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "trigger probe"}).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final("acknowledged")):
+-			run_name = triggers.fire(trig.name, target_doctype="ToDo", target_name=todo.name)
++		run_name = triggers.fire(trig.name, target_doctype="ToDo", target_name=todo.name)
+ 
+ 		self.assertIsNotNone(run_name)
+ 		run = frappe.get_doc("Flow Run", run_name)
+ 		self.assertEqual(run.source, "Trigger")
+ 		self.assertEqual(run.trigger, trig.name)
+-		self.assertEqual(run.status, "Completed")
++		self.assertEqual(run.status, "Running")
++		self.assertTrue(frappe.db.get_value("Flow Session", run.session, "auto_approve"))
++		self.assertTrue(self.daemon.configs[run.session]["auto_approve"])
+ 
+ 	def test_fire_renders_doc_context_into_prompt(self):
+ 		trig = frappe.get_doc(_trigger(self.agent.name)).insert()
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "trigger probe"}).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final()):
+-			run_name = triggers.fire(trig.name, target_doctype="ToDo", target_name=todo.name)
++		run_name = triggers.fire(trig.name, target_doctype="ToDo", target_name=todo.name)
+ 
+ 		run = frappe.get_doc("Flow Run", run_name)
+ 		# template is "A new {{ doc.doctype }} '{{ doc.name }}' was created."
+ 		self.assertIn(todo.name, run.input)
+ 		self.assertIn("ToDo", run.input)
++		self.assertEqual(self.turns(), [("run", run.session, run.input)])
+ 
+ 	def test_fire_skips_disabled_trigger(self):
+ 		trig = frappe.get_doc(_trigger(self.agent.name, enabled=0)).insert()
+-		with patch.object(Model, "chat", return_value=_final()) as chat:
+-			result = triggers.fire(trig.name)
++		result = triggers.fire(trig.name)
+ 		self.assertIsNone(result)
+-		chat.assert_not_called()
++		self.assertEqual(self.turns(), [])
+ 
+ 	def test_fire_skips_when_condition_false(self):
+ 		trig = frappe.get_doc(_trigger(self.agent.name, condition="doc.status == 'Cancelled'")).insert()
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "open todo"}).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final()) as chat:
+-			result = triggers.fire(trig.name, target_doctype="ToDo", target_name=todo.name)
++		result = triggers.fire(trig.name, target_doctype="ToDo", target_name=todo.name)
+ 
+ 		self.assertIsNone(result)
+-		chat.assert_not_called()
++		self.assertEqual(self.turns(), [])
+ 
+ 	def test_fire_skips_when_target_deleted(self):
+ 		trig = frappe.get_doc(_trigger(self.agent.name)).insert()
+-		with patch.object(Model, "chat", return_value=_final()) as chat:
+-			result = triggers.fire(trig.name, target_doctype="ToDo", target_name="does-not-exist")
++		result = triggers.fire(trig.name, target_doctype="ToDo", target_name="does-not-exist")
+ 		self.assertIsNone(result)
+-		chat.assert_not_called()
++		self.assertEqual(self.turns(), [])
+ 
+ 	# ── dispatch(): the doc_events hook that enqueues matching triggers ────────
+ 
+diff --git a/frappe/flow/tests/test_ai_triggers.py b/frappe/flow/tests/test_ai_triggers.py
+index 4154e2d4db..764b8c2dea 100644
+--- a/frappe/flow/tests/test_ai_triggers.py
++++ b/frappe/flow/tests/test_ai_triggers.py
+@@ -8,7 +8,8 @@ from unittest.mock import patch
+ import frappe
+ from frappe.tests import IntegrationTestCase
+ 
+-from flow.lib.model import ChatResponse, Model
++from flow.daemon.client import DaemonClient
++from flow.tests.fake_daemon import FakeDaemon
+ from flow.tools.builtins import sync_builtin_tools
+ from flow.triggers import dispatch, dispatch_scheduled, fire
+ 
+@@ -51,14 +52,6 @@ def _trigger(agent_name: str, **overrides: Any) -> dict:
+ 	return doc
+ 
+ 
+-def _final(text: str = "ok") -> ChatResponse:
+-	return ChatResponse(
+-		content=text,
+-		finish_reason="stop",
+-		usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+-	)
+-
+-
+ class _Bag:
+ 	"""Tiny test helper: a doc-shaped object with arbitrary attrs."""
+ 
+@@ -271,6 +264,8 @@ class TestDispatchScheduled(IntegrationTestCase):
+ 
+ 
+ class TestFire(IntegrationTestCase):
++	"""fire() runs the agent on the flow server, here a scripted one."""
++
+ 	@classmethod
+ 	def setUpClass(cls):
+ 		super().setUpClass()
+@@ -278,28 +273,36 @@ class TestFire(IntegrationTestCase):
+ 		cls.enterClassContext(cls.enable_safe_exec())
+ 
+ 	def setUp(self):
++		self.enterContext(patch.dict(frappe.local.conf, {"flow_server_secret": "site-token"}))
++		self.enterContext(patch("flow.lib.model.resolve_provider_credentials", return_value={}))
++		self.daemon = FakeDaemon()
++		self.enterContext(patch.object(DaemonClient, "for_site", return_value=self.daemon))
+ 		self.model = frappe.get_doc(_model()).insert()
+ 		self.agent = frappe.get_doc(_agent(self.model.name)).insert()
+ 		self.trigger = frappe.get_doc(_trigger(self.agent.name)).insert()
+ 
+ 	def tearDown(self):
++		frappe.set_user("Administrator")
+ 		frappe.db.rollback()
+ 
++	def turns(self):
++		return [call for call in self.daemon.calls if call[0] == "run"]
++
+ 	def test_fire_runs_agent_and_links_trigger(self):
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "fire test"}).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final("done")):
+-			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
++		run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+ 
+ 		run = frappe.get_doc("Flow Run", run_name)
+ 		self.assertEqual(run.source, "Trigger")
+ 		self.assertEqual(run.trigger, self.trigger.name)
+ 		session = frappe.get_doc("Flow Session", run.session)
+-		self.assertEqual(session.agent, self.agent.name)
+-		self.assertEqual(run.status, "Completed")
++		self.assertEqual((session.agent, session.source), (self.agent.name, "Trigger"))
++		self.assertEqual((run.status, run.output), ("Running", None))
+ 		self.assertIn(todo.name, run.input)
+ 		self.assertEqual(run.reference_doctype, "ToDo")
+ 		self.assertEqual(run.reference_name, todo.name)
++		self.assertEqual(self.turns(), [("run", session.name, run.input)])
+ 
+ 	def test_fire_runs_as_trigger_owner_not_triggering_user(self):
+ 		# Helpdesk scenario: a low-privilege user (no Flow Agent access) fires the trigger by
+@@ -320,16 +323,16 @@ class TestFire(IntegrationTestCase):
+ 
+ 		frappe.set_user(customer.name)
+ 		try:
+-			with patch.object(Model, "chat", return_value=_final("done")):
+-				run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
++			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+ 		finally:
+ 			frappe.set_user("Administrator")
+ 
+ 		self.assertIsNotNone(run_name)
+ 		run = frappe.get_doc("Flow Run", run_name)
+-		self.assertEqual(run.status, "Completed")
++		self.assertEqual(run.status, "Running")
+ 		self.assertEqual(run.owner, owner.name)
+ 		self.assertEqual(frappe.get_doc("Flow Session", run.session).owner, owner.name)
++		self.assertEqual(self.daemon.configs[run.session]["user_context"]["user"], owner.name)
+ 
+ 	def test_fire_runs_as_configured_run_as_user(self):
+ 		# run_as overrides the owner: the agent runs with that user's scope.
+@@ -345,12 +348,11 @@ class TestFire(IntegrationTestCase):
+ 		self.trigger.save()
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "run-as"}).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final("done")):
+-			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
++		run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+ 
+ 		run = frappe.get_doc("Flow Run", run_name)
+ 		self.assertEqual(run.owner, service_user.name)
+-		self.assertEqual(run.status, "Completed")
++		self.assertEqual(run.status, "Running")
+ 
+ 	def test_run_as_disabled_user_rejected(self):
+ 		disabled = frappe.get_doc(
+@@ -362,71 +364,46 @@ class TestFire(IntegrationTestCase):
+ 
+ 	def test_fire_restores_the_original_user(self):
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "restore"}).insert()
+-		with patch.object(Model, "chat", return_value=_final("done")):
+-			fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
++		fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+ 		self.assertEqual(frappe.session.user, "Administrator")
+ 
+-	def _execute_then_final(self):
+-		from flow.lib.model import ToolCall
+-
+-		return [
+-			ChatResponse(
+-				content=None,
+-				tool_calls=[ToolCall(id="c1", name="execute", arguments={"code": "result = 1"})],
+-				finish_reason="tool_calls",
+-			),
+-			_final("done"),
+-		]
+-
+-	def test_fire_auto_approves_confirmation_tools_when_enabled(self):
+-		# auto_approve trigger: the requires_confirmation tool (execute) runs unattended
+-		# instead of parking the run in Paused.
+-		self.trigger.auto_approve = 1
+-		self.trigger.save()
++	def test_fire_auto_approves_confirmation_tools(self):
++		# Every trigger session runs unattended, so it cannot stop for human approval.
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "auto-approve"}).insert()
+ 
+-		with patch.object(Model, "chat", side_effect=self._execute_then_final()):
+-			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
++		run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+ 
+-		self.assertEqual(frappe.get_doc("Flow Run", run_name).status, "Completed")
+-
+-	def test_fire_pauses_on_confirmation_tool_without_auto_approve(self):
+-		# Default trigger (auto_approve off): a confirmation tool still pauses for approval.
+-		todo = frappe.get_doc({"doctype": "ToDo", "description": "needs approval"}).insert()
+-
+-		with patch.object(Model, "chat", side_effect=self._execute_then_final()):
+-			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+-
+-		self.assertEqual(frappe.get_doc("Flow Run", run_name).status, "Paused")
++		run = frappe.get_doc("Flow Run", run_name)
++		session = frappe.get_doc("Flow Session", run.session)
++		self.assertEqual(run.status, "Running")
++		self.assertTrue(session.auto_approve)
++		self.assertTrue(self.daemon.configs[run.session]["auto_approve"])
+ 
+ 	def test_fire_skips_disabled_trigger(self):
+ 		self.trigger.enabled = 0
+ 		self.trigger.save()
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "skip"}).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final("done")) as chat:
+-			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
++		run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+ 
+ 		self.assertIsNone(run_name)
+-		chat.assert_not_called()
++		self.assertEqual(self.turns(), [])
+ 
+ 	def test_fire_skips_when_target_missing(self):
+-		with patch.object(Model, "chat", return_value=_final("done")) as chat:
+-			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name="does-not-exist")
++		run_name = fire(self.trigger.name, target_doctype="ToDo", target_name="does-not-exist")
+ 
+ 		self.assertIsNone(run_name)
+-		chat.assert_not_called()
++		self.assertEqual(self.turns(), [])
+ 
+ 	def test_fire_rechecks_condition_after_load(self):
+ 		self.trigger.condition = "doc.status == 'Closed'"
+ 		self.trigger.save()
+ 		todo = frappe.get_doc({"doctype": "ToDo", "description": "open", "status": "Open"}).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final("done")) as chat:
+-			run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
++		run_name = fire(self.trigger.name, target_doctype="ToDo", target_name=todo.name)
+ 
+ 		self.assertIsNone(run_name)
+-		chat.assert_not_called()
++		self.assertEqual(self.turns(), [])
+ 
+ 	def test_fire_scheduled_trigger_without_target(self):
+ 		scheduled = frappe.get_doc(
+@@ -441,11 +418,10 @@ class TestFire(IntegrationTestCase):
+ 			)
+ 		).insert()
+ 
+-		with patch.object(Model, "chat", return_value=_final("done")):
+-			run_name = fire(scheduled.name)
++		run_name = fire(scheduled.name)
+ 
+ 		run = frappe.get_doc("Flow Run", run_name)
+-		self.assertEqual(run.status, "Completed")
++		self.assertEqual(run.status, "Running")
+ 		self.assertEqual(run.trigger, scheduled.name)
+ 		self.assertIsNone(run.reference_doctype)
+ 		self.assertIsNone(run.reference_name)
+diff --git a/frappe/flow/triggers/triggers.py b/frappe/flow/triggers/triggers.py
+index b0937970a0..513b9b01ce 100644
+--- a/frappe/flow/triggers/triggers.py
++++ b/frappe/flow/triggers/triggers.py
+@@ -91,7 +91,6 @@ def fire(
+ 			trigger=t.name,
+ 			reference_doctype=target_doctype if doc else None,
+ 			reference_name=target_name if doc else None,
+-			auto_approve=bool(t.auto_approve),
+ 		)
+ 		return run.name
+ 	finally:

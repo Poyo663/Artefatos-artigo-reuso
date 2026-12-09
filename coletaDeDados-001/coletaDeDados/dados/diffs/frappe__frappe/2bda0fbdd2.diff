@@ -1,0 +1,127 @@
+diff --git a/frappe/core/doctype/background_task/background_task.json b/frappe/core/doctype/background_task/background_task.json
+index 466eb83786..a58ceb6bbb 100644
+--- a/frappe/core/doctype/background_task/background_task.json
++++ b/frappe/core/doctype/background_task/background_task.json
+@@ -23,6 +23,7 @@
+   "ended_at",
+   "reference_section",
+   "ref_doctype",
++  "is_mapreduce",
+   "column_break_him1",
+   "ref_docname",
+   "arguments_section",
+@@ -207,12 +208,18 @@
+    "fieldtype": "Check",
+    "hidden": 1,
+    "label": "Show Progress Bar"
++  },
++  {
++   "default": "0",
++   "fieldname": "is_mapreduce",
++   "fieldtype": "Check",
++   "label": "Is MapReduce"
+   }
+  ],
+  "grid_page_length": 50,
+  "index_web_pages_for_search": 1,
+  "links": [],
+- "modified": "2026-09-18 17:21:41.478355",
++ "modified": "2026-09-21 11:07:44.535904",
+  "modified_by": "Administrator",
+  "module": "Core",
+  "name": "Background Task",
+diff --git a/frappe/core/doctype/background_task/background_task.py b/frappe/core/doctype/background_task/background_task.py
+index 124f6556f8..998c055ce7 100644
+--- a/frappe/core/doctype/background_task/background_task.py
++++ b/frappe/core/doctype/background_task/background_task.py
+@@ -5,6 +5,7 @@ import time
+ from collections.abc import Callable
+ 
+ import frappe
++from frappe import _
+ from frappe.model.document import Document
+ 
+ PUBLISH_THROTTLE_SECONDS = 0.2
+@@ -24,6 +25,7 @@ class BackgroundTask(Document):
+ 		arguments: DF.JSON | None
+ 		ended_at: DF.Datetime | None
+ 		exception: DF.LongText | None
++		is_mapreduce: DF.Check
+ 		job_id: DF.Data | None
+ 		method: DF.Data
+ 		on_failure_callback: DF.Data | None
+@@ -46,6 +48,14 @@ class BackgroundTask(Document):
+ 		super().__init__(*args, **kwargs)
+ 		self._last_published: float = 0.0
+ 
++	def before_insert(self):
++		if self.is_mapreduce:
++			if not self.ref_doctype or not self.ref_docname:
++				frappe.throw(_("MapReduce Job reference is mandatory for log running tasks"))
++
++			if self.ref_doctype != "MapReduce Job":
++				frappe.throw(_("Reference can only be made to MapReduce Job"))
++
+ 	def after_insert(self):
+ 		frappe.publish_realtime(
+ 			event="task_update",
+@@ -184,19 +194,24 @@ def stop_task(task_id: str):
+ 	if task.status not in ("Queued", "Running"):
+ 		raise frappe.InvalidStatusError(frappe._("Task is not queued or running"))
+ 
+-	from rq.command import send_stop_job_command
+-	from rq.job import Job, JobStatus
++	if frappe.db.get_value("Background Task", task_name, "is_mapreduce"):
++		docstatus, ref_docname = frappe.db.get_value("Background Task", task_name, "docstatus, ref_docname")
++		if docstatus == 1:
++			frappe.get_doc("MapReduce Job", ref_docname).cancel()
++	else:
++		from rq.command import send_stop_job_command
++		from rq.job import Job, JobStatus
+ 
+-	from frappe.utils.background_jobs import create_job_id, get_redis_conn
++		from frappe.utils.background_jobs import create_job_id, get_redis_conn
+ 
+-	conn = get_redis_conn()
+-	rq_job_id = create_job_id(task.job_id or task.task_id)
+-	job = Job.fetch(rq_job_id, connection=conn)
++		conn = get_redis_conn()
++		rq_job_id = create_job_id(task.job_id or task.task_id)
++		job = Job.fetch(rq_job_id, connection=conn)
+ 
+-	if job.get_status(refresh=True) == JobStatus.STARTED:
+-		send_stop_job_command(connection=conn, job_id=rq_job_id)
+-	else:
+-		job.cancel()
++		if job.get_status(refresh=True) == JobStatus.STARTED:
++			send_stop_job_command(connection=conn, job_id=rq_job_id)
++		else:
++			job.cancel()
+ 
+ 	task.db_set("status", "Cancelled")
+ 	frappe.cache.delete_value(f"background_task:{task.task_id}")
+diff --git a/frappe/core/doctype/mapreduce_job/mapreduce_job.py b/frappe/core/doctype/mapreduce_job/mapreduce_job.py
+index 3db98f1617..b8b258cdc9 100644
+--- a/frappe/core/doctype/mapreduce_job/mapreduce_job.py
++++ b/frappe/core/doctype/mapreduce_job/mapreduce_job.py
+@@ -256,6 +256,7 @@ def _create_dummy_bg_task(job: str):
+ 	bg.status = "Running"
+ 	bg.user = frappe.session.user
+ 	bg.method = "frappe.core.doctype.mapreduce_job.mapreduce_job._stub"
++	bg.is_mapreduce = True
+ 	bg.queue = "long"
+ 	bg.show_progress_bar = True
+ 	bg.allow_user_cancellation = True
+diff --git a/frappe/utils/background_jobs.py b/frappe/utils/background_jobs.py
+index eb3bdd664d..aa13c3cda8 100644
+--- a/frappe/utils/background_jobs.py
++++ b/frappe/utils/background_jobs.py
+@@ -893,7 +893,7 @@ def mapreduce(
+ 
+ def cancel_mapreduce_job(document_type: str, document_name: str):
+ 	jobs = frappe.db.get_all(
+-		"MapReduce Job", {"document_type": document_type, "document_name": document_name}
++		"MapReduce Job", {"document_type": document_type, "document_name": document_name, "docstatus": 1}
+ 	)
+ 	for j in jobs:
+ 		frappe.get_doc("MapReduce Job", j.name).cancel()

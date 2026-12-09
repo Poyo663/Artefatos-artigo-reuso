@@ -1,0 +1,273 @@
+diff --git a/frappe/patches.txt b/frappe/patches.txt
+index 850538831c..6ed61164fa 100644
+--- a/frappe/patches.txt
++++ b/frappe/patches.txt
+@@ -284,7 +284,7 @@ frappe.patches.v16_0.repair_converted_print_formats
+ frappe.patches.v16_0.repair_converted_print_formats #2026-08-02 section-spacing
+ frappe.patches.v16_0.repair_converted_print_formats #2026-11-09 paper-size
+ frappe.patches.v16_0.repair_converted_custom_paper_size
+-execute:from frappe.patches.v16_0.repair_converted_print_formats import repair_converted_labels; repair_converted_labels()
++frappe.patches.v16_0.repair_converted_labels
+ execute:frappe.db.set_single_value("Contact Us Settings", "send_acknowledgement_email", 1)
+ frappe.patches.v16_0.seed_sms_settings_allowed_roles
+ execute:frappe.db.set_single_value("Website Settings", "max_signups_per_minute", 500)
+diff --git a/frappe/patches/v16_0/repair_converted_labels.py b/frappe/patches/v16_0/repair_converted_labels.py
+new file mode 100644
+index 0000000000..0442693d82
+--- /dev/null
++++ b/frappe/patches/v16_0/repair_converted_labels.py
+@@ -0,0 +1,87 @@
++import html
++import json
++import re
++
++import frappe
++from frappe.printing.layout import iter_fields, iter_zones
++
++HTML_ENTITY = re.compile(r"&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);", re.IGNORECASE)
++CUSTOM_HTML_LABEL_END = re.compile(r":(?:&amp;nbsp;)+</span>")
++
++
++def execute():
++	"""Print Designer formats converted before the converter decoded labels still store
++	its entities and print them literally. A conversion keeps its design on the record;
++	without the app's fields, its own `In Words :&nbsp;` label is the only mark left."""
++	or_filters = [["format_data", "like", '%:&nbsp;"%'], ["format_data", "like", "%:&amp;nbsp;%"]]
++	if frappe.get_meta("Print Format").has_field("print_designer_body"):
++		or_filters.append(["print_designer_body", "is", "set"])
++	names = frappe.get_all(
++		"Print Format",
++		filters={"print_format_builder_beta": 1, "classic_format_data": ("is", "not set")},
++		or_filters=or_filters,
++		pluck="name",
++	)
++	for name in names:
++		row = frappe.db.get_value("Print Format", name, ["format_data", "draft_data"], as_dict=True)
++		values = {}
++		if repaired := decode_labels(row.format_data):
++			values["format_data"] = repaired
++		if repaired_draft := decode_draft_labels(row.draft_data):
++			values["draft_data"] = repaired_draft
++		if values:
++			frappe.db.set_value("Print Format", name, values, update_modified=False)
++
++
++def decode_draft_labels(draft_data):
++	try:
++		draft = json.loads(draft_data)
++	except (TypeError, ValueError):
++		return None
++	if not isinstance(draft, dict):
++		return None
++
++	repaired = decode_labels(draft.get("format_data"))
++	return frappe.as_json({**draft, "format_data": repaired}) if repaired else None
++
++
++def decode_labels(format_data):
++	try:
++		layout = json.loads(format_data)
++	except (TypeError, ValueError):
++		return None
++	if not isinstance(layout, dict):
++		return None
++
++	changed = False
++	for _where, zone in iter_zones(layout):
++		for field in iter_fields(zone):
++			stored_label = field.get("label")
++			label = decode_entities(stored_label)
++			if label != stored_label:
++				field["label"] = label.strip().rstrip(":").strip()
++				changed = True
++			custom_html = field.get("html")
++			if isinstance(custom_html, str):
++				decoded_html = CUSTOM_HTML_LABEL_END.sub(
++					lambda label_end: label_end.group().replace("&amp;nbsp;", "\xa0"), custom_html
++				)
++				if decoded_html != custom_html:
++					field["html"] = decoded_html
++					changed = True
++			table_columns = field.get("table_columns")
++			for table_column in table_columns if isinstance(table_columns, list) else []:
++				if not isinstance(table_column, dict):
++					continue
++				label = decode_entities(table_column.get("label"))
++				if label != table_column.get("label"):
++					table_column["label"] = label
++					changed = True
++	return json.dumps(layout, indent=1) if changed else None
++
++
++def decode_entities(label):
++	if not isinstance(label, str):
++		return label
++	decoded = HTML_ENTITY.sub(lambda entity: html.unescape(entity.group()), label)
++	return label if HTML_ENTITY.search(decoded) else decoded
+diff --git a/frappe/patches/v16_0/repair_converted_print_formats.py b/frappe/patches/v16_0/repair_converted_print_formats.py
+index de19624109..17a398a95e 100644
+--- a/frappe/patches/v16_0/repair_converted_print_formats.py
++++ b/frappe/patches/v16_0/repair_converted_print_formats.py
+@@ -1,6 +1,4 @@
+-import html
+ import json
+-import re
+ 
+ import frappe
+ from frappe.printing.doctype.print_format.classic_converter import (
+@@ -9,12 +7,8 @@ from frappe.printing.doctype.print_format.classic_converter import (
+ 	NUMERIC_DEFAULT_FIELDS,
+ 	missing_numeric_defaults,
+ )
+-from frappe.printing.layout import iter_fields, iter_zones
+ from frappe.utils.print_format_generator import layout_page_settings
+ 
+-HTML_ENTITY = re.compile(r"&(?:#\d+|#x[\da-f]+|[a-z][a-z\d]*);", re.IGNORECASE)
+-CUSTOM_HTML_LABEL_END = re.compile(r":(?:&amp;nbsp;)+</span>")
+-
+ 
+ def execute():
+ 	"""Repair formats converted before the converter fixes: numeric fields left at 0,
+@@ -36,84 +30,6 @@ def execute():
+ 			frappe.db.set_value("Print Format", name, values, update_modified=False)
+ 
+ 
+-def repair_converted_labels():
+-	"""Print Designer formats converted before the converter decoded labels still store
+-	its entities and print them literally. A conversion keeps its design on the record;
+-	without the app's fields, its own `In Words :&nbsp;` label is the only mark left."""
+-	or_filters = [["format_data", "like", '%:&nbsp;"%'], ["format_data", "like", "%:&amp;nbsp;%"]]
+-	if frappe.get_meta("Print Format").has_field("print_designer_body"):
+-		or_filters.append(["print_designer_body", "is", "set"])
+-	names = frappe.get_all(
+-		"Print Format",
+-		filters={"print_format_builder_beta": 1, "classic_format_data": ("is", "not set")},
+-		or_filters=or_filters,
+-		pluck="name",
+-	)
+-	for name in names:
+-		row = frappe.db.get_value("Print Format", name, ["format_data", "draft_data"], as_dict=True)
+-		values = {}
+-		if repaired := decode_labels(row.format_data):
+-			values["format_data"] = repaired
+-		if repaired_draft := decode_draft_labels(row.draft_data):
+-			values["draft_data"] = repaired_draft
+-		if values:
+-			frappe.db.set_value("Print Format", name, values, update_modified=False)
+-
+-
+-def decode_draft_labels(draft_data):
+-	try:
+-		draft = json.loads(draft_data)
+-	except (TypeError, ValueError):
+-		return None
+-	if not isinstance(draft, dict):
+-		return None
+-
+-	repaired = decode_labels(draft.get("format_data"))
+-	return frappe.as_json({**draft, "format_data": repaired}) if repaired else None
+-
+-
+-def decode_labels(format_data):
+-	try:
+-		layout = json.loads(format_data)
+-	except (TypeError, ValueError):
+-		return None
+-	if not isinstance(layout, dict):
+-		return None
+-
+-	changed = False
+-	for _where, zone in iter_zones(layout):
+-		for field in iter_fields(zone):
+-			stored_label = field.get("label")
+-			label = decode_entities(stored_label)
+-			if label != stored_label:
+-				field["label"] = label.strip().rstrip(":").strip()
+-				changed = True
+-			custom_html = field.get("html")
+-			if isinstance(custom_html, str):
+-				decoded_html = CUSTOM_HTML_LABEL_END.sub(
+-					lambda label_end: label_end.group().replace("&amp;nbsp;", "\xa0"), custom_html
+-				)
+-				if decoded_html != custom_html:
+-					field["html"] = decoded_html
+-					changed = True
+-			table_columns = field.get("table_columns")
+-			for table_column in table_columns if isinstance(table_columns, list) else []:
+-				if not isinstance(table_column, dict):
+-					continue
+-				label = decode_entities(table_column.get("label"))
+-				if label != table_column.get("label"):
+-					table_column["label"] = label
+-					changed = True
+-	return json.dumps(layout, indent=1) if changed else None
+-
+-
+-def decode_entities(label):
+-	if not isinstance(label, str):
+-		return label
+-	decoded = HTML_ENTITY.sub(lambda entity: html.unescape(entity.group()), label)
+-	return label if HTML_ENTITY.search(decoded) else decoded
+-
+-
+ def repair_layout(format_data, paper_size, paper_width=None, paper_height=None):
+ 	try:
+ 		layout = json.loads(format_data)
+diff --git a/frappe/printing/doctype/print_format/test_print_format.py b/frappe/printing/doctype/print_format/test_print_format.py
+index 8e70ccc2be..e93f421bd3 100644
+--- a/frappe/printing/doctype/print_format/test_print_format.py
++++ b/frappe/printing/doctype/print_format/test_print_format.py
+@@ -917,7 +917,7 @@ class TestClassicConverter(IntegrationTestCase):
+ 		self.assertEqual(frappe.parse_json(format_data).get("page"), {"size": "A5"})
+ 
+ 	def test_repair_decodes_converted_print_designer_labels(self):
+-		from frappe.patches.v16_0.repair_converted_print_formats import repair_converted_labels
++		from frappe.patches.v16_0.repair_converted_labels import execute
+ 
+ 		doc = self.make_classic_format()
+ 		fields = [
+@@ -933,7 +933,7 @@ class TestClassicConverter(IntegrationTestCase):
+ 		self.addCleanup(frappe.set_user, "Administrator")
+ 		frappe.set_user("test@example.com")
+ 
+-		repair_converted_labels()
++		execute()
+ 
+ 		format_data = frappe.db.get_value("Print Format", self.FORMAT_NAME, "format_data")
+ 		repaired = frappe.parse_json(format_data)["sections"][0]["columns"][0]["fields"]
+@@ -941,7 +941,7 @@ class TestClassicConverter(IntegrationTestCase):
+ 		self.assertEqual(repaired[1]["table_columns"][0]["label"], "R&D")
+ 
+ 	def test_repair_decodes_labels_in_builder_draft(self):
+-		from frappe.patches.v16_0.repair_converted_print_formats import repair_converted_labels
++		from frappe.patches.v16_0.repair_converted_labels import execute
+ 
+ 		doc = self.make_classic_format()
+ 		fields = [{"label": "In Words :&nbsp;", "fieldname": "first_name"}]
+@@ -956,7 +956,7 @@ class TestClassicConverter(IntegrationTestCase):
+ 		self.addCleanup(frappe.set_user, "Administrator")
+ 		frappe.set_user("test@example.com")
+ 
+-		repair_converted_labels()
++		execute()
+ 
+ 		draft = frappe.parse_json(frappe.db.get_value("Print Format", self.FORMAT_NAME, "draft_data"))
+ 		repaired = frappe.parse_json(draft.format_data)["sections"][0]["columns"][0]["fields"]
+@@ -964,7 +964,7 @@ class TestClassicConverter(IntegrationTestCase):
+ 		self.assertEqual(draft.margin_top, 25)
+ 
+ 	def test_repair_decodes_labels_in_custom_html(self):
+-		from frappe.patches.v16_0.repair_converted_print_formats import repair_converted_labels
++		from frappe.patches.v16_0.repair_converted_labels import execute
+ 
+ 		doc = self.make_classic_format()
+ 		fields = [{"fieldtype": "HTML", "html": "<span>R&amp;D</span><span>In Words :&amp;nbsp;</span>"}]
+@@ -977,7 +977,7 @@ class TestClassicConverter(IntegrationTestCase):
+ 		self.addCleanup(frappe.set_user, "Administrator")
+ 		frappe.set_user("test@example.com")
+ 
+-		repair_converted_labels()
++		execute()
+ 
+ 		format_data = frappe.db.get_value("Print Format", self.FORMAT_NAME, "format_data")
+ 		repaired = frappe.parse_json(format_data)["sections"][0]["columns"][0]["fields"]

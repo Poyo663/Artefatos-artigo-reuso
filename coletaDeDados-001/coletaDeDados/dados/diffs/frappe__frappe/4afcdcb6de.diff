@@ -1,0 +1,157 @@
+diff --git a/frappe/core/doctype/system_settings/system_settings.json b/frappe/core/doctype/system_settings/system_settings.json
+index bec35fc38b..093062677f 100644
+--- a/frappe/core/doctype/system_settings/system_settings.json
++++ b/frappe/core/doctype/system_settings/system_settings.json
+@@ -57,7 +57,6 @@
+   "bypass_restrict_ip_check_if_2fa_enabled",
+   "column_break_bzfr",
+   "two_factor_method",
+-  "lifespan_qrcode_image",
+   "otp_issuer_name",
+   "otp_sms_template",
+   "password_tab",
+@@ -372,13 +371,6 @@
+    "label": "Two Factor Authentication method",
+    "options": "OTP App\nSMS\nEmail"
+   },
+-  {
+-   "depends_on": "eval:doc.enable_two_factor_auth && doc.two_factor_method == \"OTP App\"",
+-   "description": "Time in seconds to retain QR code image on server. Min:<strong>240</strong>",
+-   "fieldname": "lifespan_qrcode_image",
+-   "fieldtype": "Int",
+-   "label": "Expiry time of QR Code Image Page"
+-  },
+   {
+    "default": "Frappe Framework",
+    "depends_on": "enable_two_factor_auth",
+@@ -864,7 +856,7 @@
+  "icon": "fa fa-cog",
+  "issingle": 1,
+  "links": [],
+- "modified": "2026-10-17 15:00:00.000000",
++ "modified": "2026-10-19 22:36:28.316692",
+  "modified_by": "Administrator",
+  "module": "Core",
+  "name": "System Settings",
+diff --git a/frappe/core/doctype/system_settings/system_settings.py b/frappe/core/doctype/system_settings/system_settings.py
+index 34aa32aced..9428c10a68 100644
+--- a/frappe/core/doctype/system_settings/system_settings.py
++++ b/frappe/core/doctype/system_settings/system_settings.py
+@@ -71,7 +71,6 @@ class SystemSettings(Document):
+ 		hide_empty_read_only_fields: DF.Check
+ 		hide_footer_in_auto_email_reports: DF.Check
+ 		language: DF.Link
+-		lifespan_qrcode_image: DF.Int
+ 		link_field_results_limit: DF.Int
+ 		log_api_requests: DF.Check
+ 		login_with_email_link: DF.Check
+diff --git a/frappe/hooks.py b/frappe/hooks.py
+index c11d4265c8..2420502dcc 100644
+--- a/frappe/hooks.py
++++ b/frappe/hooks.py
+@@ -300,7 +300,6 @@ scheduler_events = {
+ 		"frappe.desk.form.document_follow.send_hourly_updates",
+ 		"frappe.website.doctype.personal_data_deletion_request.personal_data_deletion_request.process_data_deletion_request",
+ 		"frappe.core.doctype.prepared_report.prepared_report.expire_stalled_report",
+-		"frappe.twofactor.delete_all_barcodes_for_users",
+ 		"frappe.oauth.delete_oauth2_data",
+ 		"frappe.website.doctype.web_page.web_page.check_publish_status",
+ 		"frappe.desk.utils.delete_old_exported_report_files",
+diff --git a/frappe/patches.txt b/frappe/patches.txt
+index 082ca6ee03..b644baee7b 100644
+--- a/frappe/patches.txt
++++ b/frappe/patches.txt
+@@ -289,6 +289,7 @@ frappe.patches.v16_0.unescape_currency_number_format
+ frappe.patches.v17_0.switch_wkhtmltopdf_to_chrome
+ frappe.patches.v17_0.backfill_file_blobs
+ frappe.patches.v17_0.keep_existing_sites_on_classic_charts
++frappe.patches.v17_0.delete_otp_qr_code_images
+ 
+ 
+ [post_fixture_sync]
+diff --git a/frappe/patches/v17_0/delete_otp_qr_code_images.py b/frappe/patches/v17_0/delete_otp_qr_code_images.py
+new file mode 100644
+index 0000000000..67d31f7868
+--- /dev/null
++++ b/frappe/patches/v17_0/delete_otp_qr_code_images.py
+@@ -0,0 +1,8 @@
++import frappe
++
++
++def execute():
++	"""Old versions saved OTP App QR codes, which contain the OTP secret, as files in Home/Barcodes."""
++	for name in frappe.get_all("File", {"folder": "Home/Barcodes"}, pluck="name"):
++		frappe.delete_doc("File", name, ignore_permissions=True)
++	frappe.delete_doc("File", "Home/Barcodes", ignore_permissions=True)
+diff --git a/frappe/twofactor.py b/frappe/twofactor.py
+index 74d3efc714..74f311b228 100644
+--- a/frappe/twofactor.py
++++ b/frappe/twofactor.py
+@@ -10,7 +10,7 @@ import frappe
+ import frappe.defaults
+ from frappe import _
+ from frappe.permissions import ALL_USER_ROLE
+-from frappe.utils import cint, get_datetime, time_diff_in_seconds
++from frappe.utils import cint
+ from frappe.utils.background_jobs import enqueue
+ from frappe.utils.password import decrypt, encrypt
+ 
+@@ -191,7 +191,6 @@ def confirm_otp_token(login_manager, otp=None, tmp_id=None):
+ 		# show qr code only once
+ 		if not get_default(login_manager.user + "_otplogin"):
+ 			set_default(login_manager.user + "_otplogin", 1)
+-			delete_qrimage(login_manager.user)
+ 		tracker.add_success_attempt()
+ 		return True
+ 	else:
+@@ -365,50 +364,6 @@ def get_qr_svg_code(totp_uri):
+ 	return svg
+ 
+ 
+-def create_barcode_folder():
+-	"""Get Barcodes folder."""
+-	folder_name = "Barcodes"
+-	folder = frappe.db.exists("File", {"file_name": folder_name})
+-	if folder:
+-		return folder
+-	folder = frappe.get_doc({"doctype": "File", "file_name": folder_name, "is_folder": 1, "folder": "Home"})
+-	folder.insert(ignore_permissions=True)
+-	return folder.name
+-
+-
+-def delete_qrimage(user, check_expiry=False):
+-	"""Delete Qrimage when user logs in."""
+-	user_barcodes = frappe.get_all(
+-		"File", {"attached_to_doctype": "User", "attached_to_name": user, "folder": "Home/Barcodes"}
+-	)
+-
+-	for barcode in user_barcodes:
+-		if check_expiry and not should_remove_barcode_image(barcode):
+-			continue
+-		barcode = frappe.get_doc("File", barcode.name)
+-		frappe.delete_doc("File", barcode.name, ignore_permissions=True)
+-
+-
+-def delete_all_barcodes_for_users():
+-	"""Task to delete all barcodes for user."""
+-
+-	users = frappe.get_all("User", {"enabled": 1})
+-	for user in users:
+-		if not two_factor_is_enabled(user=user.name):
+-			continue
+-		delete_qrimage(user.name, check_expiry=True)
+-
+-
+-def should_remove_barcode_image(barcode):
+-	"""Check if it's time to delete barcode image from server."""
+-	if isinstance(barcode, str):
+-		barcode = frappe.get_doc("File", barcode)
+-	lifespan = frappe.get_system_settings("lifespan_qrcode_image") or 240
+-	if time_diff_in_seconds(get_datetime(), barcode.creation) > int(lifespan):
+-		return True
+-	return False
+-
+-
+ def disable():
+ 	frappe.db.set_single_value("System Settings", "enable_two_factor_auth", 0)
+ 

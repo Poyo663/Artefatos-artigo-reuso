@@ -1,0 +1,696 @@
+diff --git a/contributing/samples/integrations/gcp_auth/README.md b/contributing/samples/integrations/gcp_auth/README.md
+index 88a97137..93499973 100644
+--- a/contributing/samples/integrations/gcp_auth/README.md
++++ b/contributing/samples/integrations/gcp_auth/README.md
+@@ -30,6 +30,7 @@ pip install "google-adk[agent-identity]"
+ gcloud auth application-default login
+ export GOOGLE_CLOUD_PROJECT="YOUR_GOOGLE_CLOUD_PROJECT"
+ gcloud auth application-default set-quota-project $GOOGLE_CLOUD_PROJECT
++export GOOGLE_GENAI_USE_ENTERPRISE=true
+ ```
+ 
+ ### 4. Create auth providers
+@@ -155,7 +156,7 @@ maps_tools = McpToolset(
+ ### 1. Test API key and 2LO auth provider using ADK web client
+ 
+ ```bash
+-adk web contributing/samples
++adk web contributing/samples/integrations
+ ```
+ 
+ - On the ADK web UI, select the agent named `gcp_auth` from the dropdown.
+@@ -179,6 +180,8 @@ uvicorn main:app --port 8080 --reload
+ 
+ - Open `http://localhost:8080`. (**Note:** You must use `localhost` and not
+   `127.0.0.1`, as the OAuth redirect URL specifically requires it.)
+-- In the sidebar, configure your GCP Project ID and Location, click "Load Remote
+-  Agents", choose an engine to query, and click "Save & Apply Settings".
++- In the sidebar, select your **Agent Type** (Local Agent or Remote Agent).
++  - For **Local Agent**: Select your local agent module (e.g. `agent`) from the dropdown.
++  - For **Remote Agent**: Configure your GCP Project ID and Location, click "Load Remote Agents", and select an engine.
++- Click "Save & Apply Settings".
+ - Try the 3LO sample query to fetch private playlists.
+diff --git a/contributing/samples/integrations/gcp_auth/client/main.py b/contributing/samples/integrations/gcp_auth/client/main.py
+index 383633da..1f6c1f0d 100644
+--- a/contributing/samples/integrations/gcp_auth/client/main.py
++++ b/contributing/samples/integrations/gcp_auth/client/main.py
+@@ -31,6 +31,7 @@ from fastapi.responses import HTMLResponse
+ from fastapi.responses import StreamingResponse
+ from fastapi.staticfiles import StaticFiles
+ from google.adk.auth import AuthConfig
++from google.adk.runners import InMemoryRunner
+ import google.auth
+ import google.auth.transport.requests
+ from google.genai import types
+@@ -44,8 +45,18 @@ TARGET_HOST = (
+     or "iamconnectorcredentials.googleapis.com"
+ )
+ 
++# Add agent project directory to path to allow importing local agents
++AGENT_PROJECT_DIR = os.environ.get("AGENT_PROJECT_DIR") or os.path.dirname(
++    os.path.dirname(os.path.abspath(__file__))
++)
++if AGENT_PROJECT_DIR not in sys.path:
++  sys.path.append(AGENT_PROJECT_DIR)
++
+ app = FastAPI()
+ 
++# Global cache for local runners to persist session history
++local_runners = {}
++
+ # Mount static files
+ try:
+   app.mount("/static", StaticFiles(directory="static"), name="static")
+@@ -64,28 +75,51 @@ async def get_index():
+     return {"error": str(e)}, 500
+ 
+ 
++# Helper function to stream SSE error messages
++def stream_error(msg: str, tb: str = None):
++  async def err_gen():
++    payload = {"error": msg}
++    if tb:
++      payload["traceback"] = tb
++    yield f"data: {json.dumps(payload)}\n\n"
++
++  return StreamingResponse(err_gen(), media_type="text/event-stream")
++
++
++# List local agents in the agent project directory (e.g. agent.py)
++@app.get("/list_local_agents")
++async def list_local_agents():
++  try:
++    agents = [
++        {
++            "id": f[:-3],
++            "name": f[:-3].replace("_", " ").title(),
++            "import_path": f[:-3],
++        }
++        for f in os.listdir(AGENT_PROJECT_DIR)
++        if f.endswith(".py") and not f.startswith(".") and f != "__init__.py"
++    ]
++    return {"agents": agents}
++  except Exception as e:
++    return {"error": str(e)}
++
++
+ # List remote agents in the given project and location.
+ @app.get("/list_agents")
+ async def list_remote_agents(project_id: str, location: str):
+   try:
+-    client = vertexai.Client(
+-        project=project_id,
+-        location=location,
+-    )
+-    agents = client.agent_engines.list()
+-    agent_list = []
+-    for agent in agents:
+-      name_parts = agent.api_resource.name.split("/")
+-      agent_id = name_parts[-1] if len(name_parts) > 0 else ""
+-
+-      agent_list.append({
+-          "id": agent_id,
+-          "name": agent.api_resource.display_name,
+-          "full_name": agent.api_resource.name,
+-      })
+-    return {"agents": agent_list}
++    client = vertexai.Client(project=project_id, location=location)
++    return {
++        "agents": [
++            {
++                "id": a.api_resource.name.split("/")[-1],
++                "name": a.api_resource.display_name,
++                "full_name": a.api_resource.name,
++            }
++            for a in client.agent_engines.list()
++        ]
++    }
+   except Exception as e:
+-    print(f"Error listing agents: {e}")
+     return {"error": str(e)}
+ 
+ 
+@@ -110,11 +144,11 @@ class ChatRequest(BaseModel):
+   message: str = ""
+   agent_type: str = "remote"
+   local_agent: str = ""
+-  project_id: str = os.environ.get(
++  project_id: Optional[str] = os.environ.get(
+       "GOOGLE_CLOUD_PROJECT", default_project or ""
+   )
+-  location: str = os.environ.get("GOOGLE_CLOUD_LOCATION", "")
+-  agent_id: str = os.environ.get("AGENT_ID", "")
++  location: Optional[str] = os.environ.get("GOOGLE_CLOUD_LOCATION", "")
++  agent_id: Optional[str] = os.environ.get("AGENT_ID", "")
+   user_id: str = "default_user_id"
+   session_id: Optional[str] = None
+   is_auth_resume: Optional[bool] = False
+@@ -128,83 +162,88 @@ async def chat(request: ChatRequest, response: Response):
+   session_id = request.session_id or str(uuid.uuid4())
+   current_agent = None
+   client = None
++  local_runner = None
++
++  if request.agent_type == "local":
++    if not request.local_agent:
++      return stream_error("No local agent specified.")
++
++    # Validate that the local agent exists in the project directory
++    agent_file = os.path.join(AGENT_PROJECT_DIR, f"{request.local_agent}.py")
++    if not os.path.exists(agent_file):
++      return stream_error(
++          f"Local agent module {request.local_agent} not found in"
++          f" {AGENT_PROJECT_DIR}."
++      )
+ 
+-  client = vertexai.Client(
+-      project=request.project_id,
+-      location=request.location,
+-  )
+-  remote_agent_name = (
+-      f"projects/{request.project_id}/locations/{request.location}"
+-      f"/reasoningEngines/{request.agent_id}"
+-  )
+-  try:
+-    current_agent = client.agent_engines.get(name=remote_agent_name)
+-  except Exception as e:
+-    import traceback
+-
+-    tb_str = traceback.format_exc()
+-    err_str = str(e)
+-
+-    async def error_generator():
+-      err_data = {
+-          "error": f"Failed to load remote agent: {err_str}",
+-          "traceback": tb_str,
+-      }
+-      yield f"data: {json.dumps(err_data)}\n\n"
+-
+-    return StreamingResponse(error_generator(), media_type="text/event-stream")
+-
+-  if not request.session_id and current_agent:
+     try:
+-      if hasattr(current_agent, "async_create_session"):
+-        print(f"DEBUG: Creating async session for {request.user_id}")
+-        session_obj = await current_agent.async_create_session(
+-            user_id=request.user_id
+-        )
++      # Use cached runner if available to persist session history
++      if request.local_agent in local_runners:
++        local_runner = local_runners[request.local_agent]
+       else:
+-        session_obj = current_agent.create_session(user_id=request.user_id)
+-      session_id = (
+-          session_obj.id
+-          if hasattr(session_obj, "id")
+-          else session_obj.get("id")
+-      )
+-
+-      client = vertexai.Client(
+-          project=request.project_id,
+-          location=request.location,
++        module = importlib.import_module(request.local_agent)
++        app_obj = getattr(module, "app", None)
++        if not app_obj:
++          return stream_error(
++              f"Local agent module {request.local_agent} has no app attribute."
++          )
++        local_runner = InMemoryRunner(app=app_obj)
++        local_runner.auto_create_session = True
++        local_runners[request.local_agent] = local_runner
++    except Exception as e:
++      return stream_error(
++          f"Failed to load local agent {request.local_agent}: {e}",
++          traceback.format_exc(),
+       )
+-      current_agent = client.agent_engines.get(name=remote_agent_name)
++  else:
++    client = vertexai.Client(
++        project=request.project_id, location=request.location
++    )
++    remote_name = (
++        f"projects/{request.project_id}/locations/{request.location}"
++        f"/reasoningEngines/{request.agent_id}"
++    )
++    try:
++      current_agent = client.agent_engines.get(name=remote_name)
+     except Exception as e:
+-      import traceback
+-
+-      print(f"Failed to create session: {e}")
+-      tb_str = traceback.format_exc()
+-      err_str = str(e)
+-
+-      async def error_generator():
+-        err_data = {
+-            "error": f"Failed to create session: {err_str}",
+-            "traceback": tb_str,
+-        }
+-        yield f"data: {json.dumps(err_data)}\n\n"
+-
+-      return StreamingResponse(
+-          error_generator(), media_type="text/event-stream"
++      return stream_error(
++          f"Failed to load remote agent: {e}", traceback.format_exc()
+       )
+ 
++    if not request.session_id and current_agent:
++      try:
++        session_obj = (
++            await current_agent.async_create_session(user_id=request.user_id)
++            if hasattr(current_agent, "async_create_session")
++            else current_agent.create_session(user_id=request.user_id)
++        )
++        session_id = (
++            getattr(session_obj, "id", None)
++            or (
++                session_obj.get("id") if isinstance(session_obj, dict) else None
++            )
++            or session_id
++        )
++        client = vertexai.Client(
++            project=request.project_id, location=request.location
++        )
++        current_agent = client.agent_engines.get(name=remote_name)
++      except Exception as e:
++        return stream_error(
++            f"Failed to create session: {e}", traceback.format_exc()
++        )
++
+   response.set_cookie(
+       key="session_id", value=session_id, httponly=True, samesite="lax"
+   )
+-  print(f"Set session_id cookie: {session_id}")
+ 
+   def process_agent_event(event):
+-    # 1. Normalize the event object into a standard Python dictionary
+-    # representation.
+     if hasattr(event, "model_dump"):
+-      if "mode" in event.model_dump.__code__.co_varnames:
+-        event_data = event.model_dump(mode="json")
+-      else:
+-        event_data = event.model_dump()
++      event_data = (
++          event.model_dump(mode="json")
++          if "mode" in event.model_dump.__code__.co_varnames
++          else event.model_dump()
++      )
+     elif hasattr(event, "dict"):
+       event_data = event.dict()
+     elif hasattr(event, "to_dict"):
+@@ -217,15 +256,12 @@ async def chat(request: ChatRequest, response: Response):
+       except Exception:
+         event_data = {"text": str(event)}
+ 
+-    # 2. Extract message content and check for long-running tool calls.
+-    print(f"DEBUG: event_data: {event_data}")
+     content = event_data.get("content", {})
+     parts = content.get("parts", []) if isinstance(content, dict) else []
+     long_running = event_data.get("long_running_tool_ids") or event_data.get(
+         "longRunningToolIds", []
+     )
+ 
+-    # 3. Scan tool calls for the special 'adk_request_credential' wrapper tool.
+     for part in parts:
+       fc = (
+           (part.get("function_call") or part.get("functionCall"))
+@@ -235,29 +271,33 @@ async def chat(request: ChatRequest, response: Response):
+       if fc and fc.get("name") == "adk_request_credential":
+         fc_id = fc.get("id")
+         if not long_running or fc_id in long_running:
+-          print("--> Authentication required by agent.")
+           try:
+             args = fc.get("args", {})
+             cfg_data = args.get("authConfig") or args.get("auth_config")
+             if cfg_data:
+-              # Parse auth configuration and extract OAuth URI/nonce for popup.
+-              if isinstance(cfg_data, dict):
+-                auth_config = AuthConfig.model_validate(cfg_data)
+-              else:
+-                auth_config = cfg_data
++              auth_config = (
++                  AuthConfig.model_validate(cfg_data)
++                  if isinstance(cfg_data, dict)
++                  else cfg_data
++              )
+               auth_uri, consent_nonce = handle_adk_request_credential(
+                   auth_config
+               )
+               if auth_uri:
+-                event_data["popup_auth_uri"] = auth_uri
+-                event_data["auth_request_function_call_id"] = fc_id
+-                if hasattr(auth_config, "model_dump"):
+-                  event_data["auth_config"] = auth_config.model_dump()
+-                elif hasattr(auth_config, "dict"):
+-                  event_data["auth_config"] = auth_config.dict()
+-                else:
+-                  event_data["auth_config"] = auth_config
+-                event_data["consent_nonce"] = consent_nonce
++                event_data.update({
++                    "popup_auth_uri": auth_uri,
++                    "auth_request_function_call_id": fc_id,
++                    "auth_config": (
++                        auth_config.model_dump()
++                        if hasattr(auth_config, "model_dump")
++                        else (
++                            auth_config.dict()
++                            if hasattr(auth_config, "dict")
++                            else auth_config
++                        )
++                    ),
++                    "consent_nonce": consent_nonce,
++                })
+           except Exception as e:
+             print(f"Error processing auth wrapper: {e}")
+           break
+@@ -265,18 +305,15 @@ async def chat(request: ChatRequest, response: Response):
+     return event_data
+ 
+   async def event_generator():
+-    # Keep vertexai Client alive during async streaming to prevent httpx client
+-    # from being closed by GC
+     _ = client
+     yield f"data: {json.dumps({'session_id': session_id})}\n\n"
+ 
+-    message_to_send = request.message
+     if (
+         request.is_auth_resume
+         and request.auth_request_function_call_id
+         and request.auth_config
+     ):
+-      auth_content = types.Content(
++      message_to_send = types.Content(
+           role="user",
+           parts=[
+               types.Part(
+@@ -288,31 +325,36 @@ async def chat(request: ChatRequest, response: Response):
+               )
+           ],
+       )
+-      message_to_send = auth_content
+     else:
+       message_to_send = types.Content(
+           role="user", parts=[types.Part(text=request.message)]
+       )
+ 
+     try:
+-      if hasattr(message_to_send, "model_dump"):
+-        dumped_msg = message_to_send.model_dump(exclude_none=True)
+-      else:
+-        dumped_msg = message_to_send.dict(exclude_none=True)
+-
+-      async for event in current_agent.async_stream_query(
+-          user_id=request.user_id,
+-          message=dumped_msg,
+-          session_id=session_id,
+-      ):
+-        event_data = process_agent_event(event)
+-        yield f"data: {json.dumps(event_data)}\n\n"
++      if request.agent_type == "local" and local_runner:
++        async for event in local_runner.run_async(
++            user_id=request.user_id,
++            session_id=session_id,
++            new_message=message_to_send,
++        ):
++          yield f"data: {json.dumps(process_agent_event(event))}\n\n"
++      elif current_agent:
++        dumped_msg = (
++            message_to_send.model_dump(exclude_none=True)
++            if hasattr(message_to_send, "model_dump")
++            else message_to_send.dict(exclude_none=True)
++        )
++        async for event in current_agent.async_stream_query(
++            user_id=request.user_id,
++            message=dumped_msg,
++            session_id=session_id,
++        ):
++          yield f"data: {json.dumps(process_agent_event(event))}\n\n"
+     except Exception as e:
+-      import traceback
+-
+-      tb_str = traceback.format_exc()
+-      err_data = {"error": str(e), "traceback": tb_str}
+-      yield f"data: {json.dumps(err_data)}\n\n"
++      yield (
++          "data:"
++          f" {json.dumps({'error': str(e), 'traceback': traceback.format_exc()})}\n\n"
++      )
+ 
+   return StreamingResponse(event_generator(), media_type="text/event-stream")
+ 
+diff --git a/contributing/samples/integrations/gcp_auth/client/requirements.txt b/contributing/samples/integrations/gcp_auth/client/requirements.txt
+index 2a9088d1..2f7f4672 100644
+--- a/contributing/samples/integrations/gcp_auth/client/requirements.txt
++++ b/contributing/samples/integrations/gcp_auth/client/requirements.txt
+@@ -1,6 +1,6 @@
+ fastapi
+-google-adk[agent-engine,agent-identity]
++google-adk[agent-engine,agent-identity,mcp]
+ google-auth
+-google-cloud-aiplatform
++google-cloud-aiplatform[agent-engines]>=1.148.1
+ httpx
+ uvicorn
+diff --git a/contributing/samples/integrations/gcp_auth/client/static/index.html b/contributing/samples/integrations/gcp_auth/client/static/index.html
+index 0f9c450d..cf30dcb3 100644
+--- a/contributing/samples/integrations/gcp_auth/client/static/index.html
++++ b/contributing/samples/integrations/gcp_auth/client/static/index.html
+@@ -22,6 +22,26 @@
+           <h2>Configuration Settings</h2>
+         </div>
+         <div class="settings-form">
++          <!-- Agent Type Selection -->
++          <md-outlined-select id="agent-type-select" label="Agent Type">
++            <md-select-option value="local">
++              <div slot="headline">Local Agent</div>
++            </md-select-option>
++            <md-select-option value="remote" selected>
++              <div slot="headline">Remote Agent (Vertex AI)</div>
++            </md-select-option>
++          </md-outlined-select>
++
++          <!-- Local Agent Settings -->
++          <div id="local-settings" style="display: none;">
++            <md-outlined-select id="local-agent-select" label="Select Local Agent">
++              <md-select-option value="">
++                <div slot="headline">Select an agent...</div>
++              </md-select-option>
++            </md-outlined-select>
++            <input type="hidden" id="local-agent" />
++          </div>
++
+           <!-- Remote Agent Settings -->
+           <div id="remote-settings">
+             <md-outlined-text-field
+@@ -72,15 +92,19 @@
+                 <span class="info-label">Mode:</span>
+                 <span class="info-value" id="info-agent-mode">Remote Vertex AI</span>
+               </div>
+-              <div class="info-row">
++              <div class="info-row" id="info-row-local-agent" style="display: none;">
++                <span class="info-label">Local Agent:</span>
++                <span class="info-value" id="info-local-agent">-</span>
++              </div>
++              <div class="info-row" id="info-row-project-id">
+                 <span class="info-label">Project ID:</span>
+                 <span class="info-value" id="info-project-id">-</span>
+               </div>
+-              <div class="info-row">
++              <div class="info-row" id="info-row-location">
+                 <span class="info-label">Location:</span>
+                 <span class="info-value" id="info-location">-</span>
+               </div>
+-              <div class="info-row">
++              <div class="info-row" id="info-row-agent-id">
+                 <span class="info-label">Target ID:</span>
+                 <span class="info-value" id="info-agent-id">-</span>
+               </div>
+diff --git a/contributing/samples/integrations/gcp_auth/client/static/script.js b/contributing/samples/integrations/gcp_auth/client/static/script.js
+index 90ed5979..3678726c 100644
+--- a/contributing/samples/integrations/gcp_auth/client/static/script.js
++++ b/contributing/samples/integrations/gcp_auth/client/static/script.js
+@@ -21,20 +21,31 @@ $(function() {
+ 
+   /**
+    * Updates the active agent profile information panel in the sidebar
+-   * based on the currently selected remote agent and user ID configurations.
++   * based on the currently selected agent mode, local or remote parameters.
+    */
+   const updateAgentInfoPane = () => {
+-    const projectId = $('#project-id').val();
+-    const location = $('#location').val();
+-    const agentId = $('#agent-id').val() || $('#agent-select').val();
++    const isLocal = ($('#agent-type-select').val() || 'remote') === 'local';
+     const userId = $('#user-id').val() || 'default_user_id';
+ 
+-    $('#info-agent-mode').text('Remote Vertex AI');
+-    $('#info-project-id').text(projectId || '-');
+-    $('#info-location').text(location || '-');
+-    $('#info-agent-id').text(agentId || '-');
++    if (isLocal) {
++      const localAgent = $('#local-agent').val() || $('#local-agent-select').val();
++      $('#info-agent-mode').text('Local Agent');
++      $('#info-local-agent').text(localAgent || '-');
++    } else {
++      const projectId = $('#project-id').val();
++      const location = $('#location').val();
++      const agentId = $('#agent-id').val() || $('#agent-select').val();
++
++      $('#info-agent-mode').text('Remote Vertex AI');
++      $('#info-project-id').text(projectId || '-');
++      $('#info-location').text(location || '-');
++      $('#info-agent-id').text(agentId || '-');
++    }
++
++    $('#info-row-local-agent').toggle(isLocal);
++    $('#info-row-project-id, #info-row-location, #info-row-agent-id').toggle(!isLocal);
+     $('#info-session-id').text(currentSessionId || 'No active session');
+-    $('#info-user-id').text(userId || 'default_user_id');
++    $('#info-user-id').text(userId);
+   };
+ 
+   /**
+@@ -45,12 +56,56 @@ $(function() {
+     $messagesContainer.html(`
+             <div class="message system-message">
+                 <div class="message-content">
+-                    Hi! I am your AI Assistant. Configure your target remote agent in the panel on the left, and type a query below to load the sandbox stream.
++                    Hi! I am your AI Assistant. Configure your target agent in the panel on the left, and type a query below to load the sandbox stream.
+                 </div>
+             </div>
+         `);
+   };
+ 
++  const onAgentConfigChange = () => {
++    currentSessionId = null;
++    resetChatFeed();
++    updateAgentInfoPane();
++  };
++
++  /**
++   * Asynchronously fetches the list of available local agents from the backend
++   * API and populates the local agent selection dropdown.
++   */
++  function loadLocalAgents(showAlert = false) {
++    const $localSelect = $('#local-agent-select');
++
++    $.getJSON('/list_local_agents')
++        .done(data => {
++          if (data.error) {
++            if (showAlert) alert(`Local Agent Error: ${data.error}`);
++            console.error(`Local agent fetch error: ${data.error}`);
++          } else if (data.agents) {
++            $localSelect.html('<md-select-option value=""><div slot="headline">Select an agent...</div></md-select-option>');
++            data.agents.forEach(agent => {
++              $localSelect.append(
++                  $('<md-select-option>').val(agent.id).append(
++                      $('<div>').attr('slot', 'headline').text(`${agent.name} (${agent.id}.py)`)
++                  )
++              );
++            });
++
++            const currentLocalAgent = $('#local-agent').val();
++            if (currentLocalAgent) {
++              $localSelect.val(currentLocalAgent);
++            } else if (data.agents.length > 0) {
++              $localSelect.val(data.agents[0].id);
++              $('#local-agent').val(data.agents[0].id);
++            }
++            updateAgentInfoPane();
++          }
++        })
++        .fail((jqXHR, textStatus, errorThrown) => {
++          console.error('Failed to load local agents:', errorThrown);
++          if (showAlert) alert('Failed to communicate with local agent directory.');
++        });
++  }
++
+   /**
+    * Asynchronously fetches the list of available remote agents from the backend
+    * API and populates the remote agent selection dropdown.
+@@ -102,12 +157,22 @@ $(function() {
+         });
+   }
+ 
++  $('#agent-type-select').on('change', function() {
++    const isLocal = $(this).val() === 'local';
++    $('#local-settings').toggle(isLocal);
++    $('#remote-settings').toggle(!isLocal);
++    if (isLocal) loadLocalAgents();
++    onAgentConfigChange();
++  });
++
++  $('#local-agent-select').on('change', function() {
++    $('#local-agent').val($(this).val());
++    onAgentConfigChange();
++  });
++
+   $('#agent-select').on('change', function() {
+-    const selectedId = $(this).val();
+-    $('#agent-id').val(selectedId);
+-    currentSessionId = null;
+-    resetChatFeed();
+-    updateAgentInfoPane();
++    $('#agent-id').val($(this).val());
++    onAgentConfigChange();
+   });
+ 
+   /**
+@@ -115,24 +180,35 @@ $(function() {
+    * and updates the active agent profile panel accordingly.
+    */
+   const loadSettings = () => {
++    const agentType = 'remote';
+     const projectId = '';
+     const location = '';
+     const agentId = '';
+     const userId = 'default_user_id';
+ 
++    $('#agent-type-select').val(agentType);
+     $('#project-id').val(projectId);
+     $('#location').val(location);
+     $('#agent-id').val(agentId);
+     $('#user-id').val(userId);
+ 
++    loadLocalAgents();
+     updateAgentInfoPane();
+   };
+ 
+   // Apply configs to active session
+   $('#save-settings').on('click', () => {
+-    const selectVal = $('#agent-select').val();
+-    if (selectVal) {
+-      $('#agent-id').val(selectVal);
++    const agentType = $('#agent-type-select').val();
++    if (agentType === 'remote') {
++      const selectVal = $('#agent-select').val();
++      if (selectVal) {
++        $('#agent-id').val(selectVal);
++      }
++    } else {
++      const selectVal = $('#local-agent-select').val();
++      if (selectVal) {
++        $('#local-agent').val(selectVal);
++      }
+     }
+ 
+     currentSessionId = null;
+@@ -212,12 +288,12 @@ $(function() {
+       $contentDiv = $agentMessageDiv.find('.message-content');
+     }
+ 
+-    const agentType = 'remote';
+-    const localAgent = '';
+-    const projectId = $('#project-id').val();
+-    const location = $('#location').val();
+-    const agentId = $('#agent-id').val() || $('#agent-select').val();
+-    const userId = $('#user-id').val();
++    const agentType = $('#agent-type-select').val() || 'remote';
++    const localAgent = $('#local-agent').val() || $('#local-agent-select').val() || '';
++    const projectId = $('#project-id').val() || '';
++    const location = $('#location').val() || '';
++    const agentId = $('#agent-id').val() || $('#agent-select').val() || '';
++    const userId = $('#user-id').val() || 'default_user_id';
+ 
+     const formatAgentText = (inputVal) => {
+       if (typeof inputVal !== 'string') return inputVal;

@@ -1,0 +1,847 @@
+diff --git a/python_modules/libraries/dagster-databricks/dagster_databricks/__init__.py b/python_modules/libraries/dagster-databricks/dagster_databricks/__init__.py
+index b5aa70a9b3..434a315b46 100644
+--- a/python_modules/libraries/dagster-databricks/dagster_databricks/__init__.py
++++ b/python_modules/libraries/dagster-databricks/dagster_databricks/__init__.py
+@@ -16,8 +16,8 @@
+     DatabricksPySparkStepLauncher,
+     databricks_pyspark_step_launcher,
+ )
++from .ops import create_databricks_job_op
+ from .resources import databricks_client
+-from .solids import create_databricks_job_op
+ from .types import (
+     DATABRICKS_RUN_TERMINATED_STATES,
+     DatabricksRunLifeCycleState,
+diff --git a/python_modules/libraries/dagster-databricks/dagster_databricks/ops.py b/python_modules/libraries/dagster-databricks/dagster_databricks/ops.py
+new file mode 100644
+index 0000000000..72d40cefe7
+--- /dev/null
++++ b/python_modules/libraries/dagster-databricks/dagster_databricks/ops.py
+@@ -0,0 +1,135 @@
++from dagster import (
++    Field,
++    In,
++    Nothing,
++    Out,
++    Permissive,
++    _check as check,
++    op,
++)
++
++from .databricks import wait_for_run_to_complete
++
++_START = "start"
++
++_DEFAULT_POLL_INTERVAL = 10
++# wait at most 24 hours by default for run execution
++_DEFAULT_RUN_MAX_WAIT_TIME_SEC = 24 * 60 * 60
++
++
++def create_databricks_job_op(
++    name="databricks_job",
++    num_inputs=1,
++    description=None,
++    required_resource_keys=frozenset(["databricks_client"]),
++):
++    """
++    Creates an op that launches a databricks job (not to be confused with Dagster's job API).
++
++    As config, the op accepts a blob of the form described in Databricks' job API:
++    https://docs.databricks.com/dev-tools/api/latest/jobs.html.
++
++    Returns:
++        OpDefinition: An op definition.
++
++    Example:
++
++        .. code-block:: python
++
++            from dagster import job
++            from dagster_databricks import create_databricks_job_op, databricks_client
++
++            sparkpi = create_databricks_job_op().configured(
++                {
++                    "job": {
++                        "run_name": "SparkPi Python job",
++                        "new_cluster": {
++                            "spark_version": "7.3.x-scala2.12",
++                            "node_type_id": "i3.xlarge",
++                            "num_workers": 2,
++                        },
++                        "spark_python_task": {"python_file": "dbfs:/docs/pi.py", "parameters": ["10"]},
++                    }
++                },
++                name="sparkpi",
++            )
++
++            @job(
++                resource_defs={
++                    "databricks_client": databricks_client.configured(
++                        {"host": "my.workspace.url", "token": "my.access.token"}
++                    )
++                }
++            )
++            def do_stuff():
++                sparkpi()
++    """
++    check.str_param(name, "name")
++    check.opt_str_param(description, "description")
++    check.int_param(num_inputs, "num_inputs")
++    check.set_param(required_resource_keys, "required_resource_keys", of_type=str)
++
++    ins = {"input_" + str(i): In(Nothing) for i in range(num_inputs)}
++
++    @op(
++        name=name,
++        description=description,
++        config_schema={
++            "job": Field(
++                Permissive(),
++                description=(
++                    "Databricks job run configuration, in the form described in Databricks' job"
++                    " API: https://docs.databricks.com/dev-tools/api/latest/jobs.html"
++                ),
++            ),
++            "poll_interval_sec": Field(
++                float,
++                description="Check whether the job is done at this interval.",
++                default_value=_DEFAULT_POLL_INTERVAL,
++            ),
++            "max_wait_time_sec": Field(
++                float,
++                description="If the job is not complete after this length of time, raise an error.",
++                default_value=_DEFAULT_RUN_MAX_WAIT_TIME_SEC,
++            ),
++        },
++        ins=ins,
++        out=Out(Nothing),
++        required_resource_keys=required_resource_keys,
++        tags={"kind": "databricks"},
++    )
++    def databricks_fn(context):
++        job_config = context.op_config["job"]
++        databricks_client = context.resources.databricks_client
++        run_id = databricks_client.submit_run(**job_config)
++
++        context.log.info(
++            "Launched databricks job with run id {run_id}. UI: {url}. Waiting to run to"
++            " completion...".format(
++                run_id=run_id, url=create_ui_url(databricks_client, context.op_config)
++            )
++        )
++        wait_for_run_to_complete(
++            databricks_client,
++            context.log,
++            run_id,
++            context.op_config["poll_interval_sec"],
++            context.op_config["max_wait_time_sec"],
++        )
++
++    return databricks_fn
++
++
++def create_ui_url(databricks_client, op_config):
++    host = databricks_client.host
++    workspace_id = databricks_client.workspace_id or "<workspace_id>"
++    if "existing_cluster_id" in op_config["job"]:
++        return "https://{host}/?o={workspace_id}#/setting/clusters/{cluster_id}/sparkUi".format(
++            host=host,
++            workspace_id=workspace_id,
++            cluster_id=op_config["job"]["existing_cluster_id"],
++        )
++    else:
++        return "https://{host}/?o={workspace_id}#joblist".format(
++            host=host, workspace_id=workspace_id
++        )
+diff --git a/python_modules/libraries/dagster-databricks/dagster_databricks/solids.py b/python_modules/libraries/dagster-databricks/dagster_databricks/solids.py
+deleted file mode 100644
+index 72d40cefe7..0000000000
+--- a/python_modules/libraries/dagster-databricks/dagster_databricks/solids.py
++++ /dev/null
+@@ -1,135 +0,0 @@
+-from dagster import (
+-    Field,
+-    In,
+-    Nothing,
+-    Out,
+-    Permissive,
+-    _check as check,
+-    op,
+-)
+-
+-from .databricks import wait_for_run_to_complete
+-
+-_START = "start"
+-
+-_DEFAULT_POLL_INTERVAL = 10
+-# wait at most 24 hours by default for run execution
+-_DEFAULT_RUN_MAX_WAIT_TIME_SEC = 24 * 60 * 60
+-
+-
+-def create_databricks_job_op(
+-    name="databricks_job",
+-    num_inputs=1,
+-    description=None,
+-    required_resource_keys=frozenset(["databricks_client"]),
+-):
+-    """
+-    Creates an op that launches a databricks job (not to be confused with Dagster's job API).
+-
+-    As config, the op accepts a blob of the form described in Databricks' job API:
+-    https://docs.databricks.com/dev-tools/api/latest/jobs.html.
+-
+-    Returns:
+-        OpDefinition: An op definition.
+-
+-    Example:
+-
+-        .. code-block:: python
+-
+-            from dagster import job
+-            from dagster_databricks import create_databricks_job_op, databricks_client
+-
+-            sparkpi = create_databricks_job_op().configured(
+-                {
+-                    "job": {
+-                        "run_name": "SparkPi Python job",
+-                        "new_cluster": {
+-                            "spark_version": "7.3.x-scala2.12",
+-                            "node_type_id": "i3.xlarge",
+-                            "num_workers": 2,
+-                        },
+-                        "spark_python_task": {"python_file": "dbfs:/docs/pi.py", "parameters": ["10"]},
+-                    }
+-                },
+-                name="sparkpi",
+-            )
+-
+-            @job(
+-                resource_defs={
+-                    "databricks_client": databricks_client.configured(
+-                        {"host": "my.workspace.url", "token": "my.access.token"}
+-                    )
+-                }
+-            )
+-            def do_stuff():
+-                sparkpi()
+-    """
+-    check.str_param(name, "name")
+-    check.opt_str_param(description, "description")
+-    check.int_param(num_inputs, "num_inputs")
+-    check.set_param(required_resource_keys, "required_resource_keys", of_type=str)
+-
+-    ins = {"input_" + str(i): In(Nothing) for i in range(num_inputs)}
+-
+-    @op(
+-        name=name,
+-        description=description,
+-        config_schema={
+-            "job": Field(
+-                Permissive(),
+-                description=(
+-                    "Databricks job run configuration, in the form described in Databricks' job"
+-                    " API: https://docs.databricks.com/dev-tools/api/latest/jobs.html"
+-                ),
+-            ),
+-            "poll_interval_sec": Field(
+-                float,
+-                description="Check whether the job is done at this interval.",
+-                default_value=_DEFAULT_POLL_INTERVAL,
+-            ),
+-            "max_wait_time_sec": Field(
+-                float,
+-                description="If the job is not complete after this length of time, raise an error.",
+-                default_value=_DEFAULT_RUN_MAX_WAIT_TIME_SEC,
+-            ),
+-        },
+-        ins=ins,
+-        out=Out(Nothing),
+-        required_resource_keys=required_resource_keys,
+-        tags={"kind": "databricks"},
+-    )
+-    def databricks_fn(context):
+-        job_config = context.op_config["job"]
+-        databricks_client = context.resources.databricks_client
+-        run_id = databricks_client.submit_run(**job_config)
+-
+-        context.log.info(
+-            "Launched databricks job with run id {run_id}. UI: {url}. Waiting to run to"
+-            " completion...".format(
+-                run_id=run_id, url=create_ui_url(databricks_client, context.op_config)
+-            )
+-        )
+-        wait_for_run_to_complete(
+-            databricks_client,
+-            context.log,
+-            run_id,
+-            context.op_config["poll_interval_sec"],
+-            context.op_config["max_wait_time_sec"],
+-        )
+-
+-    return databricks_fn
+-
+-
+-def create_ui_url(databricks_client, op_config):
+-    host = databricks_client.host
+-    workspace_id = databricks_client.workspace_id or "<workspace_id>"
+-    if "existing_cluster_id" in op_config["job"]:
+-        return "https://{host}/?o={workspace_id}#/setting/clusters/{cluster_id}/sparkUi".format(
+-            host=host,
+-            workspace_id=workspace_id,
+-            cluster_id=op_config["job"]["existing_cluster_id"],
+-        )
+-    else:
+-        return "https://{host}/?o={workspace_id}#joblist".format(
+-            host=host, workspace_id=workspace_id
+-        )
+diff --git a/python_modules/libraries/dagster-databricks/dagster_databricks_tests/requirements.txt b/python_modules/libraries/dagster-databricks/dagster_databricks_tests/requirements.txt
+deleted file mode 100644
+index 886714e365..0000000000
+--- a/python_modules/libraries/dagster-databricks/dagster_databricks_tests/requirements.txt
++++ /dev/null
+@@ -1,7 +0,0 @@
+-dagster
+-dagit
+-dagster_databricks
+-dagster_pyspark
+-dagster_spark
+-databricks_api
+-pytest
+diff --git a/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_ops.py b/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_ops.py
+new file mode 100644
+index 0000000000..4a8c3bedbe
+--- /dev/null
++++ b/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_ops.py
+@@ -0,0 +1,84 @@
++from unittest import mock
++
++import pytest
++from dagster import job
++from dagster_databricks import create_databricks_job_op, databricks_client
++from dagster_databricks.databricks import DatabricksRunState
++from dagster_databricks.ops import create_ui_url
++from dagster_databricks.types import DatabricksRunLifeCycleState, DatabricksRunResultState
++
++
++@pytest.mark.parametrize("job_creator", [create_databricks_job_op])
++@mock.patch("dagster_databricks.databricks.DatabricksClient.get_run_state")
++@mock.patch("dagster_databricks.databricks.DatabricksClient.submit_run")
++def test_run_create_databricks_job_op(
++    mock_submit_run, mock_get_run_state, databricks_run_config, job_creator
++):
++    @job(
++        resource_defs={
++            "databricks_client": databricks_client.configured({"host": "a", "token": "fdshj"})
++        }
++    )
++    def test_job():
++        job_creator(num_inputs=0).configured(
++            {"job": databricks_run_config, "poll_interval_sec": 0.01}, "test"
++        )()
++
++    RUN_ID = 1
++    mock_submit_run.return_value = RUN_ID
++    mock_get_run_state.return_value = DatabricksRunState(
++        state_message="",
++        result_state=DatabricksRunResultState.Success,
++        life_cycle_state=DatabricksRunLifeCycleState.Terminated,
++    )
++
++    result = test_job.execute_in_process()
++    assert result.success
++
++    assert mock_submit_run.call_count == 1
++    assert mock_submit_run.call_args_list[0] == (databricks_run_config,)
++    assert mock_get_run_state.call_count == 1
++    assert mock_get_run_state.call_args[0][0] == RUN_ID
++
++
++@pytest.mark.parametrize("job_creator", [create_databricks_job_op])
++def test_create_databricks_job_args(job_creator):
++    assert job_creator().name == "databricks_job"
++    assert job_creator("my_name").name == "my_name"
++    assert len(job_creator().input_defs) == 1
++    assert len(job_creator(num_inputs=2).input_defs) == 2
++    assert len(job_creator().output_defs) == 1
++
++
++@pytest.mark.parametrize(
++    "host, config, workspace_id, expected",
++    [
++        (
++            "abc123.cloud.databricks.com",
++            {"job": {"existing_cluster_id": "fdsa453fd"}},
++            None,
++            "https://abc123.cloud.databricks.com/?o=<workspace_id>#/setting/clusters/fdsa453fd/sparkUi",
++        ),
++        (
++            "abc123.cloud.databricks.com",
++            {"job": {"existing_cluster_id": "fdsa453fd"}},
++            "56789",
++            "https://abc123.cloud.databricks.com/?o=56789#/setting/clusters/fdsa453fd/sparkUi",
++        ),
++        (
++            "abc123.cloud.databricks.com",
++            {"job": {}},
++            None,
++            "https://abc123.cloud.databricks.com/?o=<workspace_id>#joblist",
++        ),
++        (
++            "abc123.cloud.databricks.com",
++            {"job": {}},
++            "56789",
++            "https://abc123.cloud.databricks.com/?o=56789#joblist",
++        ),
++    ],
++)
++def test_create_ui_url(host, config, workspace_id, expected):
++    client = mock.MagicMock(host=host, workspace_id=workspace_id)
++    assert create_ui_url(client, config) == expected
+diff --git a/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_pyspark.py b/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_pyspark.py
+index ef91858f8b..e62020d2bb 100644
+--- a/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_pyspark.py
++++ b/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_pyspark.py
+@@ -3,17 +3,9 @@
+ from unittest import mock
+ 
+ import pytest
+-from dagster import fs_io_manager, reconstructable
++from dagster import In, Out, execute_job, fs_io_manager, graph, op, reconstructable
+ from dagster._core.definitions.no_step_launcher import no_step_launcher
+ from dagster._core.test_utils import instance_for_test
+-from dagster._legacy import (
+-    InputDefinition,
+-    ModeDefinition,
+-    OutputDefinition,
+-    execute_pipeline,
+-    pipeline,
+-    solid,
+-)
+ from dagster._utils.merger import deep_merge_dicts
+ from dagster_aws.s3 import s3_pickle_io_manager, s3_resource
+ from dagster_azure.adls2 import adls2_pickle_io_manager, adls2_resource
+@@ -71,11 +63,11 @@
+ }
+ 
+ 
+-@solid(
+-    output_defs=[OutputDefinition(DataFrame)],
++@op(
++    out=Out(dagster_type=DataFrame),
+     required_resource_keys={"pyspark_step_launcher", "pyspark"},
+ )
+-def make_df_solid(context):
++def make_df_op(context):
+     schema = StructType([StructField("name", StringType()), StructField("age", IntegerType())])
+     rows = [
+         Row(name="John", age=19),
+@@ -85,85 +77,90 @@ def make_df_solid(context):
+     return context.resources.pyspark.spark_session.createDataFrame(rows, schema)
+ 
+ 
+-@solid(
++@op(
+     name="blah",
+     description="this is a test",
+     config_schema={"foo": str, "bar": int},
+-    input_defs=[InputDefinition("people", DataFrame)],
+-    output_defs=[OutputDefinition(DataFrame)],
++    ins={"people": In(dagster_type=DataFrame)},
++    out=Out(dagster_type=DataFrame),
+     required_resource_keys={"pyspark_step_launcher"},
+ )
+-def filter_df_solid(_, people):
++def filter_df_op(_, people):
+     return people.filter(people["age"] < 30)
+ 
+ 
+-MODE_DEFS = [
+-    ModeDefinition(
+-        "prod_adls2",
+-        resource_defs={
+-            "pyspark_step_launcher": databricks_pyspark_step_launcher,
+-            "pyspark": pyspark_resource,
+-            "adls2": adls2_resource,
+-            "io_manager": adls2_pickle_io_manager,
+-        },
+-    ),
+-    ModeDefinition(
+-        "prod_s3",
+-        resource_defs={
+-            "pyspark_step_launcher": databricks_pyspark_step_launcher,
+-            "pyspark": pyspark_resource,
+-            "s3": s3_resource,
+-            "io_manager": s3_pickle_io_manager,
+-        },
+-    ),
+-    ModeDefinition(
+-        "test",
+-        resource_defs={
+-            "pyspark_step_launcher": databricks_pyspark_step_launcher,
+-            "pyspark": pyspark_resource,
+-            "io_manager": fs_io_manager,
+-        },
+-    ),
+-    ModeDefinition(
+-        "local",
+-        resource_defs={
+-            "pyspark_step_launcher": no_step_launcher,
+-            "pyspark": pyspark_resource,
+-        },
+-    ),
+-]
++ADLS2_RESOURCE_DEFS = {
++    "pyspark_step_launcher": databricks_pyspark_step_launcher,
++    "pyspark": pyspark_resource,
++    "adls2": adls2_resource,
++    "io_manager": adls2_pickle_io_manager,
++}
++S3_RESOURCE_DEFS = {
++    "pyspark_step_launcher": databricks_pyspark_step_launcher,
++    "pyspark": pyspark_resource,
++    "s3": s3_resource,
++    "io_manager": s3_pickle_io_manager,
++}
++TEST_RESOURCE_DEFS = {
++    "pyspark_step_launcher": databricks_pyspark_step_launcher,
++    "pyspark": pyspark_resource,
++    "io_manager": fs_io_manager,
++}
++LOCAL_RESOURCE_DEFS = {
++    "pyspark_step_launcher": no_step_launcher,
++    "pyspark": pyspark_resource,
++}
++
++
++@graph
++def pyspark_graph():
++    filter_df_op(make_df_op())
++
+ 
++pyspark_local_job = pyspark_graph.to_job(resource_defs=LOCAL_RESOURCE_DEFS)
++pyspark_s3_job = pyspark_graph.to_job(resource_defs=S3_RESOURCE_DEFS)
++pyspark_adls2_job = pyspark_graph.to_job(resource_defs=ADLS2_RESOURCE_DEFS)
+ 
+-@pipeline(mode_defs=MODE_DEFS)
+-def pyspark_pipe():
+-    filter_df_solid(make_df_solid())
+ 
++def define_pyspark_local_job():
++    return pyspark_local_job
+ 
+-def define_pyspark_pipe():
+-    return pyspark_pipe
+ 
++def define_pyspark_s3_job():
++    return pyspark_s3_job
+ 
+-@solid(
++
++def define_pyspark_adls2_job():
++    return pyspark_adls2_job
++
++
++@op(
+     required_resource_keys={"pyspark_step_launcher", "pyspark"},
+ )
+-def do_nothing_solid(_):
++def do_nothing_op(_):
+     pass
+ 
+ 
+-@pipeline(mode_defs=MODE_DEFS)
+-def do_nothing_pipe():
+-    do_nothing_solid()
++@graph
++def do_nothing_graph():
++    do_nothing_op()
+ 
+ 
+-def define_do_nothing_pipe():
+-    return do_nothing_pipe
++do_nothing_local_job = do_nothing_graph.to_job(resource_defs=LOCAL_RESOURCE_DEFS)
++do_nothing_test_job = do_nothing_graph.to_job(resource_defs=TEST_RESOURCE_DEFS)
++
++
++def define_do_nothing_test_job():
++    return do_nothing_test_job
+ 
+ 
+ def test_local():
+-    result = execute_pipeline(
+-        pipeline=reconstructable(define_pyspark_pipe),
+-        mode="local",
+-        run_config={"solids": {"blah": {"config": {"foo": "a string", "bar": 123}}}},
++    result = pyspark_local_job.execute_in_process(
++        run_config={
++            "ops": {
++                "blah": {"config": {"foo": "a string", "bar": 123}},
++            }
++        }
+     )
+     assert result.success
+ 
+@@ -194,60 +191,19 @@ def test_pyspark_databricks(
+     mock_get_run_state.side_effect = [running_state] * 5 + [final_state]
+ 
+     with instance_for_test() as instance:
+-        result = execute_pipeline(
+-            pipeline=reconstructable(define_do_nothing_pipe),
+-            mode="local",
+-            instance=instance,
+-        )
++        result = do_nothing_local_job.execute_in_process(instance=instance)
+         mock_get_step_events.return_value = [
+-            event
+-            for event in instance.all_logs(result.run_id)
+-            if event.step_key == "do_nothing_solid"
++            event for event in instance.all_logs(result.run_id) if event.step_key == "do_nothing_op"
+         ]
+ 
+     # Test 1 - successful execution
+ 
+-    config = BASE_DATABRICKS_PYSPARK_STEP_LAUNCHER_CONFIG.copy()
+-    config.pop("local_pipeline_package_path")
+-    result = execute_pipeline(
+-        pipeline=reconstructable(define_do_nothing_pipe),
+-        mode="test",
+-        run_config={
+-            "resources": {
+-                "pyspark_step_launcher": {
+-                    "config": deep_merge_dicts(
+-                        config,
+-                        {
+-                            "databricks_host": "",
+-                            "databricks_token": "",
+-                            "poll_interval_sec": 0.1,
+-                            "local_dagster_job_package_path": os.path.abspath(
+-                                os.path.dirname(__file__)
+-                            ),
+-                        },
+-                    ),
+-                },
+-            },
+-        },
+-    )
+-    assert result.success
+-    assert mock_perform_query.call_count == 2
+-    assert mock_get_run.call_count == 1
+-    assert mock_get_run_state.call_count == 6
+-    assert mock_get_step_events.call_count == 6
+-    assert mock_put_file.call_count == 4
+-    assert mock_read_file.call_count == 2
+-    assert mock_submit_run.call_count == 1
+-
+-    # Test 2 - attempting to update permissions for an existing cluster
+-
+-    config = BASE_DATABRICKS_PYSPARK_STEP_LAUNCHER_CONFIG.copy()
+-    config.pop("local_pipeline_package_path")
+-    config["run_config"]["cluster"] = {"existing": "cluster_id"}
+-    with pytest.raises(ValueError) as excinfo:
+-        execute_pipeline(
+-            pipeline=reconstructable(define_do_nothing_pipe),
+-            mode="test",
++    with instance_for_test() as instance:
++        config = BASE_DATABRICKS_PYSPARK_STEP_LAUNCHER_CONFIG.copy()
++        config.pop("local_pipeline_package_path")
++        result = execute_job(
++            job=reconstructable(define_do_nothing_test_job),
++            instance=instance,
+             run_config={
+                 "resources": {
+                     "pyspark_step_launcher": {
+@@ -264,12 +220,53 @@ def test_pyspark_databricks(
+                         ),
+                     },
+                 },
++                "execution": {"config": {"in_process": {}}},
+             },
+         )
++        assert result.success
++        assert mock_perform_query.call_count == 2
++        assert mock_get_run.call_count == 1
++        assert mock_get_run_state.call_count == 6
++        assert mock_get_step_events.call_count == 6
++        assert mock_put_file.call_count == 4
++        assert mock_read_file.call_count == 2
++        assert mock_submit_run.call_count == 1
++
++    # Test 2 - attempting to update permissions for an existing cluster
++
++    with instance_for_test() as instance:
++        config = BASE_DATABRICKS_PYSPARK_STEP_LAUNCHER_CONFIG.copy()
++        config.pop("local_pipeline_package_path")
++        config["run_config"]["cluster"] = {"existing": "cluster_id"}
++        with pytest.raises(ValueError) as excinfo:
++            execute_job(
++                job=reconstructable(define_do_nothing_test_job),
++                instance=instance,
++                run_config={
++                    "resources": {
++                        "pyspark_step_launcher": {
++                            "config": deep_merge_dicts(
++                                config,
++                                {
++                                    "databricks_host": "",
++                                    "databricks_token": "",
++                                    "poll_interval_sec": 0.1,
++                                    "local_dagster_job_package_path": os.path.abspath(
++                                        os.path.dirname(__file__)
++                                    ),
++                                },
++                            ),
++                        },
++                    },
++                    "execution": {"config": {"in_process": {}}},
++                },
++                raise_on_error=True,
++            )
++
+         assert (
+             str(excinfo.value)
+-            == "Attempting to update permissions of an existing cluster. This is dangerous and thus"
+-            " unsupported."
++            == "Attempting to update permissions of an existing cluster. This is dangerous and"
++            " thus unsupported."
+         )
+ 
+ 
+@@ -278,11 +275,10 @@ def test_pyspark_databricks(
+     reason="This test is slow and requires a Databricks cluster; run only upon explicit request",
+ )
+ def test_do_it_live_databricks_s3():
+-    result = execute_pipeline(
+-        reconstructable(define_pyspark_pipe),
+-        mode="prod_s3",
++    result = execute_job(
++        reconstructable(define_pyspark_s3_job),
+         run_config={
+-            "solids": {"blah": {"config": {"foo": "a string", "bar": 123}}},
++            "ops": {"blah": {"config": {"foo": "a string", "bar": 123}}},
+             "resources": {
+                 "pyspark_step_launcher": {"config": BASE_DATABRICKS_PYSPARK_STEP_LAUNCHER_CONFIG},
+                 "io_manager": {
+@@ -311,11 +307,10 @@ def test_do_it_live_databricks_adls2():
+         }
+     }
+ 
+-    result = execute_pipeline(
+-        reconstructable(define_pyspark_pipe),
+-        mode="prod_adls2",
++    result = execute_job(
++        reconstructable(define_pyspark_adls2_job),
+         run_config={
+-            "solids": {"blah": {"config": {"foo": "a string", "bar": 123}}},
++            "ops": {"blah": {"config": {"foo": "a string", "bar": 123}}},
+             "resources": {
+                 "pyspark_step_launcher": {"config": config},
+                 "adls2": {
+diff --git a/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_solids.py b/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_solids.py
+deleted file mode 100644
+index 3afd84dcd2..0000000000
+--- a/python_modules/libraries/dagster-databricks/dagster_databricks_tests/test_solids.py
++++ /dev/null
+@@ -1,90 +0,0 @@
+-from unittest import mock
+-
+-import pytest
+-from dagster._legacy import ModeDefinition, execute_pipeline, pipeline
+-from dagster_databricks import create_databricks_job_op, databricks_client
+-from dagster_databricks.databricks import DatabricksRunState
+-from dagster_databricks.solids import create_ui_url
+-from dagster_databricks.types import DatabricksRunLifeCycleState, DatabricksRunResultState
+-
+-
+-@pytest.mark.parametrize("job_creator", [create_databricks_job_op])
+-@mock.patch("dagster_databricks.databricks.DatabricksClient.get_run_state")
+-@mock.patch("dagster_databricks.databricks.DatabricksClient.submit_run")
+-def test_run_create_databricks_job_solid(
+-    mock_submit_run, mock_get_run_state, databricks_run_config, job_creator
+-):
+-    @pipeline(
+-        mode_defs=[
+-            ModeDefinition(
+-                resource_defs={
+-                    "databricks_client": databricks_client.configured(
+-                        {"host": "a", "token": "fdshj"}
+-                    )
+-                }
+-            )
+-        ]
+-    )
+-    def test_pipe():
+-        job_creator(num_inputs=0).configured(
+-            {"job": databricks_run_config, "poll_interval_sec": 0.01}, "test"
+-        )()
+-
+-    RUN_ID = 1
+-    mock_submit_run.return_value = RUN_ID
+-    mock_get_run_state.return_value = DatabricksRunState(
+-        state_message="",
+-        result_state=DatabricksRunResultState.Success,
+-        life_cycle_state=DatabricksRunLifeCycleState.Terminated,
+-    )
+-
+-    result = execute_pipeline(test_pipe)
+-    assert result.success
+-
+-    assert mock_submit_run.call_count == 1
+-    assert mock_submit_run.call_args_list[0] == (databricks_run_config,)
+-    assert mock_get_run_state.call_count == 1
+-    assert mock_get_run_state.call_args[0][0] == RUN_ID
+-
+-
+-@pytest.mark.parametrize("job_creator", [create_databricks_job_op])
+-def test_create_databricks_job_args(job_creator):
+-    assert job_creator().name == "databricks_job"
+-    assert job_creator("my_name").name == "my_name"
+-    assert len(job_creator().input_defs) == 1
+-    assert len(job_creator(num_inputs=2).input_defs) == 2
+-    assert len(job_creator().output_defs) == 1
+-
+-
+-@pytest.mark.parametrize(
+-    "host, config, workspace_id, expected",
+-    [
+-        (
+-            "abc123.cloud.databricks.com",
+-            {"job": {"existing_cluster_id": "fdsa453fd"}},
+-            None,
+-            "https://abc123.cloud.databricks.com/?o=<workspace_id>#/setting/clusters/fdsa453fd/sparkUi",
+-        ),
+-        (
+-            "abc123.cloud.databricks.com",
+-            {"job": {"existing_cluster_id": "fdsa453fd"}},
+-            "56789",
+-            "https://abc123.cloud.databricks.com/?o=56789#/setting/clusters/fdsa453fd/sparkUi",
+-        ),
+-        (
+-            "abc123.cloud.databricks.com",
+-            {"job": {}},
+-            None,
+-            "https://abc123.cloud.databricks.com/?o=<workspace_id>#joblist",
+-        ),
+-        (
+-            "abc123.cloud.databricks.com",
+-            {"job": {}},
+-            "56789",
+-            "https://abc123.cloud.databricks.com/?o=56789#joblist",
+-        ),
+-    ],
+-)
+-def test_create_ui_url(host, config, workspace_id, expected):
+-    client = mock.MagicMock(host=host, workspace_id=workspace_id)
+-    assert create_ui_url(client, config) == expected
+diff --git a/python_modules/libraries/dagster-databricks/setup.py b/python_modules/libraries/dagster-databricks/setup.py
+index 39db9777fc..5834d2d811 100644
+--- a/python_modules/libraries/dagster-databricks/setup.py
++++ b/python_modules/libraries/dagster-databricks/setup.py
+@@ -21,7 +21,7 @@ def get_version() -> str:
+     author="Elementl",
+     author_email="hello@elementl.com",
+     license="Apache-2.0",
+-    description="Package for Databricks-specific Dagster framework solid and resource components.",
++    description="Package for Databricks-specific Dagster framework op and resource components.",
+     url="https://github.com/dagster-io/dagster/tree/master/python_modules/libraries/dagster-databricks",
+     classifiers=[
+         "Programming Language :: Python :: 3.7",

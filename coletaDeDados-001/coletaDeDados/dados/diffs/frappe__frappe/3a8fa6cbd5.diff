@@ -1,0 +1,164 @@
+diff --git a/frappe/public/js/frappe/form/form.js b/frappe/public/js/frappe/form/form.js
+index 78cdb03f6e..60ec53250a 100644
+--- a/frappe/public/js/frappe/form/form.js
++++ b/frappe/public/js/frappe/form/form.js
+@@ -1943,7 +1943,12 @@ frappe.ui.form.Form = class FrappeForm {
+ 		let doctype = this.doctype;
+ 		let docname = this.docname;
+ 
+-		frappe.socketio.docinfo_subscribe(doctype, docname);
++		frappe.socketio.doc_subscribe(doctype, docname);
++
++		if (frappe.socketio.is_docinfo_listener_setup) {
++			return;
++		}
++
+ 		frappe.realtime.on("docinfo_update", ({ doc, key, action = "update" }) => {
+ 			let doc_list = frappe.model.docinfo[doctype][docname][key] || [];
+ 			if (action === "add") {
+@@ -1974,6 +1979,7 @@ frappe.ui.form.Form = class FrappeForm {
+ 				this.timeline && this.timeline.refresh();
+ 			}
+ 		});
++		frappe.socketio.is_docinfo_listener_setup = true;
+ 	}
+ 
+ 	// Filters fields from the reference doctype and sets them as options for a Select field
+diff --git a/frappe/public/js/frappe/model/model.js b/frappe/public/js/frappe/model/model.js
+index 99553f470c..bcd6b297b2 100644
+--- a/frappe/public/js/frappe/model/model.js
++++ b/frappe/public/js/frappe/model/model.js
+@@ -79,6 +79,10 @@ $.extend(frappe.model, {
+ 
+ 	init: function () {
+ 		// setup refresh if the document is updated somewhere else
++		if (frappe.socketio.is_document_listener_setup) {
++			return;
++		}
++
+ 		frappe.realtime.on("doc_update", function (data) {
+ 			var doc = locals[data.doctype] && locals[data.doctype][data.name];
+ 
+@@ -104,6 +108,7 @@ $.extend(frappe.model, {
+ 				}
+ 			}
+ 		});
++		frappe.socketio.is_document_listener_setup = true;
+ 	},
+ 
+ 	is_value_type: function (fieldtype) {
+diff --git a/frappe/public/js/frappe/socketio_client.js b/frappe/public/js/frappe/socketio_client.js
+index e744a04c54..3b84c514d9 100644
+--- a/frappe/public/js/frappe/socketio_client.js
++++ b/frappe/public/js/frappe/socketio_client.js
+@@ -3,6 +3,9 @@ frappe.socketio = {
+ 	open_tasks: {},
+ 	open_docs: [],
+ 	emit_queue: [],
++	is_docinfo_listener_setup: false,
++	is_document_listener_setup: false,
++
+ 	init: function (port = 3000) {
+ 		if (frappe.boot.disable_async) {
+ 			return;
+@@ -152,9 +155,6 @@ frappe.socketio = {
+ 		frappe.socketio.socket.emit("doc_subscribe", doctype, docname);
+ 		frappe.socketio.open_docs.push({ doctype: doctype, docname: docname });
+ 	},
+-	docinfo_subscribe: function (doctype, docname) {
+-		frappe.socketio.socket.emit("docinfo_update", doctype, docname);
+-	},
+ 	doc_unsubscribe: function (doctype, docname) {
+ 		frappe.socketio.socket.emit("doc_unsubscribe", doctype, docname);
+ 		frappe.socketio.open_docs = $.filter(frappe.socketio.open_docs, function (d) {
+diff --git a/frappe/realtime.py b/frappe/realtime.py
+index c1af250fcd..1ab3a74238 100644
+--- a/frappe/realtime.py
++++ b/frappe/realtime.py
+@@ -50,9 +50,9 @@ def publish_realtime(
+ 		user = frappe.session.user
+ 	elif event == "list_update":
+ 		doctype = doctype or message.get("doctype")
+-		room = get_list_room(doctype)
++		room = get_doctype_room(doctype)
+ 	elif event == "docinfo_update":
+-		room = get_docinfo_room(doctype, docname)
++		room = get_doc_room(doctype, docname)
+ 
+ 	if not task_id and hasattr(frappe.local, "task_id"):
+ 		task_id = frappe.local.task_id
+@@ -142,18 +142,14 @@ def get_user_info():
+ 	}
+ 
+ 
+-def get_list_room(doctype):
+-	return f"{frappe.local.site}:list:{doctype}"
++def get_doctype_room(doctype):
++	return f"{frappe.local.site}:doctype:{doctype}"
+ 
+ 
+ def get_doc_room(doctype, docname):
+ 	return f"{frappe.local.site}:doc:{doctype}/{cstr(docname)}"
+ 
+ 
+-def get_docinfo_room(doctype, docname):
+-	return f"{frappe.local.site}:doc:{doctype}/{cstr(docname)}"
+-
+-
+ def get_user_room(user):
+ 	return f"{frappe.local.site}:user:{user}"
+ 
+diff --git a/socketio.js b/socketio.js
+index 5f6057c707..a6abeae87d 100644
+--- a/socketio.js
++++ b/socketio.js
+@@ -66,7 +66,7 @@ io.on("connection", function (socket) {
+ 			socket,
+ 			doctype,
+ 			callback: () => {
+-				socket.join(get_list_room(socket, doctype));
++				socket.join(get_doctype_room(socket, doctype));
+ 			},
+ 		});
+ 	});
+@@ -87,18 +87,6 @@ io.on("connection", function (socket) {
+ 		send_existing_lines(task_id, socket);
+ 	});
+ 
+-	socket.on("docinfo_update", function (doctype, docname) {
+-		can_subscribe_doc({
+-			socket,
+-			doctype,
+-			docname,
+-			callback: () => {
+-				var room = get_docinfo_room(socket, doctype, docname);
+-				socket.join(room);
+-			},
+-		});
+-	});
+-
+ 	socket.on("doc_subscribe", function (doctype, docname) {
+ 		can_subscribe_doc({
+ 			socket,
+@@ -226,10 +214,6 @@ function get_doc_room(socket, doctype, docname) {
+ 	return get_site_name(socket) + ":doc:" + doctype + "/" + docname;
+ }
+ 
+-function get_docinfo_room(socket, doctype, docname) {
+-	return get_site_name(socket) + ":docinfo:" + doctype + "/" + docname;
+-}
+-
+ function get_open_doc_room(socket, doctype, docname) {
+ 	return get_site_name(socket) + ":open_doc:" + doctype + "/" + docname;
+ }
+@@ -246,8 +230,8 @@ function get_site_room(socket) {
+ 	return get_site_name(socket) + ":all";
+ }
+ 
+-function get_list_room(socket, doctype) {
+-	return get_site_name(socket) + ":list:" + doctype;
++function get_doctype_room(socket, doctype) {
++	return get_site_name(socket) + ":doctype:" + doctype;
+ }
+ 
+ function get_task_room(socket, task_id) {

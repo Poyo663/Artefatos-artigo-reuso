@@ -1,0 +1,182 @@
+diff --git a/flow/harness/pyproject.toml b/flow/harness/pyproject.toml
+index 24bc7ada44..9274ffba1b 100644
+--- a/flow/harness/pyproject.toml
++++ b/flow/harness/pyproject.toml
+@@ -1,6 +1,6 @@
+ [project]
+ name = "frappe-flow"
+-version = "0.1.20"
++version = "0.1.21"
+ description = "An open-source agent harness."
+ readme = "README.md"
+ license = "MIT"
+diff --git a/flow/harness/src/flow_harness/session/subagents.py b/flow/harness/src/flow_harness/session/subagents.py
+index 4c60f66da1..b1409984f5 100644
+--- a/flow/harness/src/flow_harness/session/subagents.py
++++ b/flow/harness/src/flow_harness/session/subagents.py
+@@ -25,6 +25,10 @@ from flow_harness.session.prompt import strip_tool_from_prompt
+ from flow_harness.session.transcript import PendingApproval, Transcript, active_path
+ from flow_harness.tools import SubagentOutcome, Tool
+ from flow_harness.tools.builtins.subagent import subagent
++from flow_harness.tools.bundled.suggest_replies import suggest_replies
++
++# a child cannot delegate, and nobody reads its replies to tap one
++_PARENT_ONLY = (subagent.name, suggest_replies.name)
+ 
+ CANCELLED = json.dumps({"status": "cancelled", "message": "User cancelled this pending tool call."})
+ 
+@@ -217,7 +221,9 @@ def _child_inputs(
+ 	}
+ 	prompt = agent.system_prompt
+ 	if prompt is None and config.system_prompt is not None:
+-		prompt = strip_tool_from_prompt(config.system_prompt, subagent.name)
++		prompt = config.system_prompt
++		for name in _PARENT_ONLY:
++			prompt = strip_tool_from_prompt(prompt, name)
+ 	own_model = (agent.model, agent.api_key, agent.api_base, agent.model_params) != (None,) * 4
+ 	if own_model:
+ 		config = config.model_copy(
+@@ -241,7 +247,7 @@ def _child_inputs(
+ 		context_tokens=child.context_tokens,
+ 		context_message_count=child.context_message_count,
+ 		next_steering=None,
+-		server_tools={name: tool for name, tool in tools.items() if name != subagent.name},
++		server_tools={name: tool for name, tool in tools.items() if name not in _PARENT_ONLY},
+ 		run_subagent=None,  # nothing inside a child can delegate
+ 		model=None if own_model else inputs.model,
+ 		model_name=agent.model or inputs.model_name,
+diff --git a/flow/harness/src/flow_harness/tools/bundled/suggest_replies.py b/flow/harness/src/flow_harness/tools/bundled/suggest_replies.py
+index 2f5e976f44..91d9d5c88b 100644
+--- a/flow/harness/src/flow_harness/tools/bundled/suggest_replies.py
++++ b/flow/harness/src/flow_harness/tools/bundled/suggest_replies.py
+@@ -18,10 +18,11 @@ async def suggest_replies(
+ ) -> ToolResult:
+ 	"""Offer the user two to four next messages, shown as buttons under your reply.
+ 
+-	Call it last, once your reply is written: it ends your turn. Each is a message the user
+-	would send, in their words and only a few of them: the next steps they are likely to want
+-	or, when your reply asks a question, its likely answers. Set multi_select when they may pick
+-	several. They can always type something else. Skip it when no next step is clear.
++	End almost every reply with it, whether the reply asks the user something or finishes a
++	task. Call it last, once your reply is written: it ends your turn. Each is a short message
++	the user would send, in their words: the next steps they are likely to want or, when your
++	reply asks a question, its likely answers. Set multi_select when more than one can apply.
++	They can always type something else. Skip it only when you cannot guess any.
+ 	"""
+ 	replies = [reply.strip() for reply in replies]
+ 	if not MIN_REPLIES <= len(replies) <= MAX_REPLIES or "" in replies or len(set(replies)) < len(replies):
+diff --git a/flow/harness/tests/test_subagent.py b/flow/harness/tests/test_subagent.py
+index 852f89d5fc..63569a7b81 100644
+--- a/flow/harness/tests/test_subagent.py
++++ b/flow/harness/tests/test_subagent.py
+@@ -26,6 +26,7 @@ from flow_harness.session.subagents import _child_inputs
+ from flow_harness.session.transcript import Transcript
+ from flow_harness.tools import ToolContext, ToolResult, select_tools, tool
+ from flow_harness.tools.builtins.subagent import subagent
++from flow_harness.tools.bundled.suggest_replies import suggest_replies
+ 
+ 
+ class ScriptedModel(MockModel):
+@@ -96,7 +97,7 @@ async def _until(check):
+ 
+ 
+ async def test_a_subagent_answers_from_a_fresh_context(tmp_path):
+-	session, events = _session(tmp_path)
++	session, events = _session(tmp_path, tools=[*SessionConfig().tools, "suggest_replies"])
+ 	model = ScriptedModel(
+ 		{
+ 			"go": [
+@@ -117,15 +118,16 @@ async def test_a_subagent_answers_from_a_fresh_context(tmp_path):
+ 
+ 	await _run(session, "go", model, before_tool_call=before)
+ 
+-	# the child saw only its task, with the session's prompt and tools minus subagent
++	# the child saw only its task, with the session's prompt and tools minus subagent and suggest_replies
+ 	child = next(r for r in model.requests if _last_user(r.messages) == "count the beans")
+ 	assert [m.type for m in child.messages] == ["user_message"]
+ 	assert session.config.system_prompt is not None
+ 	assert child.system_prompt == session.config.system_prompt.replace(
+ 		f"\n- subagent: {subagent.prompt_snippet}", ""
+-	)
+-	assert "- subagent: " in session.config.system_prompt and "- subagent: " not in child.system_prompt
+-	assert "subagent" not in [t["function"]["name"] for t in child.tools]
++	).replace(f"\n- suggest_replies: {suggest_replies.prompt_snippet}", "")
++	for name in ("subagent", "suggest_replies"):
++		assert f"- {name}: " in session.config.system_prompt and f"- {name}: " not in child.system_prompt
++		assert name not in [t["function"]["name"] for t in child.tools]
+ 	# the run's hooks reach the child
+ 	assert seen == ["subagent", "read"]
+ 	assert _of(events, "tool_result", subagent="c1")[0]["content"] == "not for you"
+diff --git a/flow/harness/uv.lock b/flow/harness/uv.lock
+index 7fa5a6c4c6..6aec3f278c 100644
+--- a/flow/harness/uv.lock
++++ b/flow/harness/uv.lock
+@@ -323,7 +323,7 @@ wheels = [
+ 
+ [[package]]
+ name = "frappe-flow"
+-version = "0.1.20"
++version = "0.1.21"
+ source = { editable = "." }
+ dependencies = [
+     { name = "fastapi" },
+diff --git a/frappe/flow/assistant/assistant.py b/frappe/flow/assistant/assistant.py
+index ab797b4182..055cfb6276 100644
+--- a/frappe/flow/assistant/assistant.py
++++ b/frappe/flow/assistant/assistant.py
+@@ -58,11 +58,7 @@ ASSISTANT_INSTRUCTIONS = (
+ 	"call main() yourself. Same sandbox rules as execute.\n\n"
+ 	"STYLE: one short sentence before each tool call on what you're doing and why; never call a tool "
+ 	"silently. If a result changes your plan, say so. When you need a decision you cannot discover, ask "
+-	"a short plain-text question and stop. When done, reply in plain text.\n\n"
+-	"NEXT REPLIES: in a chat, end almost every reply with a suggest_replies call, whether it asks the "
+-	"user something or just finishes a task: two to four short replies in the user's words, its likely "
+-	"answers or the next steps they would want. Set multi_select when more than one answer can apply. "
+-	"Skip it only when you cannot guess any."
++	"a short plain-text question and stop. When done, reply in plain text."
+ )
+ 
+ 
+diff --git a/frappe/flow/doctype/flow_session/flow_session.py b/frappe/flow/doctype/flow_session/flow_session.py
+index 6a6e788be5..2bc3bf254a 100644
+--- a/frappe/flow/doctype/flow_session/flow_session.py
++++ b/frappe/flow/doctype/flow_session/flow_session.py
+@@ -169,6 +169,8 @@ class FlowSession(Document):
+ 			"user_context": context,
+ 			"cwd": str(lifecycle.session_root()),
+ 		}
++		if self.source == "Trigger":  # nobody is there to tap a suggested reply
++			config["tools"] = [name for name in config["tools"] if name != "suggest_replies"]
+ 		if agent.token_budget:  # none: no cap
+ 			config["token_budget"] = agent.token_budget
+ 		if frappe.conf.flow_callback_timeout:
+diff --git a/frappe/flow/doctype/flow_session/test_flow_session.py b/frappe/flow/doctype/flow_session/test_flow_session.py
+index fef74b6c76..8aea69b6be 100644
+--- a/frappe/flow/doctype/flow_session/test_flow_session.py
++++ b/frappe/flow/doctype/flow_session/test_flow_session.py
+@@ -452,6 +452,12 @@ class TestFlowSessionServerConfig(IntegrationTestCase):
+ 		SessionConfig.model_validate(untitled)
+ 		self.assertIsNone(untitled["title"])
+ 
++	def test_only_a_chat_offers_suggested_replies(self):
++		self.agent.append("tools", {"tool": "suggest_replies"})
++		self.agent.save()
++		self.assertIn("suggest_replies", self.config()["tools"])
++		self.assertEqual(self.config(source="Trigger")["tools"], ["read", "grep", "subagent"])
++
+ 	def test_sub_agents_travel_with_their_own_model_and_callback_identity(self):
+ 		child_model = frappe.get_doc(
+ 			{
+diff --git a/pyproject.toml b/pyproject.toml
+index e0eef82bc6..166689da7d 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -88,7 +88,7 @@ dependencies = [
+     "litellm==1.103.2",
+     "json_repair~=0.59",
+     # flow
+-    "frappe-flow==0.1.20",
++    "frappe-flow==0.1.21",
+     "lancedb~=0.33",
+     "onnxruntime~=1.27",
+     "pdfplumber~=0.11",

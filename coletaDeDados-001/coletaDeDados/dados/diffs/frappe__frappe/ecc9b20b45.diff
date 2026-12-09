@@ -1,0 +1,133 @@
+diff --git a/frappe/studio/doctype/studio_app/studio_app.py b/frappe/studio/doctype/studio_app/studio_app.py
+index c6835c627e..5423b17274 100644
+--- a/frappe/studio/doctype/studio_app/studio_app.py
++++ b/frappe/studio/doctype/studio_app/studio_app.py
+@@ -4,8 +4,6 @@ import json
+ import os
+ import re
+ import shutil
+-import tempfile
+-from contextlib import contextmanager
+ from urllib.parse import quote
+ 
+ import frappe
+@@ -216,11 +214,10 @@ class StudioApp(WebsiteGenerator):
+ 		if not can_export(self):
+ 			return
+ 
+-		with restore_on_failure(self.get_folder_path(old), self.get_folder_path(), studio_apps_txt_path()):
+-			# carry every exported file (page scripts, router.ts, components) over to the new folder
+-			move_folder(self.get_folder_path(old), self.get_folder_path())
+-			self.export_app()
+-			self.remove_exported_name(old, kept_name=self.name)
++		# carry every exported file (page scripts, router.ts, components) over to the new folder
++		move_folder(self.get_folder_path(old), self.get_folder_path())
++		self.export_app()
++		self.remove_exported_name(old, kept_name=self.name)
+ 
+ 	def remove_exported_name(self, name: str, kept_name: str):
+ 		"""Drop the app JSON and studio_apps.txt entry for `name`. Both are keyed by the scrubbed
+@@ -337,16 +334,9 @@ class StudioApp(WebsiteGenerator):
+ 
+ 	@frappe.whitelist()
+ 	def enable_app_export(self, target_app: str):
+-		previous_app = self.frappe_app if self.is_standard else None
+-		if not previous_app or previous_app == target_app:
+-			return self.save_export_settings(target_app)
+-
+-		new_path = self.get_folder_path(frappe_app=target_app)
+-		with restore_on_failure(self.get_folder_path(), new_path, studio_apps_txt_path()):
++		if self.is_standard and self.frappe_app and self.frappe_app != target_app:
+ 			self.move_export_to(target_app)
+-			self.save_export_settings(target_app)
+ 
+-	def save_export_settings(self, target_app: str):
+ 		frappe.db.set_value(
+ 			"Studio Page",
+ 			{"studio_app": self.name},
+@@ -581,32 +571,6 @@ def validate_app_name(name: str):
+ 		frappe.throw(_("App Name must be lowercase, with hyphens instead of spaces or punctuation."))
+ 
+ 
+-@contextmanager
+-def restore_on_failure(*paths: str):
+-	"""The DB rolls back a failed change but files on disk don't, so back up these files and
+-	folders first and put them back as they were if the change fails."""
+-	backup_dir = tempfile.mkdtemp()
+-	backups = {path: os.path.join(backup_dir, str(index)) for index, path in enumerate(dict.fromkeys(paths))}
+-	for path, backup in backups.items():
+-		if os.path.isdir(path):
+-			shutil.copytree(path, backup)
+-		elif os.path.isfile(path):
+-			shutil.copy2(path, backup)
+-	try:
+-		yield
+-	except Exception:
+-		for path, backup in backups.items():
+-			if os.path.isdir(path):
+-				delete_folder(path)
+-			else:
+-				delete_file(path)
+-			if os.path.exists(backup):
+-				shutil.move(backup, path)
+-		raise
+-	finally:
+-		shutil.rmtree(backup_dir, ignore_errors=True)
+-
+-
+ def studio_apps_txt_path() -> str:
+ 	return frappe.get_app_path("studio", "studio_apps.txt")
+ 
+diff --git a/frappe/studio/doctype/studio_app/test_studio_app.py b/frappe/studio/doctype/studio_app/test_studio_app.py
+index 62a4299d74..5e249e0e07 100644
+--- a/frappe/studio/doctype/studio_app/test_studio_app.py
++++ b/frappe/studio/doctype/studio_app/test_studio_app.py
+@@ -106,32 +106,6 @@ class TestStudioApp(FrappeTestCase):
+ 			self.assertTrue(os.path.exists(os.path.join(app.get_folder_path(), "dashed_app.json")))
+ 			StudioApp.remove_from_studio_apps_txt.assert_not_called()
+ 
+-	def test_a_failed_move_leaves_the_export_folder_as_it_was(self):
+-		with exports_in_tempdir():
+-			app, _page = make_exported_app_with_files("stuck-app")
+-			before = folder_snapshot(app.get_folder_path())
+-
+-			with patch.object(StudioApp, "export_router_script_to_file", side_effect=OSError("disk full")):
+-				self.assertRaises(OSError, app.enable_app_export, "frappe")
+-
+-			self.assertEqual(folder_snapshot(app.get_folder_path(frappe_app="studio")), before)
+-			self.assertFalse(os.path.exists(app.get_folder_path(frappe_app="frappe")))
+-
+-	def test_a_failed_rename_leaves_the_export_folder_as_it_was(self):
+-		# the app and page JSONs are rewritten under the new name before studio_apps.txt is updated
+-		for new_name in ("renamed-twice", "unrenamed_app"):
+-			with self.subTest(new_name=new_name), exports_in_tempdir():
+-				app, _page = make_exported_app_with_files("unrenamed-app")
+-				before = folder_snapshot(app.get_folder_path())
+-
+-				with patch.object(StudioApp, "add_to_studio_apps_txt", side_effect=OSError("disk full")):
+-					self.assertRaises(OSError, frappe.rename_doc, "Studio App", app.name, new_name)
+-
+-				self.assertEqual(folder_snapshot(app.get_folder_path()), before)
+-				if frappe.scrub(new_name) != frappe.scrub(app.name):
+-					self.assertFalse(os.path.exists(app.get_folder_path(new_name)))
+-				frappe.db.rollback()
+-
+ 	def test_exported_apps_cannot_be_renamed_outside_developer_mode(self):
+ 		app = make_studio_app(app_title="Deployed App", app_name="deployed-app")
+ 		app.db_set({"is_standard": 1, "frappe_app": "studio"})
+@@ -538,15 +512,6 @@ def make_exported_app_with_files(app_name):
+ 	return app, page
+ 
+ 
+-def folder_snapshot(path):
+-	"""Every file under `path` with its contents, to compare a folder before and after a change"""
+-	return {
+-		os.path.relpath(os.path.join(root, name), path): frappe.read_file(os.path.join(root, name))
+-		for root, _dirs, files in os.walk(path)
+-		for name in files
+-	}
+-
+-
+ def render_app_template(app):
+ 	return frappe.render_template(StudioApp.website.template, get_renderer_context(app))
+ 

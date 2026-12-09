@@ -1,0 +1,432 @@
+diff --git a/frontend/src/components/data-table/column-formatting/types.ts b/frontend/src/components/data-table/column-formatting/types.ts
+index e6aefb2f1..a8477f520 100644
+--- a/frontend/src/components/data-table/column-formatting/types.ts
++++ b/frontend/src/components/data-table/column-formatting/types.ts
+@@ -39,8 +39,7 @@ export interface ColumnFormattingInstance {
+   setColumnFormatting: (value?: FormatOption) => void;
+   getColumnFormatting?: () => FormatOption | undefined;
+   getCanFormat?: () => boolean;
+-  // oxlint-disable-next-line typescript/no-explicit-any
+-  applyColumnFormatting: (value: any) => any;
++  applyColumnFormatting: (value: unknown) => unknown;
+ }
+ 
+ // Use declaration merging to add APIs and state types
+diff --git a/frontend/src/utils/__tests__/createReducer.test.tsx b/frontend/src/utils/__tests__/createReducer.test.tsx
+index 47536c717..828464277 100644
+--- a/frontend/src/utils/__tests__/createReducer.test.tsx
++++ b/frontend/src/utils/__tests__/createReducer.test.tsx
+@@ -1,8 +1,8 @@
+ /* Copyright 2026 Marimo. All rights reserved. */
+-import { renderHook } from "@testing-library/react";
+-import { createStore, Provider } from "jotai";
++import { act, renderHook } from "@testing-library/react";
++import { createStore, getDefaultStore, Provider } from "jotai";
+ import type { PropsWithChildren } from "react";
+-import { describe, expect, it, vi } from "vitest";
++import { describe, expect, expectTypeOf, it, vi } from "vitest";
+ import { Logger } from "@/utils/Logger";
+ import { createReducer, createReducerAndAtoms } from "../createReducer";
+ 
+@@ -38,6 +38,68 @@ describe("createReducer", () => {
+     expect(dispatch).toHaveBeenCalledWith({ type: "decrement", payload: 3 });
+   });
+ 
++  it("preserves action names and payload types through reducers and atoms", () => {
++    const initialState = () => ({ count: 0 });
++    const { reducer, createActions, useActions } = createReducerAndAtoms(
++      initialState,
++      {
++        increment: (state, payload: number) => ({
++          count: state.count + payload,
++        }),
++        setFromText: (_state, payload: string) => ({ count: payload.length }),
++        reset: () => initialState(),
++      },
++      [
++        (_prevState, _newState, action) => {
++          if (action.type === "increment") {
++            expectTypeOf(action.payload).toEqualTypeOf<number>();
++          }
++          if (action.type === "setFromText") {
++            expectTypeOf(action.payload).toEqualTypeOf<string>();
++          }
++        },
++      ],
++    );
++    const dispatch = vi.fn();
++    const actions = createActions(dispatch);
++
++    expectTypeOf(actions).toEqualTypeOf<{
++      increment: (payload: number) => void;
++      setFromText: (payload: string) => void;
++      reset: () => void;
++    }>();
++    expectTypeOf<ReturnType<typeof useActions>>().toEqualTypeOf<
++      typeof actions
++    >();
++    expectTypeOf(reducer)
++      .parameter(1)
++      .toEqualTypeOf<
++        | { type: "increment"; payload: number }
++        | { type: "setFromText"; payload: string }
++        | { type: "reset"; payload: unknown }
++      >();
++
++    // @ts-expect-error - action names determine their payload types
++    expectTypeOf(reducer).toBeCallableWith(initialState(), {
++      type: "increment",
++      payload: "5",
++    });
++    // @ts-expect-error - action creators reject incorrect payloads
++    expectTypeOf(actions.setFromText).toBeCallableWith(5);
++
++    actions.increment(5);
++    actions.setFromText("hello");
++    actions.reset();
++    expect(dispatch.mock.calls).toEqual([
++      [{ type: "increment", payload: 5 }],
++      [{ type: "setFromText", payload: "hello" }],
++      [{ type: "reset", payload: undefined }],
++    ]);
++    expect(
++      reducer(initialState(), { type: "setFromText", payload: "hello" }),
++    ).toEqual({ count: 5 });
++  });
++
+   it("actions are the same reference", () => {
+     const initialState = () => ({ count: 0 });
+     const reducers = {
+@@ -123,6 +185,41 @@ describe("createReducerAndAtoms", () => {
+     expect(typeof result.useActions).toBe("function");
+   });
+ 
++  it("caches hook actions and supports bypassing middleware", () => {
++    const middleware = vi.fn();
++    const { useActions, valueAtom } = createReducerAndAtoms(
++      () => ({ count: 0 }),
++      {
++        increment: (state, payload: number) => ({
++          count: state.count + payload,
++        }),
++      },
++      [middleware],
++    );
++    const { result, rerender } = renderHook((options) => useActions(options), {
++      initialProps: { skipMiddleware: false },
++    });
++    const actions = result.current;
++    act(() => actions.increment(2));
++    rerender({ skipMiddleware: false });
++    expect(result.current).toBe(actions);
++    expect(getDefaultStore().get(valueAtom)).toEqual({ count: 2 });
++    expect(middleware).toHaveBeenCalledExactlyOnceWith(
++      { count: 0 },
++      { count: 2 },
++      { type: "increment", payload: 2 },
++    );
++
++    middleware.mockClear();
++    rerender({ skipMiddleware: true });
++    const plainActions = result.current;
++    rerender({ skipMiddleware: true });
++    expect(result.current).toBe(plainActions);
++    act(() => result.current.increment(3));
++    expect(getDefaultStore().get(valueAtom)).toEqual({ count: 5 });
++    expect(middleware).not.toHaveBeenCalled();
++  });
++
+   it("should apply middleware", () => {
+     const initialState = () => ({ count: 0 });
+     const reducers = {
+diff --git a/frontend/src/utils/createReducer.ts b/frontend/src/utils/createReducer.ts
+index d3563daa6..c6f8347d0 100644
+--- a/frontend/src/utils/createReducer.ts
++++ b/frontend/src/utils/createReducer.ts
+@@ -1,30 +1,35 @@
+ /* Copyright 2026 Marimo. All rights reserved. */
+-/* oxlint-disable typescript/no-explicit-any */
+ 
+ import { atom, useSetAtom } from "jotai";
+ import type { Reducer } from "react";
+ import { Logger } from "@/utils/Logger";
+ 
+-export type NoInfer<T> = [T][T extends any ? 0 : never];
+-
+-type Dispatch<RH> = (action: ReducerActionOf<RH>) => void;
+-type IfUnknown<T, Y, N> = unknown extends T ? Y : N;
++type ReducerHandlers<State, Payloads> = {
++  [Type in keyof Payloads]: (state: State, payload: Payloads[Type]) => State;
++};
+ 
+-type ReducerHandler<State, Payload> = (state: State, payload: Payload) => State;
++type ReducerConstraints<State> = Record<
++  string,
++  (state: State, payload: never) => State
++>;
+ 
+-interface ReducerHandlers<State> {
+-  [k: string]: ReducerHandler<State, any>;
+-}
+-
+-type ReducerActions<RH> = {
++type PayloadsOf<RH> = {
+   [Type in keyof RH]: RH[Type] extends (
+     state: never,
+     payload: infer Payload,
+   ) => unknown
+-    ? IfUnknown<Payload, () => void, (payload: Payload) => void>
++    ? Payload
+     : never;
+ };
+ 
++type Dispatch<Payloads> = (action: ReducerActionOf<Payloads>) => void;
++
++type ReducerActions<Payloads> = {
++  [Type in keyof Payloads]: unknown extends Payloads[Type]
++    ? () => void
++    : (payload: Payloads[Type]) => void;
++};
++
+ /** Helper for typing middleware that receives dispatched actions. */
+ export type DispatchedActionOf<T> = {
+   [Key in keyof T]: T[Key] extends (payload: infer P) => unknown
+@@ -32,27 +37,16 @@ export type DispatchedActionOf<T> = {
+     : never;
+ }[keyof T & string];
+ 
+-type ReducerActionOf<RH> = {
+-  [Type in keyof RH]: RH[Type] extends (
+-    state: never,
+-    payload: infer Payload,
+-  ) => unknown
+-    ? { type: Type; payload: Payload }
+-    : never;
+-}[keyof RH & string];
++type ReducerActionOf<
++  Payloads,
++  Key extends keyof Payloads & string = keyof Payloads & string,
++> = {
++  [Type in Key]: { type: Type; payload: Payloads[Type] };
++}[Key];
+ 
+-export interface ReducerCreatorResult<
+-  State,
+-  RH extends ReducerHandlers<State>,
+-> {
+-  /**
+-   * The reducer function.
+-   */
+-  reducer: Reducer<State, ReducerActionOf<RH>>;
+-  /**
+-   * Given a dispatch function, returns an object containing all the actions.
+-   */
+-  createActions: (dispatch: Dispatch<RH>) => ReducerActions<RH>;
++export interface ReducerCreatorResult<State, Payloads> {
++  reducer: Reducer<State, ReducerActionOf<Payloads>>;
++  createActions: (dispatch: Dispatch<Payloads>) => ReducerActions<Payloads>;
+ }
+ 
+ /**
+@@ -60,51 +54,64 @@ export interface ReducerCreatorResult<
+  */
+ export function createReducer<
+   State,
+-  RH extends ReducerHandlers<NoInfer<State>>,
+->(initialState: () => State, reducers: RH): ReducerCreatorResult<State, RH> {
++  RH extends ReducerConstraints<NoInfer<State>>,
++>(
++  initialState: () => State,
++  reducers: RH & ReducerHandlers<NoInfer<State>, PayloadsOf<RH>>,
++): ReducerCreatorResult<State, PayloadsOf<RH>> {
++  type Payloads = PayloadsOf<RH>;
++  const handlers: ReducerHandlers<State, Payloads> = reducers;
+   return {
+-    reducer: (state, action: ReducerActionOf<RH>) => {
++    reducer: (state, action) => {
+       state = state || initialState();
+-      if (action.type in reducers) {
+-        return reducers[action.type](state, action.payload);
++      if (action.type in handlers) {
++        return handlers[action.type](state, action.payload);
+       }
+ 
+       Logger.error(`Action type ${action.type} is not defined in reducers.`);
+       return state;
+     },
+-    createActions: (dispatch: Dispatch<RH>) => {
+-      const actions = {} as ReducerActions<RH>;
+-      for (const type in reducers) {
+-        (actions as any)[type] = (payload: any) => {
+-          dispatch({ type, payload } as any);
+-        };
++    createActions: (dispatch) => {
++      const actions: {
++        [Key in keyof Payloads]?: (payload: Payloads[Key]) => void;
++      } = {};
++      const addAction = <Key extends keyof Payloads & string>(type: Key) => {
++        actions[type] = (payload) => dispatch({ type, payload });
++      };
++      for (const type in handlers) {
++        addAction(type);
+       }
+-      return actions;
++      // The loop fills every key; payload-free creators receive undefined.
++      return actions as ReducerActions<Payloads>;
+     },
+   };
+ }
+ 
+-type Middleware<State, RH> = (
++type Middleware<State, Payloads> = (
+   prevState: State,
+   newState: State,
+-  action: ReducerActionOf<RH>,
++  action: ReducerActionOf<Payloads>,
+ ) => void;
+ 
+ export function createReducerAndAtoms<
+   State,
+-  RH extends ReducerHandlers<NoInfer<State>>,
++  RH extends ReducerConstraints<NoInfer<State>>,
+ >(
+   initialState: () => State,
+-  reducers: RH,
+-  middleware?: Middleware<State, NoInfer<RH>>[],
++  reducers: RH & ReducerHandlers<NoInfer<State>, PayloadsOf<RH>>,
++  middleware?: NoInfer<Middleware<State, PayloadsOf<RH>>[]>,
+ ) {
++  type Payloads = PayloadsOf<RH>;
+   const allMiddleware = [...(middleware ?? [])];
+-  const addMiddleware = (mw: Middleware<State, RH>) => {
++  const addMiddleware = (mw: Middleware<State, Payloads>) => {
+     allMiddleware.push(mw);
+   };
+-  const { reducer, createActions } = createReducer(initialState, reducers);
++  const { reducer, createActions } = createReducer<State, RH>(
++    initialState,
++    reducers,
++  );
+ 
+-  const reduceSafely = (state: State, action: ReducerActionOf<RH>) => {
++  const reduceSafely = (state: State, action: ReducerActionOf<Payloads>) => {
+     try {
+       return reducer(state, action);
+     } catch (error) {
+@@ -116,7 +123,7 @@ export function createReducerAndAtoms<
+   const runMiddleware = (
+     prev: State,
+     next: State,
+-    action: ReducerActionOf<RH>,
++    action: ReducerActionOf<Payloads>,
+   ) => {
+     for (const mw of allMiddleware) {
+       try {
+@@ -127,47 +134,49 @@ export function createReducerAndAtoms<
+     }
+   };
+ 
+-  const reducerWithMiddleware = (state: State, action: ReducerActionOf<RH>) => {
++  const reducerWithMiddleware = (
++    state: State,
++    action: ReducerActionOf<Payloads>,
++  ) => {
+     const next = reduceSafely(state, action);
+     runMiddleware(state, next, action);
+     return next;
+   };
+ 
+   const valueAtom = atom(initialState());
+-  // map of SetAtom => Actions, with and without middleware
+-  const actionsMap = new WeakMap();
+-  const plainActionsMap = new WeakMap();
++  type ActionsCache = WeakMap<
++    ReturnType<typeof useSetAtom<typeof valueAtom>>,
++    ReducerActions<Payloads>
++  >;
++  const actionsMap: ActionsCache = new WeakMap();
++  const plainActionsMap: ActionsCache = new WeakMap();
+ 
+   function useActions(
+     options: { skipMiddleware?: boolean } = {},
+-  ): ReducerActions<RH> {
++  ): ReducerActions<Payloads> {
+     const setState = useSetAtom(valueAtom);
+     const skipMiddleware = options.skipMiddleware === true;
+     const cache = skipMiddleware ? plainActionsMap : actionsMap;
+ 
+-    if (!cache.has(setState)) {
+-      cache.set(
+-        setState,
+-        createActions((action: ReducerActionOf<RH>) => {
+-          // Reduce inside the write. Middleware runs once the write has
+-          // committed and its subscribers have run, so anything it sets in
+-          // turn observes the new state rather than the one being replaced.
+-          let prev: State | undefined;
+-          let next: State | undefined;
+-          setState((state: State) => {
+-            prev = state;
+-            next = reduceSafely(state, action);
+-            return next;
+-          });
+-          if (!skipMiddleware && prev !== undefined && next !== undefined) {
+-            runMiddleware(prev, next, action);
+-          }
+-        }),
+-      );
++    const cachedActions = cache.get(setState);
++    if (cachedActions) {
++      return cachedActions;
+     }
+-
+-    // oxlint-disable-next-line typescript/no-non-null-assertion
+-    return cache.get(setState)!;
++    const actions = createActions((action) => {
++      // Middleware runs after the write commits so it observes the new state.
++      let prev: State | undefined;
++      let next: State | undefined;
++      setState((state: State) => {
++        prev = state;
++        next = reduceSafely(state, action);
++        return next;
++      });
++      if (!skipMiddleware && prev !== undefined && next !== undefined) {
++        runMiddleware(prev, next, action);
++      }
++    });
++    cache.set(setState, actions);
++    return actions;
+   }
+ 
+   return {
+diff --git a/marimo/_plugins/ui/_impl/plotly.py b/marimo/_plugins/ui/_impl/plotly.py
+index 88ed2cee6..dc2ec4c99 100644
+--- a/marimo/_plugins/ui/_impl/plotly.py
++++ b/marimo/_plugins/ui/_impl/plotly.py
+@@ -44,7 +44,7 @@ if TYPE_CHECKING:
+ PlotlySelection = dict[str, JSONType]
+ 
+ 
+-def _is_orderable_value(value: Any) -> bool:
++def _is_orderable_value(value: object) -> bool:
+     """Check if a value is orderable (numeric or datetime-like).
+ 
+     Used by fallback functions to determine if direct comparison is possible.
+@@ -85,7 +85,7 @@ def _parse_datetime_bound(value: Any) -> Any:
+     return value
+ 
+ 
+-def _is_orderable_axis(arr: Any, bound_value: Any) -> bool:
++def _is_orderable_axis(arr: Any, bound_value: object) -> bool:
+     """Check if an axis contains orderable (numeric/datetime) values.
+ 
+     This checks both numpy dtype and the actual element types to handle:
+@@ -129,7 +129,7 @@ def _is_orderable_axis(arr: Any, bound_value: Any) -> bool:
+     return False
+ 
+ 
+-def _to_numeric_coord(value: Any) -> float | None:
++def _to_numeric_coord(value: object) -> float | None:
+     """Convert a numeric/datetime-like value to a float for geometry tests."""
+     import datetime
+ 

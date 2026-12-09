@@ -1,0 +1,1443 @@
+diff --git a/src/google/adk/workflow/_base_node.py b/src/google/adk/workflow/_base_node.py
+index 4cd82d7d..b51aa461 100644
+--- a/src/google/adk/workflow/_base_node.py
++++ b/src/google/adk/workflow/_base_node.py
+@@ -27,6 +27,7 @@ from pydantic import field_validator
+ 
+ from ..utils._schema_utils import SchemaType
+ from ..utils._schema_utils import validate_node_data
++from ._errors import WorkflowConfigurationError
+ from ._retry_config import RetryConfig
+ 
+ if TYPE_CHECKING:
+@@ -51,8 +52,12 @@ class BaseNode(BaseModel, abc.ABC):
+   @field_validator('name')
+   @classmethod
+   def _validate_name(cls, v: str) -> str:
++    # Pydantic re-wraps this as a ValidationError, so the class below records
++    # whose mistake it is rather than being catchable on its own.
+     if not v.isidentifier():
+-      raise ValueError(f"Node name '{v}' must be a valid Python identifier.")
++      raise WorkflowConfigurationError(
++          f"Node name '{v}' must be a valid Python identifier."
++      )
+     return v
+ 
+   description: str = ''
+@@ -86,6 +91,8 @@ class BaseNode(BaseModel, abc.ABC):
+   workflow, so the whole sub-workflow is retried. Children that already
+   produced an output or a state change are replayed rather than run again;
+   a child that produced neither leaves nothing to replay and runs again.
++
++  ``None`` means the node is not retried (the default).
+   """
+ 
+   timeout: float | None = None
+@@ -105,7 +112,9 @@ class BaseNode(BaseModel, abc.ABC):
+   Validated with ``TypeAdapter``. A raw ``dict`` JSON schema or a genai
+   ``Schema`` is accepted but never enforced.
+ 
+-  ``None`` means no input validation (the default).
++  ``None`` means no input validation (the default). ``FunctionNode`` fills
++  this in after construction from the wrapped function's type hints, so on
++  that subclass ``None`` also means inference found nothing usable.
+   """
+ 
+   output_schema: SchemaType | None = None
+@@ -115,7 +124,9 @@ class BaseNode(BaseModel, abc.ABC):
+   dict with ``None`` fields dropped. A raw ``dict`` JSON schema or a genai
+   ``Schema`` is accepted but never enforced.
+ 
+-  ``None`` means no output validation (the default).
++  ``None`` means no output validation (the default). ``FunctionNode`` fills
++  this in after construction from the wrapped function's return hint, so on
++  that subclass ``None`` also means inference found nothing usable.
+   """
+ 
+   state_schema: type[BaseModel] | None = None
+@@ -160,6 +171,10 @@ class BaseNode(BaseModel, abc.ABC):
+   ) -> AsyncGenerator[Event, None]:
+     """Public entry point. Calls _run_impl, normalizes yields to Event.
+ 
++    ``node_input`` is passed through ``_validate_input_data`` before
++    ``_run_impl`` sees it, and every yielded output through
++    ``_validate_output_data``.
++
+     Normalization rules:
+     - None -> skipped
+     - Event -> pass through
+@@ -198,6 +213,11 @@ class BaseNode(BaseModel, abc.ABC):
+     Yields any of: Event, RequestInput, raw data, or None.
+     BaseNode.run() normalizes all yields to Event before the caller
+     sees them.
++
++    The base implementation raises ``NotImplementedError``, but because this
++    is an async generator it does so on the first iteration rather than at the
++    call. ``BaseNode`` therefore stays constructible without an override,
++    which ``START`` relies on.
+     """
+     raise NotImplementedError(
+         f'_run_impl for {type(self).__name__} is not implemented.'
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index 6db6eb59..daa63280 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING
+ from pydantic import ValidationError
+ 
+ from ..events._node_path_builder import _NodePathBuilder
++from ._errors import WorkflowConfigurationError
++from ._errors import WorkflowInvariantError
+ from ._node_state import NodeState
+ from ._node_status import NodeStatus
+ from ._schedule_dynamic_node import ScheduleDynamicNode
+@@ -59,7 +61,7 @@ class DynamicNodeRun:
+   """The final output of the node once it completes."""
+ 
+   task: asyncio.Task[Context] | None = None
+-  """The running asyncio Task for this node execution."""
++  """The running asyncio Task, or None for a run replayed from cache."""
+ 
+   transfer_to_agent: str | None = None
+   """The target agent name if this node execution transferred."""
+@@ -237,7 +239,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+       )
+ 
+     if child_ctx is None:
+-      raise RuntimeError(
++      raise WorkflowInvariantError(
+           f'Dynamic node {node_path} completed without a child context.'
+       )
+ 
+@@ -281,7 +283,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+       unresolved = recovered.interrupt_ids - recovered.resolved_ids
+       if recovered.interrupt_ids and not unresolved:
+         if curr_node.wait_for_output and not curr_node.rerun_on_resume:
+-          raise ValueError(
++          raise WorkflowConfigurationError(
+               f'Node {node_path} is waiting for output but was called again'
+               ' with rerun_on_resume=False. This would cause it to'
+               ' auto-complete with empty output, which is likely a'
+diff --git a/src/google/adk/workflow/_errors.py b/src/google/adk/workflow/_errors.py
+index 47468755..645dd713 100644
+--- a/src/google/adk/workflow/_errors.py
++++ b/src/google/adk/workflow/_errors.py
+@@ -34,6 +34,35 @@ class NodeInterruptedError(BaseException):
+   """
+ 
+ 
++class GraphValidationError(ValueError):
++  """Raised when a workflow graph is not well formed."""
++
++
++class WorkflowConfigurationError(ValueError):
++  """Raised when a workflow, node or edge is declared in an unusable way.
++
++  The caller's construction mistake: the same declaration fails the same way
++  every time, before anything runs.
++  """
++
++
++class WorkflowDataError(ValueError):
++  """Raised when data arriving during a run does not fit what accepts it.
++
++  Covers a node's inputs, an agent transfer target and an OAuth resume
++  payload. The wiring is fine and only this run's data is wrong, so it can
++  differ between runs of the same workflow.
++  """
++
++
++class WorkflowInvariantError(RuntimeError):
++  """Raised when the framework reaches a state it is supposed to prevent.
++
++  A bug in the engine rather than anything the caller did. Prefer this over
++  ``assert``, which ``python -O`` removes.
++  """
++
++
+ class NodeTimeoutError(Exception):
+   """Raised when a node exceeds its configured timeout.
+ 
+diff --git a/src/google/adk/workflow/_function_node.py b/src/google/adk/workflow/_function_node.py
+index d1057467..c74128d5 100644
+--- a/src/google/adk/workflow/_function_node.py
++++ b/src/google/adk/workflow/_function_node.py
+@@ -36,6 +36,8 @@ from ..auth.auth_tool import AuthConfig
+ from ..events.event import Event
+ from ..events.request_input import RequestInput
+ from ._base_node import BaseNode
++from ._errors import WorkflowConfigurationError
++from ._errors import WorkflowDataError
+ from ._retry_config import RetryConfig
+ from .utils._workflow_hitl_utils import create_auth_request_event
+ from .utils._workflow_hitl_utils import has_auth_credential
+@@ -132,7 +134,9 @@ class FunctionNode(BaseNode):
+   _sig: inspect.Signature = PrivateAttr()
+   _type_hints: dict[str, Any] = PrivateAttr()
+   _type_adapters: dict[str, TypeAdapter[Any]] = PrivateAttr()
+-  _context_param_name: str | None = PrivateAttr(default=None)
++  # Always assigned in __init__; 'ctx' is the fallback used when the wrapped
++  # function declares no context parameter.
++  _context_param_name: str = PrivateAttr(default="ctx")
+ 
+   def __init__(
+       self,
+@@ -172,10 +176,10 @@ class FunctionNode(BaseNode):
+     """
+ 
+     if not callable(func):
+-      raise TypeError("Function must be callable.")
++      raise WorkflowConfigurationError("Function must be callable.")
+ 
+     if auth_config and not rerun_on_resume:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           "FunctionNode with auth_config requires rerun_on_resume=True."
+           " The node must rerun after credentials are provided."
+       )
+@@ -187,7 +191,7 @@ class FunctionNode(BaseNode):
+         or getattr(spec.unwrapped_func, "__name__", None)
+     )
+     if not inferred_name:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           "FunctionNode must have a name. If the wrapped callable does not"
+           " have a '__name__' attribute, please provide a name explicitly."
+       )
+@@ -277,9 +281,7 @@ class FunctionNode(BaseNode):
+     from ..tools._function_tool_declarations import _build_parameters_json_schema
+     from ..tools._function_tool_declarations import _build_response_json_schema
+ 
+-    ignore_params: list[str] = (
+-        [self._context_param_name] if self._context_param_name else []
+-    )
++    ignore_params: list[str] = [self._context_param_name]
+     self.input_schema = _build_parameters_json_schema(
+         func, ignore_params=ignore_params
+     )
+@@ -351,7 +353,7 @@ class FunctionNode(BaseNode):
+       elif param.default is not inspect.Parameter.empty:
+         kwargs[param_name] = param.default
+       else:
+-        raise ValueError(
++        raise WorkflowDataError(
+             f'Missing value for parameter "{param_name}" of function'
+             f' "{self.name}". It was not found in {source_name} and has no'
+             " default value."
+diff --git a/src/google/adk/workflow/_graph.py b/src/google/adk/workflow/_graph.py
+index 56c54590..54cef2d2 100644
+--- a/src/google/adk/workflow/_graph.py
++++ b/src/google/adk/workflow/_graph.py
+@@ -33,6 +33,7 @@ from pydantic import SerializeAsAny
+ 
+ from ..tools.base_tool import BaseTool
+ from ._base_node import BaseNode
++from ._errors import WorkflowConfigurationError
+ 
+ RouteValue: TypeAlias = bool | int | str
+ """Type alias for valid routing values used in conditional graph edges."""
+@@ -106,7 +107,11 @@ class Graph(BaseModel):
+   """The edges in the workflow graph."""
+ 
+   _terminal_node_names: set[str] = PrivateAttr(default_factory=set)
+-  """Nodes with no outgoing edges. Computed by validate_graph."""
++  """Nodes with no outgoing edges. Computed by validate_graph.
++
++  Empty until ``validate_graph`` has run, so an empty set means "not computed
++  yet" as well as "no terminal nodes". Read it only after validating.
++  """
+ 
+   @classmethod
+   def from_edge_items(cls, edge_items: list[EdgeItem]) -> Graph:
+@@ -118,7 +123,7 @@ class Graph(BaseModel):
+   def model_post_init(self, context: Any) -> None:
+     """Populates nodes from edges."""
+     if "nodes" in self.model_fields_set and self.nodes:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           "Nodes are inferred from edges, do not set nodes explicitly."
+       )
+     if self.edges:
+diff --git a/src/google/adk/workflow/_llm_agent_wrapper.py b/src/google/adk/workflow/_llm_agent_wrapper.py
+index e48e42b1..a61e083a 100644
+--- a/src/google/adk/workflow/_llm_agent_wrapper.py
++++ b/src/google/adk/workflow/_llm_agent_wrapper.py
+@@ -32,6 +32,8 @@ from ..events.event import Event
+ from ..flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+ from ..utils._schema_utils import validate_schema
+ from ..utils.content_utils import to_user_content
++from ._errors import WorkflowConfigurationError
++from ._errors import WorkflowInvariantError
+ 
+ if TYPE_CHECKING:
+   from ..agents.llm_agent import LlmAgent
+@@ -236,11 +238,17 @@ async def _dispatch_task_fc(
+   task's own function calls.  ``isolation_scope`` remains keyed by the
+   FC id to keep task history scoped independently of branch ancestry.
+   """
++  # Both call sites select FCs that already carry a name and an id, so an
++  # unnamed or id-less FC arriving here means that filtering was bypassed.
+   if fc.name is None or fc.id is None:
+-    raise ValueError('Task delegation calls require both a name and an ID.')
++    raise WorkflowInvariantError(
++        'Task delegation calls require both a name and an ID.'
++    )
+   target_agent = parent_agent.root_agent.find_agent(fc.name)
+   if target_agent is None:
+-    raise ValueError(f'Task target agent {fc.name!r} not found.')
++    raise WorkflowConfigurationError(
++        f'Task target agent {fc.name!r} not found.'
++    )
+   from .utils._workflow_graph_utils import build_node
+ 
+   wrapped_target = build_node(target_agent)
+@@ -394,7 +402,7 @@ async def run_llm_agent_as_node(
+     agent.mode = 'single_turn'
+ 
+   if agent.mode not in ('task', 'single_turn', 'chat'):
+-    raise ValueError(
++    raise WorkflowConfigurationError(
+         f'LlmAgent as node only supports task, single_turn, and chat mode,'
+         f" but agent '{agent.name}' has mode='{agent.mode}'."
+     )
+diff --git a/src/google/adk/workflow/_node.py b/src/google/adk/workflow/_node.py
+index f7911e3b..f6fd78a8 100644
+--- a/src/google/adk/workflow/_node.py
++++ b/src/google/adk/workflow/_node.py
+@@ -34,6 +34,8 @@ from . import _base_node as base_node
+ from . import _function_node as function_node
+ from . import _graph as definitions
+ from . import _parallel_worker as parallel_worker_lib
++from ._errors import WorkflowConfigurationError
++from ._errors import WorkflowInvariantError
+ from ._retry_config import RetryConfig
+ from .utils import _workflow_graph_utils as workflow_graph_utils
+ 
+@@ -114,27 +116,30 @@ def node(
+       wrapped node.
+     timeout: If provided, overrides the timeout property of the wrapped node.
+     parallel_worker: If True, wraps the node in a _ParallelWorker.
+-    auth_config: If provided, the framework requests user authentication
+-      before running the node. Requires rerun_on_resume=True.
+-    parameter_binding: How function parameters are bound. ``'state'``
+-      (default) binds parameters from ``ctx.state``. ``'node_input'``
+-      binds parameters from ``node_input`` dict and infers
+-      ``input_schema`` / ``output_schema`` from the function signature
+-      (used when the node acts as an agent's tool).
++    auth_config: If provided, the framework requests user authentication before
++      running the node. Requires rerun_on_resume=True.
++    parameter_binding: How function parameters are bound. ``'state'`` (default)
++      binds parameters from ``ctx.state``. ``'node_input'`` binds parameters
++      from ``node_input`` dict and infers ``input_schema`` / ``output_schema``
++      from the function signature (used when the node acts as an agent's tool).
+ 
+   Returns:
+     If used as a decorator factory (@node() or @node(...)), returns a decorator.
+     If used as a decorator (@node) or function (node(node_like, ...)), returns
+     a BaseNode instance.
++
++  Raises:
++    WorkflowConfigurationError: If max_parallel_workers is set without
++      parallel_worker=True, or is less than 1.
+   """
+ 
+   if max_parallel_workers is not None:
+     if not parallel_worker:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           'max_parallel_workers can only be set when parallel_worker is True.'
+       )
+     if max_parallel_workers < 1:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           'max_parallel_workers must be greater than or equal to 1.'
+       )
+ 
+@@ -183,21 +188,30 @@ class Node(base_node.BaseNode):
+ 
+   Subclasses can directly benefit from advanced flags like parallel_worker
+   by implementing the run_node_impl() method.
++
++  Attributes:
++    parallel_worker: Whether to run this node once per item of a list input.
++    max_parallel_workers: The maximum number of items to run at once. None is
++      not an unset value waiting to be filled in later: it means no limit on
++      concurrency, so the field stays optional.
+   """
+ 
+   parallel_worker: bool = Field(default=False, frozen=True)
+   max_parallel_workers: int | None = Field(default=None, frozen=True)
++  # None until model_post_init runs, and set there only when parallel_worker
++  # is True. A node that is not a parallel worker never has an inner node, so
++  # this cannot be made required.
+   _inner_node: base_node.BaseNode | None = PrivateAttr(default=None)
+ 
+   @model_validator(mode='after')
+   def _validate_parallel_worker_config(self) -> Node:
+     if self.max_parallel_workers is not None:
+       if not self.parallel_worker:
+-        raise ValueError(
++        raise WorkflowConfigurationError(
+             'max_parallel_workers can only be set when parallel_worker is True.'
+         )
+       if self.max_parallel_workers < 1:
+-        raise ValueError(
++        raise WorkflowConfigurationError(
+             'max_parallel_workers must be greater than or equal to 1.'
+         )
+     return self
+@@ -253,7 +267,9 @@ class Node(base_node.BaseNode):
+     """Dispatches to run_node_impl() or parallel_worker inner node."""
+     if self.parallel_worker:
+       if self._inner_node is None:
+-        raise ValueError('inner_node is not initialized for parallel worker.')
++        raise WorkflowInvariantError(
++            'inner_node is not initialized for parallel worker.'
++        )
+       async for output in self._inner_node.run(ctx=ctx, node_input=node_input):
+         yield output
+     else:
+diff --git a/src/google/adk/workflow/_node_runner_utils.py b/src/google/adk/workflow/_node_runner_utils.py
+index 4c44ac00..883feb7c 100644
+--- a/src/google/adk/workflow/_node_runner_utils.py
++++ b/src/google/adk/workflow/_node_runner_utils.py
+@@ -38,6 +38,7 @@ from ..utils._runner_utils import _with_caller_context
+ from ._dynamic_node_scheduler import DynamicNodeScheduler
+ from ._errors import DynamicNodeFailError
+ from ._errors import NodeInterruptedError
++from ._errors import WorkflowInvariantError
+ from ._workflow import _LoopState
+ 
+ if TYPE_CHECKING:
+@@ -249,8 +250,14 @@ async def run_node_async(
+                   raise e.error
+               finally:
+                 root_ctx._workflow_scheduler = None  # pylint: disable=protected-access
+-                assert ic._event_queue is not None  # pylint: disable=protected-access
+-                await ic._event_queue.put((done_sentinel, None))  # pylint: disable=protected-access
++                # Bound to a local because narrowing does not reach into this
++                # closure.
++                event_queue = ic._event_queue  # pylint: disable=protected-access
++                if event_queue is None:
++                  raise WorkflowInvariantError(
++                      "Root node finished without an initialized event queue."
++                  )
++                await event_queue.put((done_sentinel, None))
+ 
+             task = asyncio.create_task(_drive_root_node())
+ 
+diff --git a/src/google/adk/workflow/_node_state.py b/src/google/adk/workflow/_node_state.py
+index ef4a73c5..4793fe5e 100644
+--- a/src/google/adk/workflow/_node_state.py
++++ b/src/google/adk/workflow/_node_state.py
+@@ -26,7 +26,10 @@ from ._node_status import NodeStatus
+ 
+ 
+ class NodeState(BaseModel):
+-  """State of a node in the workflow."""
++  """State of a node in the workflow.
++
++  The run's output is not held here; the engine keeps it alongside.
++  """
+ 
+   model_config = ConfigDict(extra='ignore', ser_json_bytes='base64')
+ 
+@@ -40,14 +43,26 @@ class NodeState(BaseModel):
+   """The attempt count for this node run (1-based)."""
+ 
+   interrupts: list[str] = Field(default_factory=list)
+-  """The interrupt ids that are pending to be resolved."""
++  """The interrupt ids that are pending to be resolved.
++
++  Only meaningful while ``status`` is ``WAITING``. A resumed run does not
++  clear the list, so a later ``COMPLETED`` status can sit next to the ids the
++  run was previously blocked on; read it only under a ``WAITING`` check.
++  """
+ 
+   resume_inputs: dict[str, Any] = Field(default_factory=dict)
+   """The responses for resuming the node, keyed by interrupt id."""
+ 
+   run_id: str | None = None
+-  """The run ID of this node run."""
++  """The run ID of this node run.
++
++  ``None`` until the run is scheduled, which is when the id is assigned.
++  """
+ 
+   parent_run_id: str | None = None
+   """The run ID of the parent node which dynamically
+-  scheduled this node run."""
++  scheduled this node run.
++
++  ``None`` for a node the graph scheduled; set only for a node another node's
++  run started dynamically.
++  """
+diff --git a/src/google/adk/workflow/_node_status.py b/src/google/adk/workflow/_node_status.py
+index 4d85d312..8abb8654 100644
+--- a/src/google/adk/workflow/_node_status.py
++++ b/src/google/adk/workflow/_node_status.py
+@@ -20,7 +20,12 @@ from enum import Enum
+ 
+ 
+ class NodeStatus(Enum):
+-  """The status of a node in the workflow graph."""
++  """The status of a node in the workflow graph.
++
++  The integer values are persisted in resumable sessions, so an existing
++  member must keep its number and a retired member's number must not be
++  reused.
++  """
+ 
+   INACTIVE = 0
+   """The node is not ready to be executed."""
+diff --git a/src/google/adk/workflow/_parallel_worker.py b/src/google/adk/workflow/_parallel_worker.py
+index d10b0cd9..784aee2e 100644
+--- a/src/google/adk/workflow/_parallel_worker.py
++++ b/src/google/adk/workflow/_parallel_worker.py
+@@ -28,6 +28,7 @@ from typing_extensions import override
+ 
+ from ..agents.context import Context
+ from ._base_node import BaseNode
++from ._errors import WorkflowConfigurationError
+ from ._graph import NodeLike
+ from ._retry_config import RetryConfig
+ from .utils._workflow_graph_utils import build_node
+@@ -62,7 +63,9 @@ class _ParallelWorker(BaseNode):
+       timeout: float | None = None,
+   ):
+     if node == 'START':
+-      raise ValueError('ParallelWorker cannot wrap a START node.')
++      raise WorkflowConfigurationError(
++          'ParallelWorker cannot wrap a START node.'
++      )
+     built_node = build_node(node)
+     super().__init__(
+         name=built_node.name,
+@@ -71,7 +74,7 @@ class _ParallelWorker(BaseNode):
+         timeout=timeout,
+     )
+     if max_parallel_workers is not None and max_parallel_workers < 1:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           'max_parallel_workers must be greater than or equal to 1.'
+       )
+     self._node = built_node
+diff --git a/src/google/adk/workflow/_retry_config.py b/src/google/adk/workflow/_retry_config.py
+index d19c8752..b949af3b 100644
+--- a/src/google/adk/workflow/_retry_config.py
++++ b/src/google/adk/workflow/_retry_config.py
+@@ -22,6 +22,8 @@ from pydantic import BaseModel
+ from pydantic import Field
+ from pydantic import field_validator
+ 
++from ._errors import WorkflowConfigurationError
++
+ 
+ class RetryConfig(BaseModel):
+   """Configuration for retrying a node."""
+@@ -68,7 +70,7 @@ class RetryConfig(BaseModel):
+       elif isinstance(item, type) and issubclass(item, BaseException):
+         normalized.append(item.__name__)
+       else:
+-        raise ValueError(
++        raise WorkflowConfigurationError(
+             'exceptions must contain exception class names (str) or'
+             f' exception classes, got {type(item).__name__}: {item!r}'
+         )
+diff --git a/src/google/adk/workflow/_schedule_dynamic_node.py b/src/google/adk/workflow/_schedule_dynamic_node.py
+index bf279f32..a2f63512 100644
+--- a/src/google/adk/workflow/_schedule_dynamic_node.py
++++ b/src/google/adk/workflow/_schedule_dynamic_node.py
+@@ -48,9 +48,11 @@ class ScheduleDynamicNode(Protocol):
+       node's output.
+     run_id: Optional unique ID for this specific execution of the node.
+       If None, the scheduler assigns a sequential run ID.
+-    use_sub_branch: Whether the node should execute in an isolated sub-branch
+-      to prevent message history pollution.
++    use_sub_branch: Whether the node should execute in an isolated sub-branch to
++      prevent message history pollution.
+     override_branch: Optional specific branch name to use, overriding defaults.
++    override_isolation_scope: Optional scope tag for the node's conversation
++      view, overriding the scope that would otherwise be computed for it.
+ 
+   Returns:
+     Awaitable[Context]: A future that resolves to the child node's Context,
+diff --git a/src/google/adk/workflow/_trigger.py b/src/google/adk/workflow/_trigger.py
+index 3239ebf3..77c9681a 100644
+--- a/src/google/adk/workflow/_trigger.py
++++ b/src/google/adk/workflow/_trigger.py
+@@ -28,13 +28,26 @@ class Trigger(BaseModel):
+   model_config = ConfigDict(ser_json_bytes='base64')
+ 
+   input: Any = None
+-  """The input to pass to the triggered node."""
++  """The input to pass to the triggered node.
++
++  ``None`` is ambiguous here: a predecessor that produced no output and one
++  that produced ``None`` both arrive as ``None``.
++  """
+ 
+   use_sub_branch: bool = False
+   """Whether this trigger should use a sub-branch."""
+ 
+   branch: str | None = None
+-  """The branch inherited from the predecessor node."""
++  """The branch inherited from the predecessor node.
++
++  ``None`` inherits the parent's branch; the empty string is a distinct value
++  that overrides it with the root branch.
++  """
+ 
+   isolation_scope: str | None = None
+-  """Scope tag explicitly propagated to this trigger."""
++  """Scope tag explicitly propagated to this trigger.
++
++  ``None`` on a freshly buffered trigger. It may be filled in later, just
++  before the node starts, so a resumed run continues in the scope its earlier
++  attempt used.
++  """
+diff --git a/src/google/adk/workflow/_workflow.py b/src/google/adk/workflow/_workflow.py
+index 1fd21adc..c5d76969 100644
+--- a/src/google/adk/workflow/_workflow.py
++++ b/src/google/adk/workflow/_workflow.py
+@@ -35,6 +35,8 @@ from ._base_node import BaseNode
+ from ._base_node import START
+ from ._dynamic_node_scheduler import DynamicNodeScheduler
+ from ._dynamic_node_scheduler import DynamicNodeState
++from ._errors import WorkflowConfigurationError
++from ._errors import WorkflowInvariantError
+ from ._graph import EdgeItem
+ from ._graph import Graph
+ from ._node_state import NodeState
+@@ -170,6 +172,13 @@ class Workflow(BaseNode):
+       description="The compiled workflow graph.",
+       default=None,
+   )
++  """Compiled from ``edges`` in ``model_post_init``.
++
++  Optional only because a Workflow may be constructed with neither edges nor
++  a graph, in which case ``_run_impl`` returns immediately. Helpers reached
++  from the orchestration loop should call ``_require_graph()`` rather than
++  read this field.
++  """
+ 
+   # --- Construction ---
+ 
+@@ -211,6 +220,15 @@ class Workflow(BaseNode):
+               f"{sorted(schema_fields)}"
+           )
+ 
++  def _require_graph(self) -> Graph:
++    """Returns the compiled graph the orchestration loop runs against."""
++    if self.graph is None:
++      raise WorkflowInvariantError(
++          f"Workflow {self.name}: graph is not compiled. The orchestration"
++          " loop must not be entered without a compiled graph."
++      )
++    return self.graph
++
+   # --- _run_impl: the orchestration loop ---
+ 
+   async def _run_impl(
+@@ -426,11 +444,9 @@ class Workflow(BaseNode):
+       node_input: Any,
+   ) -> None:
+     """Seed triggers for START's direct successors."""
+-    assert self.graph is not None
++    graph = self._require_graph()
+ 
+-    start_edges = [
+-        e for e in self.graph.edges if e.from_node.name == START.name
+-    ]
++    start_edges = [e for e in graph.edges if e.from_node.name == START.name]
+     use_sub_branch = len(start_edges) > 1
+     for edge in start_edges:
+       if edge.to_node._requires_all_predecessors:
+@@ -592,10 +608,10 @@ class Workflow(BaseNode):
+     it was fast-forwarded from recovered history (a replayed no-op run).
+     """
+ 
+-    assert self.graph is not None
++    graph = self._require_graph()
+ 
+     node = self._get_static_node_by_name(node_name)
+-    is_terminal = node_name in self.graph._terminal_node_names
++    is_terminal = node_name in graph._terminal_node_names
+ 
+     node_state = loop_state.nodes[node_name]
+     # Reuse run_id on resume; assign a new sequential id for fresh runs.
+@@ -617,7 +633,7 @@ class Workflow(BaseNode):
+       )
+ 
+       if not result.should_run:
+-        is_terminal = node_name in self.graph._terminal_node_names
++        is_terminal = node_name in graph._terminal_node_names
+         ancestor_path = ctx.node_path if is_terminal else None
+ 
+         if ancestor_path:
+@@ -823,11 +839,9 @@ class Workflow(BaseNode):
+ 
+     No-op while any predecessor is still outstanding.
+     """
+-    assert self.graph is not None
++    graph = self._require_graph()
+     predecessors = {
+-        e.from_node.name
+-        for e in self.graph.edges
+-        if e.to_node.name == target_name
++        e.from_node.name for e in graph.edges if e.to_node.name == target_name
+     }
+     # START never executes, so it is satisfied as soon as the workflow begins.
+     if not all(
+@@ -859,8 +873,8 @@ class Workflow(BaseNode):
+       branch: str | None = None,
+   ) -> None:
+     """Find downstream edges and add triggers to the buffer."""
+-    assert self.graph is not None
+-    next_nodes = self.graph.get_next_pending_nodes(
++    graph = self._require_graph()
++    next_nodes = graph.get_next_pending_nodes(
+         node_name=node_name,
+         routes_to_match=route,
+     )
+@@ -903,16 +917,16 @@ class Workflow(BaseNode):
+ 
+     # Set terminal output on ctx so parent reads ctx.output.
+     # Terminal nodes = no outgoing edges.
+-    assert self.graph is not None
++    graph = self._require_graph()
+     terminal_outputs = [
+         loop_state.node_outputs[name]
+-        for name in self.graph._terminal_node_names
++        for name in graph._terminal_node_names
+         if name in loop_state.node_outputs
+     ]
+     if len(terminal_outputs) == 1:
+       ctx.output = self._validate_output_data(terminal_outputs[0])
+     elif terminal_outputs:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           f"Workflow {self.name}: multiple terminal nodes produced"
+           f" output ({len(terminal_outputs)}). A workflow must have"
+           " at most one terminal output."
+@@ -922,19 +936,18 @@ class Workflow(BaseNode):
+ 
+   def _has_terminal_output(self, loop_state: _LoopState) -> bool:
+     """Check if any terminal node produced output."""
+-    assert self.graph is not None
++    graph = self._require_graph()
+     return any(
+-        name in loop_state.node_outputs
+-        for name in self.graph._terminal_node_names
++        name in loop_state.node_outputs for name in graph._terminal_node_names
+     )
+ 
+   def _get_static_node_by_name(self, name: str) -> BaseNode:
+     """Find a node in the graph by name."""
+-    assert self.graph is not None
+-    for node in self.graph.nodes:
++    graph = self._require_graph()
++    for node in graph.nodes:
+       if node.name == name:
+         return node
+-    raise ValueError(f"Node {name} not found in graph.")
++    raise WorkflowInvariantError(f"Node {name} not found in graph.")
+ 
+   def _pop_completed_task(
+       self, loop_state: _LoopState, task: asyncio.Task[Context]
+@@ -944,7 +957,7 @@ class Workflow(BaseNode):
+       if t is task:
+         del loop_state.pending_tasks[name]
+         return name
+-    raise ValueError("Task not found in pending_tasks.")
++    raise WorkflowInvariantError("Task not found in pending_tasks.")
+ 
+   async def _cleanup_all_tasks(self, loop_state: _LoopState) -> None:
+     """Cancel remaining tasks to prevent leaks."""
+diff --git a/src/google/adk/workflow/utils/_graph_parser.py b/src/google/adk/workflow/utils/_graph_parser.py
+index 45dddb66..d46a5ecc 100644
+--- a/src/google/adk/workflow/utils/_graph_parser.py
++++ b/src/google/adk/workflow/utils/_graph_parser.py
+@@ -21,6 +21,7 @@ from typing import get_args
+ 
+ from .._base_node import BaseNode
+ from .._base_node import START
++from .._errors import WorkflowConfigurationError
+ from .._graph import ChainElement
+ from .._graph import Edge
+ from .._graph import EdgeItem
+@@ -37,7 +38,7 @@ def _expand_routing_map(
+ ) -> list[tuple[ChainElement, NodeLike | tuple[NodeLike, ...], RouteValue]]:
+   """Expands a routing map into individual (from, to, route) triples."""
+   if not routing_map:
+-    raise ValueError(
++    raise WorkflowConfigurationError(
+         "Routing map must not be empty. Provide at least one route -> node"
+         " mapping."
+     )
+@@ -49,7 +50,7 @@ def _expand_routing_map(
+ 
+   for route_key, target in routing_map.items():
+     if not isinstance(route_key, route_value_types):
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           f"Invalid routing map key: {route_key!r} (type"
+           f" {type(route_key).__name__}). Keys must be RouteValue"
+           " (str, int, or bool)."
+@@ -57,14 +58,14 @@ def _expand_routing_map(
+     if isinstance(target, tuple):
+       for node in target:
+         if not is_node_like(node):
+-          raise ValueError(
++          raise WorkflowConfigurationError(
+               f"Invalid node in fan-out tuple for route {route_key!r}:"
+               f" {node!r} (type {type(node).__name__})."
+               " Values must be NodeLike (BaseNode, BaseAgent, BaseTool,"
+               " callable, or 'START')."
+           )
+     elif not is_node_like(target):
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           f"Invalid routing map value for route {route_key!r}:"
+           f" {target!r} (type {type(target).__name__})."
+           " Values must be NodeLike (BaseNode, BaseAgent, BaseTool,"
+@@ -122,16 +123,12 @@ def _get_or_build_node(
+   return node
+ 
+ 
+-def _process_explicit_edge(
+-    edge: Edge, node_map: dict[int, BaseNode], graph_edges: list[Edge]
+-) -> None:
++def _process_explicit_edge(edge: Edge, node_map: dict[int, BaseNode]) -> Edge:
+   """Processes an explicit Edge object."""
+-  graph_edges.append(
+-      Edge(
+-          from_node=_get_or_build_node(edge.from_node, node_map),
+-          to_node=_get_or_build_node(edge.to_node, node_map),
+-          route=edge.route,
+-      )
++  return Edge(
++      from_node=_get_or_build_node(edge.from_node, node_map),
++      to_node=_get_or_build_node(edge.to_node, node_map),
++      route=edge.route,
+   )
+ 
+ 
+@@ -139,59 +136,62 @@ def _process_routing_map_edge(
+     from_el: Any,
+     to_el: RoutingMap,
+     node_map: dict[int, BaseNode],
+-    graph_edges: list[Edge],
+-) -> None:
++) -> list[Edge]:
+   """Processes edges where the destination is a routing map."""
+   if isinstance(from_el, dict):
+-    raise ValueError(
++    raise WorkflowConfigurationError(
+         "Consecutive routing maps are not allowed in a chain."
+         " Split them into separate edge items."
+     )
+ 
++  edges: list[Edge] = []
+   for exp_from, exp_to, route in _expand_routing_map(from_el, to_el):
+     for from_node in _flatten_element(exp_from):
+       for to_node in _flatten_element(exp_to):
+-        graph_edges.append(
++        edges.append(
+             Edge(
+                 from_node=_get_or_build_node(from_node, node_map),
+                 to_node=_get_or_build_node(to_node, node_map),
+                 route=route,
+             )
+         )
++  return edges
+ 
+ 
+ def _process_unconditional_edge(
+     from_el: Any,
+     to_el: Any,
+     node_map: dict[int, BaseNode],
+-    graph_edges: list[Edge],
+-) -> None:
++) -> list[Edge]:
+   """Processes unconditional edges between elements."""
++  edges: list[Edge] = []
+   for from_node in _flatten_element(from_el):
+     for to_node in _flatten_element(to_el):
+-      graph_edges.append(
++      edges.append(
+           Edge(
+               from_node=_get_or_build_node(from_node, node_map),
+               to_node=_get_or_build_node(to_node, node_map),
+               route=None,
+           )
+       )
++  return edges
+ 
+ 
+ def _process_chain(
+     chain: tuple[Any, ...],
+     node_map: dict[int, BaseNode],
+-    graph_edges: list[Edge],
+-) -> None:
++) -> list[Edge]:
+   """Processes a chain of elements (tuple)."""
++  edges: list[Edge] = []
+   for i in range(len(chain) - 1):
+     from_el = chain[i]
+     to_el = chain[i + 1]
+ 
+     if isinstance(to_el, dict):
+-      _process_routing_map_edge(from_el, to_el, node_map, graph_edges)
++      edges.extend(_process_routing_map_edge(from_el, to_el, node_map))
+     else:
+-      _process_unconditional_edge(from_el, to_el, node_map, graph_edges)
++      edges.extend(_process_unconditional_edge(from_el, to_el, node_map))
++  return edges
+ 
+ 
+ def parse_edge_items(edge_items: list[EdgeItem]) -> list[Edge]:
+@@ -201,10 +201,10 @@ def parse_edge_items(edge_items: list[EdgeItem]) -> list[Edge]:
+ 
+   for item in edge_items:
+     if isinstance(item, Edge):
+-      _process_explicit_edge(item, node_map, graph_edges)
++      graph_edges.append(_process_explicit_edge(item, node_map))
+     elif isinstance(item, tuple):
+-      _process_chain(item, node_map, graph_edges)
++      graph_edges.extend(_process_chain(item, node_map))
+     else:
+-      raise ValueError(f"Invalid edge type: {type(item)}")
++      raise WorkflowConfigurationError(f"Invalid edge type: {type(item)}")
+ 
+   return graph_edges
+diff --git a/src/google/adk/workflow/utils/_graph_validation.py b/src/google/adk/workflow/utils/_graph_validation.py
+index cb10d316..92faf6a3 100644
+--- a/src/google/adk/workflow/utils/_graph_validation.py
++++ b/src/google/adk/workflow/utils/_graph_validation.py
+@@ -20,6 +20,7 @@ from collections import Counter
+ 
+ from .._base_node import BaseNode
+ from .._base_node import START
++from .._errors import GraphValidationError
+ from .._graph import DEFAULT_ROUTE
+ from .._graph import Edge
+ 
+@@ -43,7 +44,7 @@ def _detect_unconditional_cycles(
+       if neighbor in in_stack:
+         cycle_start = path.index(neighbor)
+         cycle = path[cycle_start:] + [neighbor]
+-        raise ValueError(
++        raise GraphValidationError(
+             "Graph validation failed. Unconditional cycle detected:"
+             f" {' -> '.join(cycle)}. Cycles must include at"
+             " least one conditional (routed) edge to avoid"
+@@ -68,7 +69,7 @@ def _validate_duplicate_node_names(nodes: list[BaseNode]) -> set[str]:
+   )
+ 
+   if duplicates:
+-    raise ValueError(
++    raise GraphValidationError(
+         "Graph validation failed. Duplicate node names found:"
+         f" {duplicates}. This means multiple distinct node objects"
+         " have the same name. If you intended to reuse the same node, ensure"
+@@ -81,7 +82,7 @@ def _validate_duplicate_node_names(nodes: list[BaseNode]) -> set[str]:
+ def _validate_start_node(node_names: set[str]) -> None:
+   """Checks for existence of START node."""
+   if START.name not in node_names:
+-    raise ValueError(
++    raise GraphValidationError(
+         "Graph validation failed. START node (name: "
+         f"'{START.name}') not found in graph nodes."
+     )
+@@ -106,12 +107,12 @@ def _validate_connectivity(edges: list[Edge], node_names: set[str]) -> None:
+ 
+   unreachable_nodes = node_names - reachable
+   if unreachable_nodes:
+-    raise ValueError(
++    raise GraphValidationError(
+         "Graph validation failed. The following nodes are unreachable"
+         f" from START: {sorted(unreachable_nodes)}"
+     )
+   if START.name in to_nodes:
+-    raise ValueError(
++    raise GraphValidationError(
+         "Graph validation failed. START node must not have incoming edges."
+     )
+ 
+@@ -122,7 +123,7 @@ def _validate_duplicate_edges(edges: list[Edge]) -> None:
+   for edge in edges:
+     edge_tuple = (edge.from_node.name, edge.to_node.name)
+     if edge_tuple in seen_edges:
+-      raise ValueError(
++      raise GraphValidationError(
+           "Graph validation failed. Duplicate edge found: from="
+           f"{edge.from_node.name}, to={edge.to_node.name}"
+       )
+@@ -133,7 +134,7 @@ def _validate_start_edges(edges: list[Edge]) -> None:
+   """Checks that edges from START do not have routes."""
+   for edge in edges:
+     if edge.from_node.name == START.name and edge.route is not None:
+-      raise ValueError(
++      raise GraphValidationError(
+           "Graph validation failed. Edges from START must not have routes"
+           f" (edge to {edge.to_node.name} has route {edge.route})."
+       )
+@@ -144,7 +145,7 @@ def _validate_default_routes(edges: list[Edge]) -> None:
+   default_route_edges: dict[str, str] = {}
+   for edge in edges:
+     if isinstance(edge.route, list) and DEFAULT_ROUTE in edge.route:
+-      raise ValueError(
++      raise GraphValidationError(
+           "Graph validation failed. DEFAULT_ROUTE cannot be combined"
+           " with other routes in a list (edge from="
+           f"{edge.from_node.name}, to={edge.to_node.name})."
+@@ -153,7 +154,7 @@ def _validate_default_routes(edges: list[Edge]) -> None:
+     if edge.route == DEFAULT_ROUTE:
+       from_node_name = edge.from_node.name
+       if from_node_name in default_route_edges:
+-        raise ValueError(
++        raise GraphValidationError(
+             "Graph validation failed. Multiple DEFAULT_ROUTE edges found"
+             f" from node {from_node_name} to"
+             f" {default_route_edges[from_node_name]} and"
+@@ -169,7 +170,7 @@ def _validate_static_schemas(edges: list[Edge]) -> None:
+     to_node = edge.to_node
+     if from_node.output_schema and to_node.input_schema:
+       if from_node.output_schema != to_node.input_schema:
+-        raise ValueError(
++        raise GraphValidationError(
+             "Graph validation failed. Schema mismatch on edge"
+             f" {from_node.name} -> {to_node.name}."
+             f" Output schema {from_node.output_schema} does not match"
+@@ -188,7 +189,7 @@ def _validate_chat_agent_wiring(edges: list[Edge]) -> None:
+         and getattr(to_node, "mode", None) == "chat"
+     ):
+       if edge.from_node.name != START.name:
+-        raise ValueError(
++        raise GraphValidationError(
+             f"The agent '{to_node.name}' has been added to the workflow with"
+             f" mode='chat' following node '{edge.from_node.name}'. This is"
+             " not supported because chat-mode agents rely on conversational"
+diff --git a/src/google/adk/workflow/utils/_rehydration_utils.py b/src/google/adk/workflow/utils/_rehydration_utils.py
+index 893211bb..b8d29e6f 100644
+--- a/src/google/adk/workflow/utils/_rehydration_utils.py
++++ b/src/google/adk/workflow/utils/_rehydration_utils.py
+@@ -30,6 +30,7 @@ from pydantic import ValidationError
+ from ...events._branch_path import _BranchPath
+ from ...events._node_path_builder import _NodePathBuilder
+ from ...events.event import Event
++from .._errors import WorkflowDataError
+ from ._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+ 
+ if TYPE_CHECKING:
+@@ -43,18 +44,45 @@ _RESULT_KEY = 'result'
+ 
+ @dataclass
+ class _ChildScanState:
+-  """State accumulated for a child node during event scanning."""
++  """State accumulated for a child node during event scanning.
++
++  Every field starts empty and is filled in as the scan walks the event list,
++  so a field still at its default means no event carried that piece of state.
++  """
+ 
+   run_id: str | None = None
++  """The child's run id, or None when the scan only knows its owner key."""
++
+   output: Any = None
++  """The last output the child emitted, or None if it emitted none.
++
++  None is also written when a later event shows the child paused mid-run, so
++  "emitted nothing" and "emitted None" are the same state here.
++  """
++
+   error_code: str | None = None
++  """The child's last error code, or None once it produced a result."""
++
+   route: RouteValue | list[RouteValue] | None = None
++  """The route the child picked, or None if it picked none."""
++
+   branch: str | None = None
++  """The branch carried by the output event, filled in alongside ``output``."""
++
+   isolation_scope: str | None = None
++  """The isolation scope seen on the child's events, if any."""
++
+   transfer_to_agent: str | None = None
++  """The agent the child asked to transfer to, or None if it asked for none."""
++
+   interrupt_ids: set[str] = field(default_factory=set)
++  """Every interrupt the child raised."""
++
+   resolved_ids: set[str] = field(default_factory=set)
++  """The subset of ``interrupt_ids`` a user response has come back for."""
++
+   resolved_responses: dict[str, Any] = field(default_factory=dict)
++  """Responses keyed by interrupt id, for the ids in ``resolved_ids``."""
+ 
+ 
+ def _wrap_response(value: Any) -> dict[str, Any]:
+@@ -143,7 +171,7 @@ def _process_rehydrated_output(node: BaseNode, output: object) -> object:
+         )
+         return parsed
+       except ValueError:
+-        raise ValueError(
++        raise WorkflowDataError(
+             f'Validation failed for rehydrated output against schema: {e}'
+         ) from e
+   else:
+@@ -209,14 +237,18 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
+         )
+         return model_instance.model_dump()
+       except ValidationError as e:
+-        raise ValueError(f'Validation failed for object schema: {e}') from e
++        raise WorkflowDataError(
++            f'Validation failed for object schema: {e}'
++        ) from e
+ 
+     mapped_type = type_mapping.get(type_str) if type_str else None
+     if mapped_type:
+       try:
+         return TypeAdapter(mapped_type).validate_python(response_data)
+       except ValidationError as e:
+-        raise ValueError(f'Failed to coerce data to {type_str}: {e}') from e
++        raise WorkflowDataError(
++            f'Failed to coerce data to {type_str}: {e}'
++        ) from e
+ 
+     # Fallback: skip validation for complex schemas (similar to base node)
+     return response_data
+@@ -225,7 +257,7 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
+   try:
+     return TypeAdapter(schema).validate_python(response_data)
+   except ValidationError as e:
+-    raise ValueError(f'Validation failed against schema: {e}') from e
++    raise WorkflowDataError(f'Validation failed against schema: {e}') from e
+ 
+ 
+ def _reconstruct_node_states(
+@@ -270,7 +302,7 @@ def _reconstruct_node_states(
+             try:
+               response_data = _validate_resume_response(response_data, schema)
+             except ValueError as e:
+-              raise ValueError(
++              raise WorkflowDataError(
+                   f'Validation failed for interrupt {fr.id}: {e}'
+               ) from e
+ 
+diff --git a/src/google/adk/workflow/utils/_replay_manager.py b/src/google/adk/workflow/utils/_replay_manager.py
+index 962629b0..402e4c58 100644
+--- a/src/google/adk/workflow/utils/_replay_manager.py
++++ b/src/google/adk/workflow/utils/_replay_manager.py
+@@ -64,9 +64,14 @@ class ReplayManager:
+     """Sequence barrier for deterministic replay ordering."""
+     return self._sequence_barrier
+ 
+-  def _ensure_index(self, ctx: Context) -> None:
++  def _ensure_index(self, ctx: Context) -> list[Event]:
+     """Ensures event indexes are initialized and up-to-date with current session.
+ 
++    Returns the session events the index now describes. A caller that needs
++    those events should use the returned list rather than reading them off
++    `ctx` a second time, so the events it works with are the same ones the
++    index covers.
++
+     Events are appended to the session as the run proceeds and across turns, so
+     the index is extended with whatever arrived since it was last updated.
+     Rebuilding it from scratch on every append costs O(N) each time, which is
+@@ -84,6 +89,7 @@ class ReplayManager:
+         self._record_indexed_through(events)
+     else:
+       self._build_event_index(events)
++    return events
+ 
+   def _indexed_prefix_is_intact(self, events: list[Event]) -> bool:
+     """Whether the already-indexed events are still a prefix of `events`.
+@@ -193,16 +199,16 @@ class ReplayManager:
+     if not node_path:
+       return []
+ 
+-    self._ensure_index(ctx)
++    session_events = self._ensure_index(ctx)
+     path_builder = _NodePathBuilder.from_string(node_path)
+     parent_builder = path_builder.parent
+     if not parent_builder or not str(parent_builder):
+-      return ctx._invocation_context.session.events
++      return session_events
+     parent_path = str(parent_builder)
+ 
+     node_events = self._transitive_events_by_parent.get(parent_path, [])
+     if not node_events:
+-      return ctx._invocation_context.session.events
++      return session_events
+ 
+     # Top-level user text prompts live under root key ("").
+     # Merge them so multi-turn turn inputs remain visible during state reconstruction.
+@@ -223,7 +229,6 @@ class ReplayManager:
+       return node_events
+ 
+     # Retain exact chronological ordering of session events.
+-    session_events = ctx._invocation_context.session.events
+     event_ids = node_event_ids.union(id(e) for e in user_prompts)
+     return [e for e in session_events if id(e) in event_ids]
+ 
+diff --git a/src/google/adk/workflow/utils/_replay_sequence_barrier.py b/src/google/adk/workflow/utils/_replay_sequence_barrier.py
+index ea7dc635..5552403e 100644
+--- a/src/google/adk/workflow/utils/_replay_sequence_barrier.py
++++ b/src/google/adk/workflow/utils/_replay_sequence_barrier.py
+@@ -18,6 +18,8 @@ from __future__ import annotations
+ 
+ import asyncio
+ 
++from .._errors import WorkflowInvariantError
++
+ 
+ class ReplaySequenceBarrier:
+   """Unified chronological sequence barrier to ensure deterministic replay ordering."""
+@@ -42,11 +44,11 @@ class ReplaySequenceBarrier:
+         await asyncio.wait_for(
+             self.events[key].wait(), timeout=self.timeout_sec
+         )
+-      except asyncio.TimeoutError:
+-        raise RuntimeError(
++      except asyncio.TimeoutError as e:
++        raise WorkflowInvariantError(
+             "Replay divergence detected: Timed out waiting for sequence key"
+             f" '{key}' to be unblocked."
+-        )
++        ) from e
+ 
+   def check_and_advance(self, key: str) -> None:
+     """Advance the sequence if the key matches the current expected execution."""
+diff --git a/src/google/adk/workflow/utils/_transfer_utils.py b/src/google/adk/workflow/utils/_transfer_utils.py
+index fa195d24..98f39e30 100644
+--- a/src/google/adk/workflow/utils/_transfer_utils.py
++++ b/src/google/adk/workflow/utils/_transfer_utils.py
+@@ -18,6 +18,8 @@ from __future__ import annotations
+ 
+ from typing import TYPE_CHECKING
+ 
++from .._errors import WorkflowDataError
++
+ if TYPE_CHECKING:
+   from ...agents.base_agent import BaseAgent
+   from ...agents.context import Context
+@@ -41,11 +43,12 @@ def resolve_and_derive_transfer_context(
+ 
+   Returns:
+     A tuple of (target_agent, next_parent_context) or (None, None) if target not
+-    found. If target is found but cannot be logically routed (unrelated transfer),
++    found. If target is found but cannot be logically routed (unrelated
++    transfer),
+     returns (target_agent, None).
+ 
+   Raises:
+-    ValueError: If target_agent is the same as current_agent, or if
++    WorkflowDataError: If target_agent is the same as current_agent, or if
+       current_agent forbids transferring to the target.
+   """
+   target_agent = root_agent.find_agent(target_name)
+@@ -54,7 +57,7 @@ def resolve_and_derive_transfer_context(
+ 
+   # Case 1: SELF (invalid transfer target)
+   if target_agent.name == current_agent.name:
+-    raise ValueError(f"Agent '{target_name}' cannot transfer to itself.")
++    raise WorkflowDataError(f"Agent '{target_name}' cannot transfer to itself.")
+ 
+   # Case 2: Direct CHILD (nests deeper under the current context)
+   if (
+@@ -70,7 +73,7 @@ def resolve_and_derive_transfer_context(
+       and target_agent.parent_agent.name == current_agent.parent_agent.name
+   ):
+     if getattr(current_agent, "disallow_transfer_to_peers", False):
+-      raise ValueError(
++      raise WorkflowDataError(
+           f"Cannot transfer from '{current_agent.name}' to peer agent"
+           f" '{target_name}': disallow_transfer_to_peers is set."
+       )
+@@ -82,7 +85,7 @@ def resolve_and_derive_transfer_context(
+       and current_agent.parent_agent.name == target_agent.name
+   ):
+     if getattr(current_agent, "disallow_transfer_to_parent", False):
+-      raise ValueError(
++      raise WorkflowDataError(
+           f"Cannot transfer from '{current_agent.name}' to parent agent"
+           f" '{target_name}': disallow_transfer_to_parent is set."
+       )
+diff --git a/src/google/adk/workflow/utils/_workflow_graph_utils.py b/src/google/adk/workflow/utils/_workflow_graph_utils.py
+index 8fd72c89..bc645a0b 100644
+--- a/src/google/adk/workflow/utils/_workflow_graph_utils.py
++++ b/src/google/adk/workflow/utils/_workflow_graph_utils.py
+@@ -23,6 +23,7 @@ from typing import Literal
+ from ...tools.base_tool import BaseTool
+ from .._base_node import BaseNode
+ from .._base_node import START
++from .._errors import WorkflowConfigurationError
+ from .._function_node import FunctionNode
+ from .._graph import NodeLike
+ from .._retry_config import RetryConfig
+@@ -59,18 +60,18 @@ def build_node(
+       wrapped node.
+     timeout: If provided, overrides the timeout property of the wrapped node.
+     auth_config: If provided, passed to FunctionNode for authentication.
+-    parameter_binding: How function parameters are bound. ``'state'``
+-      (default) binds parameters from ``ctx.state``. ``'node_input'``
+-      binds parameters from ``node_input`` dict and infers
+-      ``input_schema`` / ``output_schema`` from the function signature
+-      (used when the node acts as an agent's tool).
++    parameter_binding: How function parameters are bound. ``'state'`` (default)
++      binds parameters from ``ctx.state``. ``'node_input'`` binds parameters
++      from ``node_input`` dict and infers ``input_schema`` / ``output_schema``
++      from the function signature (used when the node acts as an agent's tool).
+ 
+   Returns:
+     A BaseNode instance.
+ 
+   Raises:
+-    ValueError: If node_like is not a valid type (BaseNode, BaseAgent,
+-      BaseTool, callable, or 'START').
++    WorkflowConfigurationError: If node_like is not a valid type (BaseNode,
++      BaseAgent, BaseTool, callable, or 'START'), or if it is a task-mode
++      RemoteA2aAgent with no parent agent.
+   """
+ 
+   if node_like == 'START':
+@@ -107,7 +108,7 @@ def build_node(
+           and node_like.mode == 'task'
+       )
+     if is_remote_a2a_task and getattr(node_like, 'parent_agent', None) is None:
+-      raise ValueError(
++      raise WorkflowConfigurationError(
+           'RemoteA2aAgent in task mode is not supported as a standalone '
+           'workflow node. It is only supported in tool-delegation mode.'
+       )
+@@ -180,7 +181,7 @@ def build_node(
+         parameter_binding=parameter_binding,
+     )
+   else:
+-    raise ValueError(
++    raise WorkflowConfigurationError(
+         f'Invalid node type: {type(node_like)}. Node must be a BaseNode, a'
+         ' BaseAgent, a BaseTool, or a callable.'
+     )
+diff --git a/src/google/adk/workflow/utils/_workflow_hitl_utils.py b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+index 255c4a7f..5d50c3e4 100644
+--- a/src/google/adk/workflow/utils/_workflow_hitl_utils.py
++++ b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+@@ -32,6 +32,7 @@ from ...auth.auth_tool import AuthToolArguments
+ from ...events.event import Event
+ from ...events.request_input import RequestInput
+ from ...utils._schema_utils import schema_to_json_schema
++from .._errors import WorkflowDataError
+ 
+ if TYPE_CHECKING:
+   from ...auth.auth_credential import AuthCredential
+@@ -288,8 +289,8 @@ async def process_auth_resume(
+     interrupt_id: The interrupt ID of the auth request being resumed.
+ 
+   Raises:
+-    ValueError: If the response does not carry back the OAuth state that was
+-      generated for this auth request.
++    WorkflowDataError: If the response does not carry back the OAuth state that
++      was generated for this auth request.
+   """
+   try:
+     exchanged_credential = AuthConfig.model_validate(
+@@ -304,7 +305,7 @@ async def process_auth_resume(
+   if generated_state is not None:
+     oauth2 = exchanged_credential.oauth2 if exchanged_credential else None
+     if not oauth2 or oauth2.state != generated_state:
+-      raise ValueError(
++      raise WorkflowDataError(
+           'The auth response does not carry back the state generated for this'
+           ' auth request. Return the auth config from the credential request'
+           ' with the authorization result filled in.'
+diff --git a/tests/unittests/workflow/test_errors.py b/tests/unittests/workflow/test_errors.py
+index 42144fae..85c27d63 100644
+--- a/tests/unittests/workflow/test_errors.py
++++ b/tests/unittests/workflow/test_errors.py
+@@ -14,7 +14,11 @@
+ 
+ """Tests for the workflow error types."""
+ 
++from google.adk.workflow._errors import GraphValidationError
+ from google.adk.workflow._errors import NodeInterruptedError
++from google.adk.workflow._errors import WorkflowConfigurationError
++from google.adk.workflow._errors import WorkflowDataError
++from google.adk.workflow._errors import WorkflowInvariantError
+ import pytest
+ 
+ 
+@@ -34,3 +38,43 @@ def test_node_interrupted_error_survives_a_broad_except_in_node_code():
+ 
+   with pytest.raises(NodeInterruptedError):
+     node_body_that_swallows_errors()
++
++
++@pytest.mark.parametrize(
++    'error_type',
++    [GraphValidationError, WorkflowConfigurationError, WorkflowDataError],
++)
++def test_caller_facing_errors_stay_value_errors(error_type):
++  """Naming these errors must not stop existing handlers catching them.
++
++  Each replaced a bare ValueError, so anything already catching ValueError
++  around a workflow keeps working.
++  """
++  with pytest.raises(ValueError):
++    raise error_type('boom')
++
++
++def test_invariant_error_is_not_a_value_error():
++  """An engine bug is not the caller's bad input and must not look like it.
++
++  Keeping it off ValueError stops a caller's ``except ValueError`` from
++  quietly absorbing a defect in the workflow engine.
++  """
++  assert issubclass(WorkflowInvariantError, RuntimeError)
++  assert not issubclass(WorkflowInvariantError, ValueError)
++
++
++def test_the_caller_facing_errors_are_distinguishable():
++  """The three caller-facing errors say different things, so keep them apart."""
++  for error_type in (
++      GraphValidationError,
++      WorkflowConfigurationError,
++      WorkflowDataError,
++  ):
++    others = {
++        GraphValidationError,
++        WorkflowConfigurationError,
++        WorkflowDataError,
++    } - {error_type}
++    for other in others:
++      assert not issubclass(error_type, other)
+diff --git a/tests/unittests/workflow/utils/test_graph_validation.py b/tests/unittests/workflow/utils/test_graph_validation.py
+index ecd31edd..ca624523 100644
+--- a/tests/unittests/workflow/utils/test_graph_validation.py
++++ b/tests/unittests/workflow/utils/test_graph_validation.py
+@@ -18,6 +18,7 @@ import logging
+ 
+ from google.adk.workflow import Edge
+ from google.adk.workflow import START
++from google.adk.workflow._errors import GraphValidationError
+ from google.adk.workflow._graph import DEFAULT_ROUTE
+ from google.adk.workflow._graph import Graph
+ from google.adk.workflow.utils._graph_validation import validate_graph
+@@ -388,3 +389,15 @@ def test_chat_agent_wiring_validation_only_runs_on_llm_agent() -> None:
+   validate_graph(
+       graph.nodes, graph.edges
+   )  # Should not raise because node_b is a TestingNode, not LlmAgent
++
++
++def test_validation_failures_are_graph_validation_errors() -> None:
++  """The specific type is catchable, and still catchable as a ValueError."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  graph = Graph(edges=[Edge(from_node=node_a, to_node=node_b)])  # no START
++
++  with pytest.raises(GraphValidationError):
++    validate_graph(graph.nodes, graph.edges)
++  with pytest.raises(ValueError):
++    validate_graph(graph.nodes, graph.edges)

@@ -1,0 +1,823 @@
+diff --git a/frappe/commands/site.py b/frappe/commands/site.py
+index 4b3d2bbae5..324bc83703 100644
+--- a/frappe/commands/site.py
++++ b/frappe/commands/site.py
+@@ -1736,31 +1736,27 @@ def bypass_patch(context: CliCtxObj, patch_name: str, yes: bool):
+ @click.command("sync-desktop-icons")
+ @pass_context
+ def sync_desktop_icons(context: CliCtxObj):
+-	from frappe.model.sync import import_file_by_path
+-	from frappe.modules.utils import get_app_level_directory_path
+-	from frappe.utils import update_progress_bar
++	from frappe.desk.doctype.desktop_icon.desktop_icon import import_desktop_icon_fixtures
++	from frappe.desk.doctype.desktop_settings.desktop_settings import is_desktop_icons_page
+ 
+-	files = []
+-	app_level_folders = ["desktop_icon"]
+ 	for site in context.sites:
+-		print("Sycning icons for " + site)
+ 		frappe.init(site)
+ 		frappe.connect()
+-		for app_name in frappe.get_installed_apps():
+-			for folder_name in app_level_folders:
+-				directory_path = get_app_level_directory_path(folder_name, app_name)
+-				if os.path.exists(directory_path):
+-					icon_files = [
+-						os.path.join(directory_path, filename) for filename in os.listdir(directory_path)
+-					]
+-					for doc_path in icon_files:
+-						files.append(doc_path)
+-		for i, doc_path in enumerate(files):
+-			imported = import_file_by_path(doc_path, force=True, ignore_version=True)
+-			if imported:
+-				frappe.db.commit(chain=True)
+-
+-			update_progress_bar("Updating Desktop Icons", i, len(files))
++		try:
++			# The import carries the desktop-mode guard, so say why nothing happened rather
++			# than reporting a sync that imported nothing.
++			if not is_desktop_icons_page():
++				click.secho(
++					f"{site} is on the Apps desktop and holds no icon rows; "
++					"switch Desktop Settings -> Desktop Page to sync icons.",
++					fg="yellow",
++				)
++				continue
++
++			click.secho(f"Syncing icons for {site}")
++			import_desktop_icon_fixtures(force=True)
++		finally:
++			frappe.destroy()
+ 
+ 
+ commands = [
+diff --git a/frappe/desk/doctype/desktop_icon/desktop_icon.js b/frappe/desk/doctype/desktop_icon/desktop_icon.js
+index 28a2a680c5..81e8e129e9 100644
+--- a/frappe/desk/doctype/desktop_icon/desktop_icon.js
++++ b/frappe/desk/doctype/desktop_icon/desktop_icon.js
+@@ -11,22 +11,8 @@ frappe.ui.form.on("Desktop Icon", {
+ 			};
+ 		});
+ 	},
+-	refresh: function (frm) {
+-		if (frm.doc.link_to && frm.doc.link_type) {
+-			frm.add_custom_button(
+-				__("Workspace Sidebar"),
+-				function () {
+-					frappe.new_doc("Workspace Sidebar", {}, (doc) => {
+-						doc.title = frm.doc.label;
+-						doc.header_icon = frm.doc.icon;
+-						let sidebar_item = frappe.model.add_child(doc, "items");
+-						sidebar_item.label = frm.doc.link_to;
+-						sidebar_item.link_to = frm.doc.link_to;
+-						sidebar_item.link_type = frm.doc.link_type;
+-					});
+-				},
+-				__("Create")
+-			);
+-		}
+-	},
++	// The "Create > Workspace Sidebar" button that used to live here is gone: that doctype is
++	// now an inert archive the sidebar migration reads as its source, so a form minting fresh
++	// rows on it would make the conversion's input a moving target. An icon's `link_to` names
++	// a workspace, and the grid routes it through the module-keyed sidebar payload.
+ });
+diff --git a/frappe/desk/doctype/desktop_icon/desktop_icon.py b/frappe/desk/doctype/desktop_icon/desktop_icon.py
+index c91d7326cb..daf01cf641 100644
+--- a/frappe/desk/doctype/desktop_icon/desktop_icon.py
++++ b/frappe/desk/doctype/desktop_icon/desktop_icon.py
+@@ -11,7 +11,7 @@ from frappe.desk.doctype.desktop_settings.desktop_settings import is_desktop_ico
+ from frappe.model.document import Document
+ from frappe.modules.export_file import strip_default_fields
+ from frappe.modules.import_file import import_file_by_path
+-from frappe.modules.utils import create_directory_on_app_path, get_app_level_directory_path
++from frappe.modules.utils import create_directory_on_app_path, get_app_level_files
+ 
+ 
+ class DesktopIcon(Document):
+@@ -55,6 +55,13 @@ class DesktopIcon(Document):
+ 			delete_desktop_icon_file(self.app, self.label)
+ 
+ 	def check_for_restrict_removal(self):
++		"""Refuse to remove an icon the grid marks as fixed.
++
++		Kept unwired on purpose: `restrict_removal` means what it always meant -- it hides the
++		remove affordance in the grid's edit mode -- and calling this from deletion would make
++		a workspace that deletes fine today start throwing. It stays because it is still the
++		right answer for a caller that is genuinely removing an icon *from the grid*.
++		"""
+ 		if self.restrict_removal:
+ 			frappe.throw(_("Cannot delete Desktop Icon '{0}' as it is restricted").format(self.label))
+ 
+@@ -305,7 +312,7 @@ def create_desktop_icons_from_workspace():
+ 	workspaces = frappe.get_all(
+ 		"Workspace",
+ 		filters={"public": 1, "name": ["!=", "Welcome Workspace"]},
+-		fields=["name", "icon", "app", "module"],
++		fields=["name", "icon", "module"],
+ 	)
+ 
+ 	for w in workspaces:
+@@ -316,9 +323,15 @@ def create_desktop_icons_from_workspace():
+ 		icon.link_to = w.name
+ 		icon.icon = w.icon
+ 		if w.module:
+-			app_name = w.app or frappe.db.get_value("Module Def", w.module, "app_name")
++			# The module is the only rung left: a workspace stopped carrying its own app when
++			# the module became the thing that has one, and asking for the dropped column made
++			# this whole loop raise on the first workspace it reached.
++			app_name = frappe.db.get_value("Module Def", w.module, "app_name")
+ 			if app_name in frappe.get_installed_apps():
+-				icon.app_name = app_name
++				# `app`, which the doctype has a column for -- `app_name` was silently dropped
++				# on save, so every generated row landed appless and invisible to anything
++				# that asks an icon which app it came from.
++				icon.app = app_name
+ 				# App icons are labelled by `app_title`; an app that declares no such hook has
+ 				# none to parent this workspace icon to, and looking one up by a null label
+ 				# would match whatever unlabelled row happens to exist.
+@@ -350,9 +363,16 @@ def create_desktop_icons_from_workspace():
+ 					if not frappe.db.exists(
+ 						"Desktop Icon", [{"label": icon.label, "icon_type": icon.icon_type}]
+ 					):
+-						icon.insert(ignore_if_duplicate=True)
+-				except Exception as e:
+-					frappe.error_log(title="Creation of Desktop Icon Failed", message=e)
++						# `ignore_links`: `link_to` is a Dynamic Link typed off `link_type`, so
++						# it looks for a `Workspace Sidebar` document that no longer exists. The
++						# mis-declaration is knowingly retained under D14 and the column is inert
++						# -- the client routes the workspace through the sidebar payload -- but
++						# validating it would refuse every icon the grid generates.
++						icon.insert(ignore_if_duplicate=True, ignore_links=True)
++				except Exception:
++					# `frappe.error_log` is the request's list of errors, not a function -- calling
++					# it turned one unseedable workspace into a TypeError that aborted the loop
++					frappe.log_error("Creation of Desktop Icon Failed")
+ 
+ 
+ def create_desktop_icons_from_installed_apps():
+@@ -396,6 +416,22 @@ def create_desktop_icons():
+ 	create_desktop_icons_from_workspace()
+ 
+ 
++def import_desktop_icon_fixtures(app: str | None = None, force: bool = False):
++	"""Import the icon rows `app` -- or every installed app -- ships in its `desktop_icon/`.
++
++	Carries the same guard as the generator, which is what makes containment total: an
++	Apps-mode site holds zero icon rows, generated *or* shipped, so the retiring surface
++	cannot contradict the module-first model. Flipping to the grid is what imports them.
++	"""
++	if not is_desktop_icons_page():
++		return
++
++	for app_name in [app] if app else frappe.get_installed_apps():
++		for doc_path in get_app_level_files("desktop_icon", app_name):
++			if import_file_by_path(doc_path, force=force, ignore_version=True):
++				frappe.db.commit(chain=True)  # nosemgrep
++
++
+ def create_user_icons(user, data):
+ 	user_settings = json.loads(data)
+ 	new_icons = user_settings.get("icons_to_create")
+@@ -418,20 +454,19 @@ def create_user_icons(user, data):
+ 
+ @frappe.whitelist()
+ def add_workspace_to_desktop(workspace: str):
+-	sidebar = frappe.new_doc("Workspace Sidebar")
+-	sidebar_item = frappe.new_doc("Workspace Sidebar Item")
+-	sidebar_item.label = workspace
+-	sidebar_item.type = "Link"
+-	sidebar_item.link_to = workspace
+-	sidebar_item.link_type = "Workspace"
+-	sidebar.title = workspace
+-	sidebar.append("items", sidebar_item)
+-	sidebar.save()
++	"""Give `workspace` an icon on the grid.
+ 
++	It used to open a `Workspace Sidebar` to hold the link as well. That doctype is now an
++	inert archive that the sidebar migration reads as its source, so writing fresh rows to it
++	would make the conversion's input a moving target -- and the grid never needed one: the
++	icon resolves its route through the module-keyed sidebar payload.
++	"""
+ 	new_icon = frappe.new_doc("Desktop Icon")
+ 	new_icon.label = workspace
+ 	new_icon.icon_type = "Link"
+ 	new_icon.link_to = workspace
+ 	new_icon.link_type = "Workspace Sidebar"
+-	new_icon.insert()
++	# `ignore_links`: see `create_desktop_icons_from_workspace` -- the sidebar link column is
++	# inert, and validating it would look for a document on the archived doctype.
++	new_icon.insert(ignore_links=True)
+ 	return {"icon": new_icon.as_dict()}
+diff --git a/frappe/desk/doctype/desktop_settings/desktop_settings.py b/frappe/desk/doctype/desktop_settings/desktop_settings.py
+index b5393cd1b8..820119f650 100644
+--- a/frappe/desk/doctype/desktop_settings/desktop_settings.py
++++ b/frappe/desk/doctype/desktop_settings/desktop_settings.py
+@@ -27,18 +27,55 @@ class DesktopSettings(Document):
+ 	# end: auto-generated types
+ 
+ 	def on_update(self):
++		if not self.has_value_changed("desktop_page"):
++			return
++
+ 		# The desktop page is resolved once per boot and bootinfo is cached per user, so
+ 		# switching it has to rebuild every user's boot.
+-		if self.has_value_changed("desktop_page"):
+-			frappe.clear_cache()
++		frappe.clear_cache()
++
++		# Whatever turns the grid on is responsible for there being a grid: both producers
++		# are gated on this setting, so without seeding here a System Manager flipping to it
++		# lands on an empty screen. Enqueued rather than run inline -- seeding walks every
++		# installed app and every public workspace, which is not what a settings save is for.
++		# Flipping the other way deletes nothing, which is what makes the move reversible.
++		if self.desktop_page == DESKTOP_ICONS:
++			frappe.enqueue(seed_desktop_icons, enqueue_after_commit=True)
++
++
++def seed_desktop_icons():
++	"""Fill a freshly switched-on grid: generated rows, then every app's shipped ones.
++
++	Both producers are idempotent -- they skip an icon that already exists -- so repeated
++	flips accumulate nothing.
++	"""
++	from frappe.desk.doctype.desktop_icon.desktop_icon import (
++		create_desktop_icons,
++		import_desktop_icon_fixtures,
++	)
++
++	create_desktop_icons()
++	import_desktop_icon_fixtures()
++
++	# Anyone who booted between the save and this job cached an empty grid, and the rows
++	# themselves bust nothing useful -- a generated icon is not `standard`, so its own
++	# `on_update` only clears the cache of the user the job runs as.
++	frappe.clear_cache()
+ 
+ 
+ def get_desktop_page() -> str:
+ 	"""Which page /app/desktop renders. Defaults to `Apps` when unset (fresh install)."""
+-	# This runs on every boot, and `get_single_value` throws on a field the doctype doesn't
+-	# know about -- so on a site that has pulled the code but not migrated yet, reading this
+-	# blind would take down session boot rather than just falling back to the default page.
+-	if not frappe.get_meta(DesktopSettings._DOCTYPE_NAME).has_field("desktop_page"):
++	# Asked on every boot, and by the fixture-import guard during an install's own doctype
++	# sync -- so neither the doctype nor the field can be assumed to exist. Reading either
++	# blind would take down the install, or session boot on a site that has pulled the code
++	# but not migrated yet, rather than just falling back to the default page.
++	try:
++		has_field = frappe.get_meta(DesktopSettings._DOCTYPE_NAME).has_field("desktop_page")
++	except frappe.DoesNotExistError:
++		frappe.clear_last_message()
++		return APPS
++
++	if not has_field:
+ 		return APPS
+ 
+ 	page = frappe.db.get_single_value(DesktopSettings._DOCTYPE_NAME, "desktop_page")
+diff --git a/frappe/desk/doctype/workspace/workspace.py b/frappe/desk/doctype/workspace/workspace.py
+index 918a0f38be..97a98b79ae 100644
+--- a/frappe/desk/doctype/workspace/workspace.py
++++ b/frappe/desk/doctype/workspace/workspace.py
+@@ -8,6 +8,7 @@ import frappe
+ from frappe import _
+ from frappe.desk.desk_views import DeskViews
+ from frappe.desk.desktop import get_workspaces, save_new_widget
++from frappe.desk.doctype.desktop_settings.desktop_settings import is_desktop_icons_page
+ from frappe.desk.utils import validate_route_conflict
+ from frappe.model.document import Document
+ from frappe.model.rename_doc import rename_doc
+@@ -225,8 +226,24 @@ class Workspace(Document, DeskViews):
+ 		if self.public and not is_workspace_manager():
+ 			frappe.throw(_("You need to be Workspace Manager to delete a public workspace."))
+ 
++		self.delete_desktop_icon()
++
+ 	def delete_desktop_icon(self):
+-		frappe.delete_doc_if_exists("Desktop Icon", self.title)
++		"""Take the workspace's icon off the grid with it.
++
++		Gated on the desktop page by construction rather than left to run in both modes: an
++		Apps-mode site holds no icon rows at all, so this used to be harmless only by
++		consequence -- the one place containment did not hold by design.
++
++		Matched on the workspace's name, which is what both writers label the icon with
++		(autoname is `field:label`). Matching on the title would let a private page take a
++		public one's icon down with it, since a private page's name carries an owner suffix
++		its title does not.
++		"""
++		if not is_desktop_icons_page():
++			return
++
++		frappe.delete_doc_if_exists("Desktop Icon", self.name)
+ 
+ 	def after_delete(self):
+ 		if disable_saving_as_public():
+diff --git a/frappe/model/sync.py b/frappe/model/sync.py
+index 62295d6eb9..2209bf38f4 100644
+--- a/frappe/model/sync.py
++++ b/frappe/model/sync.py
+@@ -10,9 +10,10 @@ import os
+ import re
+ 
+ import frappe
++from frappe.desk.doctype.desktop_icon.desktop_icon import import_desktop_icon_fixtures
+ from frappe.modules.import_file import import_file_by_path
+ from frappe.modules.patch_handler import _patch_mode
+-from frappe.modules.utils import get_app_level_directory_path
++from frappe.modules.utils import get_app_level_files
+ from frappe.utils import update_progress_bar
+ 
+ IMPORTABLE_DOCTYPES = [
+@@ -120,13 +121,9 @@ def sync_for(app_name, force=0, reset_permissions=False):
+ 		folder = os.path.dirname(frappe.get_module(app_name + "." + module_name).__file__)
+ 		files = get_doc_files(files=files, start_path=folder)
+ 
+-	app_level_folders = ["desktop_icon", "workspace_sidebar"]
++	app_level_folders = ["workspace_sidebar"]
+ 	for folder_name in app_level_folders:
+-		directory_path = get_app_level_directory_path(folder_name, app_name)
+-		if os.path.exists(directory_path):
+-			icon_files = [os.path.join(directory_path, filename) for filename in os.listdir(directory_path)]
+-			for doc_path in icon_files:
+-				files.append(doc_path)
++		files.extend(get_app_level_files(folder_name, app_name))
+ 
+ 	l = len(files)
+ 	if l:
+@@ -144,6 +141,11 @@ def sync_for(app_name, force=0, reset_permissions=False):
+ 		# print each progress bar on new line
+ 		print()
+ 
++	# The icon grid's fixtures go through their own entry point because they carry the
++	# desktop-mode guard: an Apps-mode site holds zero icon rows, shipped or generated, and
++	# flipping to the grid is what imports them.
++	import_desktop_icon_fixtures(app_name, force=force)
++
+ 
+ def get_doc_files(files, start_path):
+ 	"""walk and sync all doctypes and pages"""
+diff --git a/frappe/modules/utils.py b/frappe/modules/utils.py
+index 617bb80558..b842f82a05 100644
+--- a/frappe/modules/utils.py
++++ b/frappe/modules/utils.py
+@@ -443,6 +443,15 @@ def get_app_level_directory_path(folder_name, app_name):
+ 	return path
+ 
+ 
++def get_app_level_files(folder_name, app_name):
++	"""The document files `app_name` ships in its app-level `folder_name`, if any."""
++	path = get_app_level_directory_path(folder_name, app_name)
++	if not os.path.exists(path):
++		return []
++
++	return [os.path.join(path, filename) for filename in os.listdir(path)]
++
++
+ def delete_app_level_folder(folder_name, app_name):
+ 	path = get_app_level_directory_path(folder_name, app_name)
+ 	shutil.rmtree(path, ignore_errors=True)
+diff --git a/frappe/tests/test_icon_grid_containment.py b/frappe/tests/test_icon_grid_containment.py
+new file mode 100644
+index 0000000000..3fe494c591
+--- /dev/null
++++ b/frappe/tests/test_icon_grid_containment.py
+@@ -0,0 +1,438 @@
++# Copyright (c) 2026, Frappe Technologies and Contributors
++# License: MIT. See LICENSE
++
++"""D14 -- the icon grid is contained behind its flag.
++
++The grid works exactly as it does today for the customers who have it, and stops existing at
++all for the customers who don't. Containment is what makes coexistence safe: an Apps-mode site
++holds **zero** icon rows, generated or shipped, so the retiring surface cannot contradict the
++module-first model -- it simply isn't there.
++
++Whatever turns the grid on is responsible for there being a grid, so flipping *to* it seeds
++one; flipping to Apps deletes nothing, which is what makes the move honestly reversible.
++"""
++
++import json
++import os
++from contextlib import contextmanager
++from unittest.mock import patch
++
++import frappe
++from frappe.desk.doctype.desktop_icon.desktop_icon import (
++	add_workspace_to_desktop,
++	clear_desktop_icons_cache,
++	get_desktop_icons,
++	import_desktop_icon_fixtures,
++)
++from frappe.desk.doctype.desktop_layout.desktop_layout import save_layout
++from frappe.desk.doctype.desktop_settings.desktop_settings import (
++	APPS,
++	DESKTOP_ICONS,
++	seed_desktop_icons,
++)
++from frappe.tests import IntegrationTestCase
++from frappe.utils.install import create_desktop_icons_for_app
++
++SHIPPED = "Test Shipped Grid Icon"
++MODULE = "Core"
++USER = "test-icon-grid@example.com"
++
++
++@contextmanager
++def desktop_page(page: str):
++	"""The site on `page` with an empty grid, and everything put back afterwards.
++
++	A savepoint rather than the class rollback, because these rows are the site's own: on a
++	development site the grid is real, and a test that leaves it emptied -- or seeded with
++	every workspace it holds -- has broken something the person running it uses. The seeding
++	commits its own work, which would release the savepoint, so `commit` is stubbed for the
++	duration and the rollback stays reachable.
++	"""
++	frappe.db.savepoint("icon_grid_containment")
++	try:
++		with patch.object(frappe.local.db, "commit"):
++			frappe.db.delete("Desktop Icon")
++			frappe.db.set_single_value("Desktop Settings", "desktop_page", page)
++			# Flipping goes through the document, so every other field on the single has to
++			# validate too -- and a development site can be carrying an `icon_style` from a
++			# branch whose options no longer exist. Not this ticket's subject; normalised so
++			# it cannot decide whether these tests run.
++			frappe.db.set_single_value("Desktop Settings", "icon_style", "Subtle")
++			frappe.clear_cache()
++			clear_desktop_icons_cache()
++			yield
++	finally:
++		frappe.db.rollback(save_point="icon_grid_containment")
++		frappe.clear_cache()
++		clear_desktop_icons_cache()
++
++
++@contextmanager
++def shipped_icon_fixture(app: str = "frappe"):
++	"""An app shipping one icon fixture, for the length of the test.
++
++	Written to disk rather than mocked because the import reads the app's folder, and the
++	whole question here is whether that folder is looked at at all.
++	"""
++	from frappe.modules.utils import get_app_level_directory_path
++
++	folder = get_app_level_directory_path("desktop_icon", app)
++	created_folder = not os.path.exists(folder)
++	if created_folder:
++		os.makedirs(folder)
++
++	path = os.path.join(folder, "test_shipped_grid_icon.json")
++	with open(path, "w") as fixture:
++		fixture.write(
++			json.dumps(
++				{
++					"app": app,
++					"doctype": "Desktop Icon",
++					"icon_type": "Folder",
++					"label": SHIPPED,
++					"link": "https://frappe.io",
++					"link_type": "External",
++					"modified": "2026-01-01 00:00:00.000000",
++					"name": SHIPPED,
++					"standard": 1,
++				}
++			)
++		)
++	try:
++		yield
++	finally:
++		os.remove(path)
++		if created_folder:
++			os.rmdir(folder)
++
++
++@contextmanager
++def enqueued_work_runs_now():
++	"""Run what the settings save hands to the queue, here, so its effect is observable."""
++
++	def run(method, **kwargs):
++		frappe.call(method)
++
++	with patch("frappe.enqueue", side_effect=run) as enqueue:
++		yield enqueue
++
++
++class IconGridTestCase(IntegrationTestCase):
++	def setUp(self):
++		super().setUp()
++		frappe.set_user("Administrator")
++
++	def flip(self, page: str):
++		"""Change the desktop page the way a System Manager does -- through the document."""
++		settings = frappe.get_doc("Desktop Settings")
++		settings.desktop_page = page
++		settings.save()
++		frappe.clear_cache()
++		clear_desktop_icons_cache()
++
++	def make_icon(self, label: str, **kwargs):
++		icon = frappe.get_doc(
++			{
++				"doctype": "Desktop Icon",
++				"label": label,
++				"icon_type": "Folder",
++				"link_type": "External",
++				**kwargs,
++			}
++		).insert()
++		return icon
++
++	def make_public_workspace(self, title: str):
++		return frappe.get_doc(
++			{
++				"doctype": "Workspace",
++				"title": title,
++				"label": title,
++				"module": MODULE,
++				"public": 1,
++				"content": "[]",
++			}
++		).insert(ignore_permissions=True)
++
++	def visible_icons(self, module_sidebars: dict | None = None) -> set[str]:
++		"""The labels the desktop payload carries for the current user."""
++		clear_desktop_icons_cache()
++		bootinfo = frappe._dict(module_sidebars=module_sidebars or {})
++		return {icon.label for icon in get_desktop_icons(bootinfo=bootinfo)}
++
++
++class TestAnAppsModeSiteHoldsNoIconRows(IconGridTestCase):
++	"""Containment: the producers are gated, not the readers."""
++
++	def test_an_app_install_seeds_nothing(self):
++		with desktop_page(APPS):
++			create_desktop_icons_for_app("frappe")
++
++			self.assertEqual(frappe.db.count("Desktop Icon"), 0)
++
++	def test_a_fixture_import_lands_nothing(self):
++		"""The guard the generator already carried, now on the shipped rows too -- otherwise
++		containment holds for what the site generates and not for what its apps ship."""
++		with desktop_page(APPS), shipped_icon_fixture():
++			import_desktop_icon_fixtures("frappe")
++
++			self.assertEqual(frappe.db.count("Desktop Icon"), 0)
++
++
++class TestAGridModeSiteStillGetsItsIcons(IconGridTestCase):
++	"""The other half: nothing about containment may reach a customer who has the grid."""
++
++	def test_an_app_install_seeds_the_apps_and_the_workspaces_icons(self):
++		with desktop_page(DESKTOP_ICONS):
++			workspace = self.make_public_workspace("Test Grid Workspace")
++
++			create_desktop_icons_for_app("frappe")
++
++			self.assertTrue(frappe.db.exists("Desktop Icon", workspace.name))
++			self.assertTrue(
++				frappe.db.exists("Desktop Icon", {"icon_type": "App", "app": "frappe"}),
++				"the installed app itself has no icon",
++			)
++
++	def test_a_fixture_import_lands_the_shipped_rows(self):
++		with desktop_page(DESKTOP_ICONS), shipped_icon_fixture():
++			import_desktop_icon_fixtures("frappe")
++
++			self.assertTrue(frappe.db.exists("Desktop Icon", SHIPPED))
++
++	def test_a_generated_workspace_icon_records_the_app_it_came_from(self):
++		"""Without it the row is invisible to the reaper, and to anything else that asks an
++		icon which app it belongs to -- the generator was setting a field the doctype has no
++		column for, so every generated row landed appless."""
++		with desktop_page(DESKTOP_ICONS):
++			workspace = self.make_public_workspace("Test Attributed Workspace")
++
++			create_desktop_icons_for_app("frappe")
++
++			self.assertEqual(frappe.db.get_value("Desktop Icon", workspace.name, "app"), "frappe")
++
++
++class TestTheFlagIsWhatSeedsTheGrid(IconGridTestCase):
++	"""Whatever turns the grid on is responsible for there being a grid."""
++
++	def test_flipping_to_the_grid_seeds_it(self):
++		"""Gating the producers without this reproduces the empty-grid defect on a path any
++		System Manager can reach."""
++		with desktop_page(APPS), shipped_icon_fixture():
++			self.assertEqual(frappe.db.count("Desktop Icon"), 0, "sanity: nothing to start with")
++
++			with enqueued_work_runs_now():
++				self.flip(DESKTOP_ICONS)
++
++			self.assertTrue(frappe.db.count("Desktop Icon") > 0, "the site landed on an empty grid")
++			self.assertTrue(frappe.db.exists("Desktop Icon", SHIPPED), "shipped rows did not arrive")
++
++	def test_the_seeding_does_not_block_the_settings_save(self):
++		with desktop_page(APPS):
++			with patch("frappe.enqueue") as enqueue:
++				self.flip(DESKTOP_ICONS)
++
++			self.assertTrue(enqueue.called, "the flip seeds nothing")
++			self.assertEqual(frappe.db.count("Desktop Icon"), 0, "the save waited on the seeding")
++
++	def test_seeding_busts_the_empty_grid_anyone_cached_while_it_was_queued(self):
++		"""The save clears every cache, but the job runs after it -- so a user who boots in
++		between caches an empty grid and keeps it. The rows cannot bust it themselves: a
++		generated icon is not `standard`, so its own `on_update` reaches only the job's user.
++		"""
++		with desktop_page(DESKTOP_ICONS), shipped_icon_fixture():
++			frappe.cache.hset("desktop_icons", USER, [])
++
++			seed_desktop_icons()
++
++			self.assertIsNone(frappe.cache.hget("desktop_icons", USER))
++
++	def test_flipping_to_apps_deletes_nothing(self):
++		"""What makes the nudge honestly reversible: the rows and the arrangement survive."""
++		with desktop_page(DESKTOP_ICONS):
++			icon = self.make_icon("Test Surviving Icon", idx=7)
++			layout = frappe.get_doc(
++				{"doctype": "Desktop Layout", "user": "Administrator", "layout": '["Test Surviving Icon"]'}
++			).insert()
++
++			with enqueued_work_runs_now():
++				self.flip(APPS)
++
++			self.assertEqual(frappe.db.get_value("Desktop Icon", icon.name, "idx"), 7)
++			self.assertEqual(frappe.db.get_value("Desktop Layout", layout.name, "layout"), layout.layout)
++
++	def test_flipping_back_leaves_the_arrangement_exactly_as_it_was(self):
++		with desktop_page(DESKTOP_ICONS):
++			icon = self.make_icon("Test Round Trip Icon", idx=3)
++
++			with enqueued_work_runs_now():
++				self.flip(APPS)
++				self.flip(DESKTOP_ICONS)
++
++			self.assertEqual(frappe.db.get_value("Desktop Icon", icon.name, "idx"), 3)
++
++	def test_repeated_flips_accumulate_no_duplicate_rows(self):
++		"""Both producers are idempotent, so seeding a grid that already exists is a no-op."""
++		with desktop_page(APPS), shipped_icon_fixture():
++			with enqueued_work_runs_now():
++				self.flip(DESKTOP_ICONS)
++				seeded = frappe.db.count("Desktop Icon")
++
++				self.flip(APPS)
++				self.flip(DESKTOP_ICONS)
++
++			self.assertEqual(frappe.db.count("Desktop Icon"), seeded)
++
++
++class TestTheGridWorksExactlyAsItDoesToday(IconGridTestCase):
++	"""Rows stay authored, not derived: they own existence and presentation, and the module
++	model owns visibility and routing. The two gates compose with AND and are never
++	reconciled."""
++
++	@classmethod
++	def setUpClass(cls):
++		super().setUpClass()
++		if not frappe.db.exists("User", USER):
++			frappe.get_doc(
++				{
++					"doctype": "User",
++					"email": USER,
++					"first_name": "Icon Grid",
++					"send_welcome_email": 0,
++					"roles": [{"role": "System Manager"}],
++				}
++			).insert()
++
++	def tearDown(self):
++		frappe.set_user("Administrator")
++		super().tearDown()
++
++	def test_a_folder_and_the_icons_inside_it_reach_the_desktop(self):
++		"""Fully-derived was rejected because it destroys exactly this: a folder has no
++		module to be derived from."""
++		with desktop_page(DESKTOP_ICONS):
++			self.make_icon("Test Icon Folder", icon_type="Folder")
++			self.make_icon("Test Foldered Icon", icon_type="Folder", parent_icon="Test Icon Folder")
++
++			visible = self.visible_icons()
++
++			self.assertIn("Test Icon Folder", visible)
++			self.assertIn("Test Foldered Icon", visible)
++
++	def test_an_external_url_icon_reaches_the_desktop(self):
++		"""It resolves to a URL, not to a sidebar, so nothing about the module model gets to
++		decide whether it belongs there."""
++		with desktop_page(DESKTOP_ICONS):
++			self.make_icon("Test External Icon", link="https://frappe.io")
++
++			self.assertIn("Test External Icon", self.visible_icons())
++
++	def test_icon_roles_narrow_what_a_user_sees(self):
++		with desktop_page(DESKTOP_ICONS):
++			self.make_icon("Test Open Icon")
++			self.make_icon("Test Restricted Icon", roles=[{"role": "Prepared Report User"}])
++
++			frappe.set_user(USER)
++			visible = self.visible_icons()
++
++			self.assertIn("Test Open Icon", visible)
++			self.assertNotIn("Test Restricted Icon", visible)
++
++	def test_a_folder_with_no_module_is_still_hidden_by_its_roles(self):
++		"""What the icon gate earns its place expressing: the module model cannot hide a
++		folder, because a folder has no module."""
++		with desktop_page(DESKTOP_ICONS):
++			self.make_icon(
++				"Test Restricted Folder", icon_type="Folder", roles=[{"role": "Prepared Report User"}]
++			)
++
++			frappe.set_user(USER)
++
++			self.assertNotIn("Test Restricted Folder", self.visible_icons())
++
++	def test_a_restricted_icon_can_still_be_deleted(self):
++		"""`restrict_removal` means what it always meant -- it hides the remove affordance in
++		the grid's edit mode. `check_for_restrict_removal` stays available for a caller that
++		is genuinely removing an icon from the grid, but wiring it into document deletion
++		would make a workspace that deletes fine today start throwing."""
++		with desktop_page(DESKTOP_ICONS):
++			icon = self.make_icon("Test Restricted Removal Icon", restrict_removal=1)
++
++			frappe.delete_doc("Desktop Icon", icon.name)
++
++			self.assertFalse(frappe.db.exists("Desktop Icon", icon.name))
++
++
++class TestTheWorkspaceIconDeletePathIsGated(IconGridTestCase):
++	"""By construction, rather than by the table happening to be empty in Apps mode."""
++
++	def test_deleting_a_workspace_in_grid_mode_takes_its_icon(self):
++		with desktop_page(DESKTOP_ICONS):
++			workspace = self.make_public_workspace("Test Grid Deleted Page")
++			self.make_icon(workspace.name, icon_type="Link", link_type="Workspace Sidebar")
++
++			frappe.delete_doc("Workspace", workspace.name, force=True)
++
++			self.assertFalse(frappe.db.exists("Desktop Icon", workspace.name))
++
++	def test_a_private_page_does_not_take_a_public_ones_icon(self):
++		"""The grid labels an icon with the workspace's name, and a private page's name
++		carries an owner suffix its title does not -- so matching on the title takes down a
++		public page's icon whenever someone deletes a private page they titled the same."""
++		with desktop_page(DESKTOP_ICONS):
++			public = self.make_public_workspace("Test Shared Title Page")
++			self.make_icon(public.name, icon_type="Link", link_type="Workspace Sidebar")
++
++			private = frappe.get_doc(
++				{
++					"doctype": "Workspace",
++					"title": public.title,
++					"label": f"{public.title}-{USER}",
++					"module": MODULE,
++					"public": 0,
++					"for_user": USER,
++					"content": "[]",
++				}
++			).insert(ignore_permissions=True)
++			frappe.delete_doc("Workspace", private.name, force=True)
++
++			self.assertTrue(frappe.db.exists("Desktop Icon", public.name))
++
++	def test_deleting_a_workspace_in_apps_mode_touches_no_icon_row(self):
++		"""An Apps-mode site holds no icon rows, so this never had anything to delete -- but
++		it ran anyway, which is containment holding by consequence instead of by design."""
++		with desktop_page(APPS):
++			workspace = self.make_public_workspace("Test Apps Deleted Page")
++			self.make_icon(workspace.name, icon_type="Link", link_type="Workspace Sidebar")
++
++			frappe.delete_doc("Workspace", workspace.name, force=True)
++
++			self.assertTrue(frappe.db.exists("Desktop Icon", workspace.name))
++
++
++class TestNothingWritesToTheArchivedSidebarDoctype(IconGridTestCase):
++	"""The v16 sidebar doctype retires as an inert archive, and the migration converts it --
++	so a surface still creating rows on it would make that conversion's input a moving
++	target."""
++
++	def test_adding_a_workspace_to_the_desktop_creates_no_archive_row(self):
++		with desktop_page(DESKTOP_ICONS):
++			workspace = self.make_public_workspace("Test Undocumented Page")
++
++			add_workspace_to_desktop(workspace.name)
++
++			self.assertTrue(frappe.db.exists("Desktop Icon", workspace.name))
++			self.assertFalse(frappe.db.exists("Workspace Sidebar", workspace.name))
++
++	def test_the_grids_own_save_path_creates_no_archive_row(self):
++		"""The desktop write path a user actually reaches: dropping a new workspace onto the
++		grid and saving the layout."""
++		with desktop_page(DESKTOP_ICONS):
++			title = "Test Layout Page"
++			new_icons = json.dumps([{"workspace": {"label": title, "public": 1, "module": MODULE}}])
++
++			save_layout(user="Administrator", layout="[]", new_icons=new_icons)
++
++			self.addCleanup(frappe.delete_doc, "Workspace", title, force=True, ignore_missing=True)
++			self.assertTrue(frappe.db.exists("Desktop Icon", title))
++			self.assertFalse(frappe.db.exists("Workspace Sidebar", title))

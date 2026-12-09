@@ -1,0 +1,356 @@
+diff --git a/frappe/studio/build.py b/frappe/studio/build.py
+index 74f1ac1f11..a3d571c61d 100644
+--- a/frappe/studio/build.py
++++ b/frappe/studio/build.py
+@@ -12,6 +12,7 @@ from frappe.build import get_node_env
+ from frappe.utils import get_files_path
+ 
+ from studio.constants import DEFAULT_COMPONENTS, NON_VUE_COMPONENTS
++from studio.utils import walk_blocks
+ 
+ ANSI_ESCAPE_REGEX = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+ 
+@@ -195,23 +196,14 @@ class StudioAppBuilder:
+ 		for match in matches:
+ 			self.components.add(match)
+ 
+-	def _add_block_components(self, block: dict) -> None:
+-		if block.get("isStudioComponent"):
+-			self._add_studio_components(block)
+-		elif block.get("isCustomVueComponent"):
+-			self._add_custom_vue_component(block.get("componentName"))
+-		elif block.get("componentName") not in NON_VUE_COMPONENTS:
+-			self.components.add(block.get("componentName"))
+-		for child in block.get("children", []):
+-			self._add_block_components(child)
+-
+-		if slots := block.get("componentSlots"):
+-			for slot in slots.values():
+-				content = slot.get("slotContent")
+-				if not isinstance(content, list):
+-					continue
+-				for slot_child in content:
+-					self._add_block_components(slot_child)
++	def _add_block_components(self, blocks) -> None:
++		for block in walk_blocks(blocks):
++			if block.get("isStudioComponent"):
++				self._add_studio_components(block)
++			elif block.get("isCustomVueComponent"):
++				self._add_custom_vue_component(block.get("componentName"))
++			elif block.get("componentName") not in NON_VUE_COMPONENTS:
++				self.components.add(block.get("componentName"))
+ 
+ 	def _add_studio_components(self, block: dict):
+ 		if self.is_standard:
+diff --git a/frappe/studio/doctype/studio_component/studio_component.py b/frappe/studio/doctype/studio_component/studio_component.py
+index 6fdcc1b2de..e4fd4abd1c 100644
+--- a/frappe/studio/doctype/studio_component/studio_component.py
++++ b/frappe/studio/doctype/studio_component/studio_component.py
+@@ -9,6 +9,7 @@ from frappe.model.naming import append_number_if_name_exists
+ 
+ from studio.export import delete_file, parse_json
+ from studio.realtime import publish_doc_change
++from studio.utils import walk_blocks
+ 
+ 
+ class StudioComponent(Document):
+@@ -58,63 +59,64 @@ class StudioComponent(Document):
+ COMPONENT_INPUT_FIELDS = ("input_name", "type", "description", "options", "required", "default")
+ 
+ 
+-def get_component_data(component) -> dict:
+-	return {
+-		"name": component.name,
+-		"component_name": component.component_name,
+-		"component_id": component.component_id,
+-		"block": component.block,
+-		"is_disabled": component.is_disabled,
+-		"inputs": [
+-			{"name": row.name, **{field: row.get(field) for field in COMPONENT_INPUT_FIELDS}}
+-			for row in component.inputs
+-		],
+-	}
+-
+-
+ def get_components_for_blocks(blocks) -> list[dict]:
+ 	"""Definitions of every component a blocks tree renders, including components
+ 	nested inside other components' blocks, so the renderer gets the whole page in
+ 	one payload (see get_page). This is the only way component definitions reach
+ 	users without Studio roles — visibility follows page visibility; the editor
+-	reads components through the standard document API under DocType permissions."""
+-	pending = extract_component_names(blocks)
+-	seen = set()
++	reads components through the standard document API under DocType permissions.
++
++	Fetched in bulk, one round per nesting level, so queries scale with component
++	depth rather than component count."""
+ 	components = []
+-	while pending:
+-		name = pending.pop()
+-		if name in seen:
+-			continue
+-		seen.add(name)
+-		if not frappe.db.exists("Studio Component", name):
+-			continue  # dangling reference; the renderer shows its missing-component fallback
+-		component = frappe.get_cached_doc("Studio Component", name)
+-		components.append(get_component_data(component))
+-		pending |= extract_component_names(component.block)
++	requested = set()
++	to_fetch = extract_component_names(blocks)
++	while to_fetch:
++		# dangling references drop out of the fetch; the renderer shows its
++		# missing-component fallback for them
++		components += fetch_component_batch(to_fetch)
++		requested |= to_fetch
++		to_fetch = nested_component_names(components) - requested
+ 	return components
+ 
+ 
+-def extract_component_names(blocks) -> set[str]:
+-	"""Docnames of Studio Components referenced anywhere in a blocks tree (children + slots)."""
+-	components = set()
+-
+-	def walk(block):
+-		if not isinstance(block, dict):
+-			return
+-		if block.get("isStudioComponent") and block.get("componentName"):
+-			components.add(block.get("componentName"))
+-		for child in block.get("children") or []:
+-			walk(child)
+-		for slot in (block.get("componentSlots") or {}).values():
+-			content = slot.get("slotContent")
+-			if isinstance(content, list):
+-				for slot_child in content:
+-					walk(slot_child)
+-
+-	if isinstance(blocks, str):
+-		blocks = frappe.parse_json(blocks or "[]")
+-	if isinstance(blocks, dict):
+-		blocks = [blocks]
+-	for block in blocks or []:
+-		walk(block)
++def nested_component_names(components) -> set[str]:
++	"""Component names referenced inside the given components' own blocks."""
++	names = set()
++	for component in components:
++		names |= extract_component_names(component["block"])
++	return names
++
++
++def fetch_component_batch(names: set[str]) -> list[dict]:
++	"""One query for the component docs, one for all their input rows."""
++	components = frappe.get_all(
++		"Studio Component",
++		filters={"name": ["in", names]},
++		fields=["name", "component_name", "component_id", "block", "is_disabled"],
++	)
++	if not components:
++		return []
++
++	inputs_by_component = {}
++	input_rows = frappe.get_all(
++		"Studio Component Input",
++		filters={"parenttype": "Studio Component", "parent": ["in", [c.name for c in components]]},
++		fields=["name", "parent", *COMPONENT_INPUT_FIELDS],
++		order_by="idx asc",
++	)
++	for row in input_rows:
++		inputs_by_component.setdefault(row.pop("parent"), []).append(row)
++
++	for component in components:
++		component["inputs"] = inputs_by_component.get(component.name, [])
+ 	return components
++
++
++def extract_component_names(blocks) -> set[str]:
++	"""Docnames of Studio Components referenced anywhere in a blocks tree."""
++	return {
++		block["componentName"]
++		for block in walk_blocks(blocks)
++		if block.get("isStudioComponent") and block.get("componentName")
++	}
+diff --git a/frappe/studio/doctype/studio_page/test_studio_page.py b/frappe/studio/doctype/studio_page/test_studio_page.py
+index e4a1545342..f2f015c178 100644
+--- a/frappe/studio/doctype/studio_page/test_studio_page.py
++++ b/frappe/studio/doctype/studio_page/test_studio_page.py
+@@ -1,9 +1,144 @@
+ # Copyright (c) 2024, Frappe Technologies Pvt Ltd and Contributors
+ # See license.txt
+ 
+-# import frappe
+-from frappe.tests.utils import FrappeTestCase
++import frappe
++from frappe.tests import IntegrationTestCase
+ 
++from studio.studio.doctype.studio_app.studio_app import StudioAppRenderer
++from studio.studio.doctype.studio_app.test_studio_app import make_studio_app, make_studio_page
++from studio.studio.doctype.studio_page.studio_page import get_page
+ 
+-class TestStudioPage(FrappeTestCase):
+-	pass
++
++def make_component(component_name: str, block: dict | None = None, inputs: list[dict] | None = None):
++	component = frappe.new_doc("Studio Component")
++	component.component_name = component_name
++	component.block = frappe.as_json(block or {"componentName": "div", "children": []}, indent=None)
++	for input_row in inputs or []:
++		component.append("inputs", input_row)
++	component.insert()
++	return component
++
++
++def component_ref(component) -> dict:
++	return {"componentName": component.name, "isStudioComponent": True, "children": []}
++
++
++class TestGuestRendering(IntegrationTestCase):
++	"""Guests only ever see pages that are published AND allow_guest; everything
++	else must be indistinguishable from a nonexistent page. Component definitions
++	ship with the page that uses them (see get_page), so component visibility
++	follows page visibility."""
++
++	@classmethod
++	def setUpClass(cls):
++		super().setUpClass()
++		cls.delete_leftover_fixtures()
++		cls.app = make_studio_app(app_title="Guest Test App", app_name="guest-test-app")
++		# a component nested inside another, and one used only on a private page
++		cls.nested_card = make_component("Nested Card")
++		cls.hero = make_component(
++			"Hero Section",
++			block={"componentName": "div", "children": [component_ref(cls.nested_card)]},
++			inputs=[{"input_name": "title", "type": "String"}],
++		)
++		cls.secret_widget = make_component("Secret Widget")
++		cls.public_page = make_studio_page(
++			cls.app.name,
++			page_title="Public Page",
++			route="/public",
++			allow_guest=1,
++			blocks=frappe.as_json([{"componentName": "div", "children": [component_ref(cls.hero)]}]),
++		)
++		cls.private_page = make_studio_page(
++			cls.app.name,
++			page_title="Private Page",
++			route="/private",
++			blocks=frappe.as_json([component_ref(cls.secret_widget)]),
++		)
++		make_studio_page(cls.app.name, page_title="Draft Page", route="/draft", published=0, allow_guest=1)
++		# an app with published pages but nothing guest-accessible
++		cls.members_app = make_studio_app(app_title="Members App", app_name="members-app")
++		make_studio_page(cls.members_app.name, page_title="Members Home", route="/home")
++
++	@classmethod
++	def delete_leftover_fixtures(cls):
++		"""Fixtures can outlive a run (get_context commits mid-test), so recreate them cleanly."""
++		for app_name in ("guest-test-app", "members-app"):
++			if frappe.db.exists("Studio App", app_name):
++				frappe.delete_doc("Studio App", app_name, force=True)
++		component_names = ["Hero Section", "Nested Card", "Secret Widget"]
++		for name in frappe.get_all(
++			"Studio Component", filters={"component_name": ["in", component_names]}, pluck="name"
++		):
++			frappe.delete_doc("Studio Component", name, force=True)
++
++	def as_guest(self):
++		frappe.set_user("Guest")
++		self.addCleanup(frappe.set_user, "Administrator")
++
++	def test_guest_gets_public_page(self):
++		self.as_guest()
++		page = get_page(self.app.name, "/public")
++		self.assertEqual(page["name"], self.public_page.name)
++
++	def test_guest_gets_404_for_anything_not_public(self):
++		self.as_guest()
++		for route in ("/private", "/draft", "/nonexistent"):
++			with self.assertRaises(frappe.DoesNotExistError):
++				get_page(self.app.name, route)
++
++	def test_guest_preview_404s_even_for_public_pages(self):
++		self.as_guest()
++		with self.assertRaises(frappe.DoesNotExistError):
++			get_page(self.app.name, "/public", preview=True)
++
++	def test_logged_in_user_gets_private_page(self):
++		page = get_page(self.app.name, "/private")
++		self.assertEqual(page["name"], self.private_page.name)
++
++	def test_renderer_serves_guests_only_apps_with_public_pages(self):
++		self.as_guest()
++		renderer = StudioAppRenderer(path=f"{self.app.route}/public")
++		self.assertTrue(renderer.can_render())
++		self.assertTrue(renderer.can_render_for_guest())
++
++		members_renderer = StudioAppRenderer(path=f"{self.members_app.route}/home")
++		self.assertTrue(members_renderer.can_render())
++		self.assertFalse(members_renderer.can_render_for_guest())
++		with self.assertRaises(frappe.Redirect):
++			members_renderer.render()
++
++	def test_renderer_never_serves_previews_to_guests(self):
++		self.as_guest()
++		renderer = StudioAppRenderer(path=f"dev/{self.app.route}/public")
++		self.assertTrue(renderer.can_render())
++		self.assertFalse(renderer.can_render_for_guest())
++		with self.assertRaises(frappe.Redirect):
++			renderer.render()
++
++	def test_app_pages_filtered_for_guest(self):
++		self.as_guest()
++		context = frappe._dict()
++		self.app.get_context(context)
++		self.assertTrue(context.is_guest)
++		self.assertEqual([page.route for page in context.app_pages], ["/public"])
++
++	def test_app_pages_unfiltered_for_logged_in_user(self):
++		context = frappe._dict()
++		self.app.get_context(context)
++		self.assertFalse(context.is_guest)
++		self.assertEqual({page.route for page in context.app_pages}, {"/public", "/private"})
++
++	def test_page_ships_its_component_definitions(self):
++		self.as_guest()
++		page = get_page(self.app.name, "/public")
++		# hero directly on the page, nested card only inside hero's block
++		components = {component["name"]: component for component in page["components"]}
++		self.assertEqual(set(components), {self.hero.name, self.nested_card.name})
++		self.assertEqual(components[self.hero.name]["inputs"][0]["input_name"], "title")
++		self.assertEqual(components[self.nested_card.name]["inputs"], [])
++
++	def test_get_page_is_guest_whitelisted(self):
++		# allow_guest is enforced by the API handler, so assert via the same check it runs
++		self.as_guest()
++		frappe.is_whitelisted(get_page)
+diff --git a/frappe/studio/utils.py b/frappe/studio/utils.py
+index 8645037520..5d04ee94d1 100644
+--- a/frappe/studio/utils.py
++++ b/frappe/studio/utils.py
+@@ -13,6 +13,27 @@ def camel_case_to_kebab_case(text, remove_spaces=False):
+ 	return text
+ 
+ 
++def walk_blocks(blocks):
++	"""Yield every block dict in a blocks tree, descending into children and slot content.
++	Accepts a JSON string, a single block dict, or a list of blocks."""
++	if isinstance(blocks, str):
++		blocks = frappe.parse_json(blocks or "[]")
++	if isinstance(blocks, dict):
++		blocks = [blocks]
++
++	stack = list(blocks or [])
++	while stack:
++		block = stack.pop()
++		if not isinstance(block, dict):
++			continue
++		yield block
++		stack.extend(block.get("children") or [])
++		for slot in (block.get("componentSlots") or {}).values():
++			content = slot.get("slotContent")
++			if isinstance(content, list):
++				stack.extend(content)
++
++
+ def has_page_write_perm(message: str | None = None):
+ 	"""Decorator to check if user has permission to edit Studio Page.
+ 

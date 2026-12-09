@@ -1,0 +1,447 @@
+diff --git a/ui/src/components/DataImport/DataImportWizard.vue b/ui/src/components/DataImport/DataImportWizard.vue
+index 9e187e3810..25f7b82362 100644
+--- a/ui/src/components/DataImport/DataImportWizard.vue
++++ b/ui/src/components/DataImport/DataImportWizard.vue
+@@ -162,7 +162,14 @@ const openList = (doctype: string) => emit("openList", doctype);
+ const openRecord = (doctype: string, name: string) => emit("openRecord", doctype, name);
+ const openImports = (doctype: string) => emit("openImports", doctype);
+ // Only the Config and Import steps link back to the app.
+-const stepEvents: Record<number, Record<string, (...args: any[]) => void>> = {
++const stepEvents: Record<
++	number,
++	Partial<{
++		openImports: typeof openImports;
++		openList: typeof openList;
++		openRecord: typeof openRecord;
++	}>
++> = {
+ 	[CONFIG]: { openImports },
+ 	[IMPORT]: { openList, openRecord },
+ };
+diff --git a/ui/src/components/DataImport/dataImport.ts b/ui/src/components/DataImport/dataImport.ts
+index 35776532e1..3aad98210b 100644
+--- a/ui/src/components/DataImport/dataImport.ts
++++ b/ui/src/components/DataImport/dataImport.ts
+@@ -3,6 +3,7 @@ import type {
+   DataImportDoc,
+   DataImportPreview,
+   DataImportStatus,
++  DataImportWarning,
+   DocField,
+   DocType,
+ } from "./types";
+@@ -16,7 +17,7 @@ export function errorRowNumbers(
+   doc: DataImportDoc,
+   preview: DataImportPreview | null | undefined
+ ): number[] {
+-  const saved = parseJson<{ row?: unknown }[]>(doc.template_warnings, []);
++  const saved = parseJson<DataImportWarning[]>(doc.template_warnings, []);
+   const rows = new Set<number>();
+   for (const warning of saved.concat(preview?.warnings ?? [])) {
+     if (warning.row) rows.add(Number(warning.row));
+diff --git a/ui/src/components/DataImport/steps/FixIssuesStep.vue b/ui/src/components/DataImport/steps/FixIssuesStep.vue
+index 1650002d8e..278c45c0b7 100644
+--- a/ui/src/components/DataImport/steps/FixIssuesStep.vue
++++ b/ui/src/components/DataImport/steps/FixIssuesStep.vue
+@@ -307,12 +307,12 @@ import { computed } from "vue";
+ import { Link } from "../../Link";
+ import { escapeHtml, isImportComplete, parseJson, previewRowCells, skipRows } from "../dataImport";
+ import { t } from "../translate";
+-import type { DataImportValueMapping } from "../types";
++import type { DataImportColumn, DataImportValueMapping, DataImportWarning } from "../types";
+ import type { UseDataImport } from "../useDataImport";
+ import SkippedColumns from "./SkippedColumns.vue";
+ import StatCards, { type Stat } from "./StatCards.vue";
+ 
+-type Warning = Record<string, any>;
++type ColumnWarning = DataImportWarning & { col: number };
+ 
+ const props = defineProps<{ dataImport: UseDataImport }>();
+ 
+@@ -324,7 +324,7 @@ const checking = computed(() => hasImportFile.value && !previewReady.value && !p
+ const isComplete = computed(() => isImportComplete(doc.value.status));
+ 
+ const warnings = computed(() => {
+-	const saved = parseJson<Warning[]>(doc.value.template_warnings, []);
++	const saved = parseJson<DataImportWarning[]>(doc.value.template_warnings, []);
+ 	return dedupeWarnings(saved.concat(previewData.value?.warnings ?? []));
+ });
+ 
+@@ -353,14 +353,15 @@ const rowErrors = computed(() => {
+ 	return [...byRow.entries()].sort(([a], [b]) => a - b).map(([row, lines]) => ({ row, lines }));
+ });
+ 
+-const mappingWarnings = computed(() =>
+-	warnings.value.filter((w) => !w.row && w.col && w.type === "value_mapping")
+-);
++const isMappingWarning = (w: DataImportWarning): w is ColumnWarning =>
++	!w.row && !!w.col && w.type === "value_mapping";
++const mappingWarnings = computed(() => warnings.value.filter(isMappingWarning));
+ // A column the server leaves out needs the same fix whatever the reason: map it in
+ // the Map columns step. So they share one line, and the warnings left are the ones to act on.
+-const isSkippedColumn = (w: Warning) =>
++const isSkippedColumn = (w: ColumnWarning) =>
+ 	w.code === "unknown_column" || !!columns.value[w.col]?.skip_import;
+-const isColumnWarning = (w: Warning) => !w.row && !!w.col && w.type !== "value_mapping";
++const isColumnWarning = (w: DataImportWarning): w is ColumnWarning =>
++	!w.row && !!w.col && w.type !== "value_mapping";
+ const allColumnWarnings = computed(() => warnings.value.filter(isColumnWarning));
+ const columnWarnings = computed(() => allColumnWarnings.value.filter((w) => !isSkippedColumn(w)));
+ const skippedColumns = computed(() =>
+@@ -413,7 +414,7 @@ const stats = computed((): Stat[] => {
+ });
+ 
+ // The message is cleaned on the server; the field's label and parent are not.
+-function rowWarningLine(warning: Warning) {
++function rowWarningLine(warning: DataImportWarning) {
+ 	if (!warning.field) return warning.message;
+ 	const { label, parent } = warning.field;
+ 	const table = parent !== doc.value.reference_doctype ? ` (${escapeHtml(String(parent))})` : "";
+@@ -474,11 +475,13 @@ function canMap(mapping: DataImportValueMapping) {
+ 	return !(rows.length && allSkipped(rows));
+ }
+ 
+-function isDuplicateId(warning: Warning) {
+-	return warning.type === "duplicate_id" && warning.rows?.length > 1;
++function isDuplicateId(
++	warning: DataImportWarning
++): warning is DataImportWarning & { rows: number[] } {
++	return warning.type === "duplicate_id" && (warning.rows?.length ?? 0) > 1;
+ }
+ 
+-function duplicateSkipped(warning: Warning) {
++function duplicateSkipped(warning: DataImportWarning) {
+ 	return isDuplicateId(warning) && allSkipped(warning.rows.slice(1));
+ }
+ 
+@@ -494,16 +497,16 @@ function toggleSkipRows(rows: number[]) {
+ 	skipRows(doc.value, previewData.value, numbers);
+ }
+ 
+-function isSrNoColumn(col: Record<string, any>) {
++function isSrNoColumn(col: DataImportColumn) {
+ 	return col.header_title === "Sr. No" || col.header_title === t("Sr. No");
+ }
+ 
+ /** One warning per column (the longer message usually lists the rows); exact repeats dropped. */
+-function dedupeWarnings(list: Warning[]) {
+-	const rows: Warning[] = [];
++function dedupeWarnings(list: DataImportWarning[]) {
++	const rows: DataImportWarning[] = [];
+ 	const seenRows = new Set<string>();
+-	const byColumn = new Map<unknown, Warning>();
+-	const others = new Map<string, Warning>();
++	const byColumn = new Map<unknown, DataImportWarning>();
++	const others = new Map<string, DataImportWarning>();
+ 	for (const warning of list) {
+ 		if (warning.row) {
+ 			const key = `${warning.row}|${warning.field?.fieldname}|${warning.message}`;
+diff --git a/ui/src/components/DataImport/steps/PreviewTable.vue b/ui/src/components/DataImport/steps/PreviewTable.vue
+index e6f6714c55..b43daf8276 100644
+--- a/ui/src/components/DataImport/steps/PreviewTable.vue
++++ b/ui/src/components/DataImport/steps/PreviewTable.vue
+@@ -155,9 +155,9 @@
+ import { Badge, Button, Combobox, Dropdown, Tooltip, TooltipProvider } from "frappe-ui";
+ import { computed, reactive } from "vue";
+ import { useColumnResize } from "../../../experimental/List/useColumnResize";
+-import { parseJson, pickerColumns, tableFields } from "../dataImport";
++import { parseJson, pickerColumns, tableFields, type PickerField } from "../dataImport";
+ import { t } from "../translate";
+-import type { DocType, ImportProviderSchema } from "../types";
++import type { DataImportColumn, DocType, ImportProviderSchema } from "../types";
+ import type { UseDataImport } from "../useDataImport";
+ 
+ // The server checks for this exact value, so it is not translated.
+@@ -257,13 +257,13 @@ const fieldOptions = computed(() => [
+ 	...fieldsAsOptions(doc.value.reference_doctype, providerSchema.value, doctypeMeta.value),
+ ]);
+ 
+-function mappedField(column: Record<string, any>, i: number): string {
++function mappedField(column: DataImportColumn, i: number): string {
+ 	const picked = templateOptions.value.column_to_field_map?.[i - 1];
+ 	if (picked) return picked;
+ 	if (column.skip_import || !column.df) return DONT_IMPORT;
+ 	if (column.map_to_field) return column.map_to_field;
+ 	if (column.is_child_table_field)
+-		return `${column.child_table_df.fieldname}.${column.df.fieldname}`;
++		return `${column.child_table_df!.fieldname}.${column.df.fieldname}`;
+ 	return column.df.fieldname;
+ }
+ 
+@@ -334,8 +334,6 @@ function dateFormatOptions(fieldtype?: string) {
+ 	}));
+ }
+ 
+-type PickerField = { label: string; fieldname: string; parent?: string };
+-
+ /** The parent's fields, then each child table's as `table.field`, each with an ID first. */
+ function fieldsAsOptions(
+ 	doctype: string,
+@@ -354,14 +352,14 @@ function fieldsAsOptions(
+ 	} else if (meta) {
+ 		const parent = meta.find((d) => d.name === doctype);
+ 		if (!parent) return [];
+-		groups.push({ key: doctype, fields: pickerColumns(parent) as PickerField[] });
++		groups.push({ key: doctype, fields: pickerColumns(parent) });
+ 		for (const table of tableFields(parent)) {
+ 			const child = meta.find((d) => d.name === table.options);
+ 			if (child)
+ 				groups.push({
+ 					key: table.fieldname,
+ 					tableLabel: table.label,
+-					fields: pickerColumns(child) as PickerField[],
++					fields: pickerColumns(child),
+ 				});
+ 		}
+ 	}
+@@ -369,9 +367,10 @@ function fieldsAsOptions(
+ 		fields.map((df) => {
+ 			const isChild = key !== doctype;
+ 			const value = isChild ? `${key}.${df.fieldname}` : df.fieldname;
++			const fieldLabel = t(df.label!);
+ 			const label = isChild
+-				? `${t(df.label)} (${t(tableLabel || df.parent || key)})`
+-				: t(df.label);
++				? `${fieldLabel} (${t(tableLabel || df.parent || key)})`
++				: fieldLabel;
+ 			return { label, value, description: value };
+ 		})
+ 	);
+diff --git a/ui/src/components/DataImport/steps/TreePreview.vue b/ui/src/components/DataImport/steps/TreePreview.vue
+index 7a12d422ca..adfe1751dc 100644
+--- a/ui/src/components/DataImport/steps/TreePreview.vue
++++ b/ui/src/components/DataImport/steps/TreePreview.vue
+@@ -180,29 +180,17 @@ import type { DropdownOption, TreeNode } from "frappe-ui";
+ import { computed, ref, watch } from "vue";
+ import { cint, isImportComplete } from "../dataImport";
+ import { t } from "../translate";
++import type { DataImportTreeNode } from "../types";
+ import type { UseDataImport } from "../useDataImport";
+ 
+-/** One node of `tree_preview.nodes` from `get_preview_from_template`. */
+-type TreeNodeData = {
+-	id: string;
+-	label: string;
+-	parent: string | null;
+-	row_number: number;
+-	is_group: number;
+-	orig_parent: string | null;
+-	orig_is_group: number;
+-	orphan?: boolean;
+-	warnings?: string[];
+-};
+-
+ const props = defineProps<{ dataImport: UseDataImport }>();
+ const emit = defineEmits<{ select: [rowNumber: number] }>();
+ const { doc, preview, saving } = props.dataImport;
+ 
+-const info = (node: TreeNode) => node.data as TreeNodeData;
++const info = (node: TreeNode) => node.data as DataImportTreeNode;
+ 
+ const treePreview = computed(() => preview.value?.tree_preview);
+-const nodes = computed<TreeNodeData[]>(() => treePreview.value?.nodes ?? []);
++const nodes = computed<DataImportTreeNode[]>(() => treePreview.value?.nodes ?? []);
+ const totalNodes = computed(() => treePreview.value?.total_nodes ?? nodes.value.length);
+ const editable = computed(() => Boolean(treePreview.value?.editable));
+ const isGroupEditable = computed(() => Boolean(treePreview.value?.is_group_editable));
+@@ -217,8 +205,8 @@ const warningCount = computed(() =>
+ /** Nodes in a parent cycle can't be reached from the roots, so they show at the top as unlinked. */
+ const tree = computed(() => {
+ 	const byId = new Map(nodes.value.map((node) => [node.id, node]));
+-	const childrenOf = new Map<string, TreeNodeData[]>();
+-	const roots: TreeNodeData[] = [];
++	const childrenOf = new Map<string, DataImportTreeNode[]>();
++	const roots: DataImportTreeNode[] = [];
+ 	for (const node of nodes.value) {
+ 		if (node.orphan || !node.parent || !byId.has(node.parent)) roots.push(node);
+ 		else childrenOf.set(node.parent, [...(childrenOf.get(node.parent) ?? []), node]);
+@@ -250,7 +238,7 @@ const tree = computed(() => {
+ 
+ const branchKeys = computed(() => {
+ 	const keys = new Set<number>();
+-	const walk = (list: TreeNodeData[]) => {
++	const walk = (list: DataImportTreeNode[]) => {
+ 		for (const node of list) {
+ 			const children = tree.value.childrenOf.get(node.id) ?? [];
+ 			if (children.length) {
+@@ -287,7 +275,7 @@ const allExpanded = computed(
+ const allCollapsed = computed(() => branchKeys.value.size > 0 && openBranchCount.value === 0);
+ 
+ /** Matches the label or the file's row number; ancestors of a match stay visible. */
+-function matches(node: TreeNodeData, q: string) {
++function matches(node: DataImportTreeNode, q: string) {
+ 	const rowQuery = q.replace(/^#/, "");
+ 	return (
+ 		(node.label || "").toLowerCase().includes(q) ||
+@@ -297,7 +285,7 @@ function matches(node: TreeNodeData, q: string) {
+ 
+ const treeNodes = computed(() => {
+ 	const q = query.value.trim().toLowerCase();
+-	const build = (node: TreeNodeData): TreeNode | null => {
++	const build = (node: DataImportTreeNode): TreeNode | null => {
+ 		const all = tree.value.childrenOf.get(node.id) ?? [];
+ 		const children = all.map(build).filter((child): child is TreeNode => !!child);
+ 		if (q && !matches(node, q) && !children.length) return null;
+@@ -334,11 +322,11 @@ function select(rowNumber: number) {
+ 	emit("select", rowNumber);
+ }
+ 
+-function warningText(node: TreeNodeData) {
++function warningText(node: DataImportTreeNode) {
+ 	return (node.warnings ?? []).map((warning) => warning.replace(/<[^>]*>/g, "")).join(" ");
+ }
+ 
+-function isEdited(node: TreeNodeData) {
++function isEdited(node: DataImportTreeNode) {
+ 	return (
+ 		(node.parent || null) !== (node.orig_parent || null) ||
+ 		cint(node.is_group) !== cint(node.orig_is_group)
+@@ -346,10 +334,10 @@ function isEdited(node: TreeNodeData) {
+ }
+ 
+ const hasEditedNodes = computed(() => nodes.value.some(isEdited));
+-const hasChildren = (node: TreeNodeData) => nodes.value.some((n) => n.parent === node.id);
++const hasChildren = (node: DataImportTreeNode) => nodes.value.some((n) => n.parent === node.id);
+ 
+ /** The node and everything under it; moving a node under any of these would make a cycle. */
+-function descendantIds(node: TreeNodeData) {
++function descendantIds(node: DataImportTreeNode) {
+ 	const ids = new Set([node.id]);
+ 	let frontier = [node.id];
+ 	while (frontier.length) {
+@@ -365,7 +353,7 @@ function descendantIds(node: TreeNodeData) {
+ 	return ids;
+ }
+ 
+-function moveTargets(node: TreeNodeData): DropdownOption[] {
++function moveTargets(node: DataImportTreeNode): DropdownOption[] {
+ 	const descendants = descendantIds(node);
+ 	const targets: DropdownOption[] = nodes.value
+ 		.filter(
+@@ -396,7 +384,7 @@ function moveTargets(node: TreeNodeData): DropdownOption[] {
+ 	return items.length ? items : [{ label: t("No available parents"), disabled: true }];
+ }
+ 
+-function menuItems(node: TreeNodeData) {
++function menuItems(node: DataImportTreeNode) {
+ 	const items: DropdownOption[] = [];
+ 	if (editable.value)
+ 		items.push({
+@@ -427,24 +415,24 @@ function menuItems(node: TreeNodeData) {
+ }
+ 
+ // Edits change the nodes in place so the tree redraws at once, then save the overrides.
+-function moveTo(node: TreeNodeData, parentId: string) {
++function moveTo(node: DataImportTreeNode, parentId: string) {
+ 	node.parent = parentId || null;
+ 	node.orphan = false;
+ 	persist();
+ }
+ 
+-function setGroup(node: TreeNodeData, isGroup: number) {
++function setGroup(node: DataImportTreeNode, isGroup: number) {
+ 	node.is_group = isGroup;
+ 	persist();
+ }
+ 
+-function restore(node: TreeNodeData) {
++function restore(node: DataImportTreeNode) {
+ 	node.parent = node.orig_parent || null;
+ 	node.is_group = cint(node.orig_is_group);
+ 	node.orphan = false;
+ }
+ 
+-function resetNode(node: TreeNodeData) {
++function resetNode(node: DataImportTreeNode) {
+ 	restore(node);
+ 	persist();
+ }
+diff --git a/ui/src/components/DataImport/types.ts b/ui/src/components/DataImport/types.ts
+index f8df99d394..dbac339db0 100644
+--- a/ui/src/components/DataImport/types.ts
++++ b/ui/src/components/DataImport/types.ts
+@@ -68,18 +68,67 @@ export interface DataImportDoc {
+   modified?: string;
+ }
+ 
++/** A file check warning, from the preview or saved in `template_warnings`. */
++export interface DataImportWarning {
++  message: string;
++  /** set when the problem is in one row */
++  row?: number;
++  /** set when the problem is in one column */
++  col?: number;
++  field?: Partial<DocField>;
++  type?: string;
++  code?: string;
++  title?: string;
++  /** every row that has the same ID, for a `duplicate_id` warning */
++  rows?: number[];
++}
++
++/** A column of the file; the preview's first column holds the row numbers. */
++export interface DataImportColumn {
++  header_title?: string;
++  df?: DocField | null;
++  skip_import?: boolean;
++  map_to_field?: string | null;
++  date_format?: string | null;
++  is_child_table_field?: boolean;
++  child_table_df?: DocField;
++}
++
++/** One node of `tree_preview.nodes`. */
++export interface DataImportTreeNode {
++  id: string;
++  label: string;
++  parent: string | null;
++  row_number: number;
++  is_group: number;
++  orig_parent: string | null;
++  orig_is_group: number;
++  orphan?: boolean;
++  warnings?: string[];
++}
++
++/** Sent for a tree DocType, such as Account. */
++export interface DataImportTreePreview {
++  nodes: DataImportTreeNode[];
++  tree_warnings: DataImportWarning[];
++  total_nodes: number;
++  editable: boolean;
++  is_group_editable: boolean;
++  parent_field?: string;
++}
++
+ /** `get_preview_from_template`; at most 10 rows of `data` come back. */
+ export interface DataImportPreview {
+-  columns: Record<string, any>[];
++  columns: DataImportColumn[];
+   data: unknown[][];
+-  warnings: Record<string, any>[];
++  warnings: DataImportWarning[];
+   import_log: { row_indexes: string; success: 0 | 1 }[];
+   total_number_of_rows: number;
+   max_rows_exceeded?: boolean;
+   max_rows_in_preview?: number;
+   /** cells of warned rows that fall past the preview's first rows */
+   warning_rows?: unknown[][];
+-  tree_preview?: Record<string, any>;
++  tree_preview?: DataImportTreePreview;
+ }
+ 
+ /** `get_import_status` */
+@@ -131,11 +180,11 @@ export interface DataImportProgress {
+ 
+ /** A provider's own field list, used instead of the DocType's meta when set. */
+ export interface ImportProviderSchema {
+-  fields: Record<string, any>[];
++  fields: Partial<DocField>[];
+   child_tables?: {
+     fieldname: string;
+     label: string;
+-    fields: Record<string, any>[];
++    fields: Partial<DocField>[];
+   }[];
+ }
+ 

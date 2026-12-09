@@ -1,0 +1,394 @@
+diff --git a/frappe/flow/doctype/flow_agent/flow_agent.py b/frappe/flow/doctype/flow_agent/flow_agent.py
+index 8fb67dad8e..dfd97129c1 100644
+--- a/frappe/flow/doctype/flow_agent/flow_agent.py
++++ b/frappe/flow/doctype/flow_agent/flow_agent.py
+@@ -10,6 +10,8 @@ import frappe
+ from frappe import _
+ from frappe.model.document import Document
+ 
++from flow.system_generated import block_delete, block_rename, validate_immutable
++
+ if TYPE_CHECKING:
+ 	from flow.flow.doctype.flow_run.flow_run import FlowRun
+ 	from flow.lib.agent import Agent, Event
+@@ -44,18 +46,10 @@ class FlowAgent(Document):
+ 	# end: auto-generated types
+ 
+ 	def on_trash(self):
+-		if self.is_system_generated:
+-			frappe.throw(
+-				_("Cannot delete system-generated agent {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
++		block_delete(self, always=True)
+ 
+ 	def before_rename(self, old: str, _new: str, _merge: bool = False) -> None:
+-		if self.is_system_generated:
+-			frappe.throw(
+-				_("Cannot rename system-generated agent {0}.").format(old),
+-				title=_("Protected"),
+-			)
++		block_rename(self, old)
+ 
+ 	def before_insert(self):
+ 		if not self.tools:
+@@ -66,6 +60,7 @@ class FlowAgent(Document):
+ 	def validate(self):
+ 		self._validate_max_iterations()
+ 		self._ensure_knowledge_search_tool()
++		validate_immutable(self)
+ 
+ 	def _validate_max_iterations(self):
+ 		if self.max_iterations is not None and self.max_iterations < 1:
+diff --git a/frappe/flow/doctype/flow_agent/test_flow_agent.py b/frappe/flow/doctype/flow_agent/test_flow_agent.py
+index bb195fa8a7..c7c522a2ef 100644
+--- a/frappe/flow/doctype/flow_agent/test_flow_agent.py
++++ b/frappe/flow/doctype/flow_agent/test_flow_agent.py
+@@ -286,3 +286,44 @@ class TestFlowAgentModelPermission(IntegrationTestCase):
+ 		self.assertIsInstance(self.agent_doc.assemble(model=self.allowed.name), Agent)
+ 		with self.assertRaises(frappe.PermissionError):
+ 			self.agent_doc.assemble()
++
++
++class TestFlowAgentSystemGenerated(IntegrationTestCase):
++	"""Desk edits can't break system-generated agents; the owning app (ignore_permissions) can."""
++
++	def setUp(self):
++		sync_builtin_tools()
++		self.model_doc = frappe.get_doc(_model()).insert()
++
++	def tearDown(self):
++		frappe.db.rollback()
++
++	def _agent(self):
++		return frappe.get_doc(_agent(self.model_doc.name, is_system_generated=1)).insert()
++
++	def test_cannot_delete_via_desk(self):
++		agent = self._agent()
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot delete system-generated"):
++			frappe.delete_doc("Flow Agent", agent.name)
++
++	def test_delete_blocked_even_with_ignore_permissions(self):
++		agent = self._agent()
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot delete system-generated"):
++			frappe.delete_doc("Flow Agent", agent.name, ignore_permissions=True)
++
++	def test_cannot_rename(self):
++		agent = self._agent()
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot rename system-generated"):
++			frappe.rename_doc("Flow Agent", agent.name, "Renamed Agent")
++
++	def test_cannot_unset_flag(self):
++		agent = self._agent()
++		agent.is_system_generated = 0
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot remove the system-generated flag"):
++			agent.save()
++
++	def test_instructions_stay_editable(self):
++		agent = self._agent()
++		agent.instructions = "Be verbose."
++		agent.save()
++		self.assertEqual(frappe.db.get_value("Flow Agent", agent.name, "instructions"), "Be verbose.")
+diff --git a/frappe/flow/doctype/flow_knowledge_base/flow_knowledge_base.py b/frappe/flow/doctype/flow_knowledge_base/flow_knowledge_base.py
+index 085828b5b4..93461cfdcf 100644
+--- a/frappe/flow/doctype/flow_knowledge_base/flow_knowledge_base.py
++++ b/frappe/flow/doctype/flow_knowledge_base/flow_knowledge_base.py
+@@ -1,10 +1,10 @@
+ # Copyright (c) 2026, Frappe Technologies and contributors
+ # License: MIT. See LICENSE
+ 
+-import frappe
+-from frappe import _
+ from frappe.model.document import Document
+ 
++from flow.utils.system_generated import block_delete, block_rename, validate_immutable
++
+ 
+ class FlowKnowledgeBase(Document):
+ 	# begin: auto-generated types
+@@ -28,29 +28,10 @@ class FlowKnowledgeBase(Document):
+ 			)
+ 
+ 			require_embedding_model()
+-		self._protect_system_generated_flag()
+-
+-	def _protect_system_generated_flag(self):
+-		# Read the flag from the DB so unsetting it (which would bypass on_trash) is blocked.
+-		if self.is_new() or self.flags.ignore_permissions or self.is_system_generated:
+-			return
+-		if frappe.db.get_value("Flow Knowledge Base", self.name, "is_system_generated"):
+-			frappe.throw(
+-				_("Cannot remove the system-generated flag from knowledge base {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
++		validate_immutable(self)
+ 
+ 	def on_trash(self):
+-		if self.is_system_generated and not self.flags.ignore_permissions:
+-			frappe.throw(
+-				_("Cannot delete system-generated knowledge base {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
++		block_delete(self)
+ 
+ 	def before_rename(self, old: str, new: str, merge: bool = False) -> None:
+-		# Unconditional: the title is the app's sync identity; re-title via create + delete.
+-		if self.is_system_generated:
+-			frappe.throw(
+-				_("Cannot rename system-generated knowledge base {0}.").format(old),
+-				title=_("Protected"),
+-			)
++		block_rename(self, old)
+diff --git a/frappe/flow/doctype/flow_knowledge_source/flow_knowledge_source.py b/frappe/flow/doctype/flow_knowledge_source/flow_knowledge_source.py
+index ff024c1ba4..87bb7c0415 100644
+--- a/frappe/flow/doctype/flow_knowledge_source/flow_knowledge_source.py
++++ b/frappe/flow/doctype/flow_knowledge_source/flow_knowledge_source.py
+@@ -6,6 +6,8 @@ from frappe import _
+ from frappe.model.document import Document
+ from frappe.utils import cint
+ 
++from flow.utils.system_generated import block_delete, validate_immutable
++
+ REQUIRED_INPUT = {
+ 	"Text": "content",
+ 	"File": "file",
+@@ -63,37 +65,7 @@ class FlowKnowledgeSource(Document):
+ 				frappe.MandatoryError,
+ 			)
+ 		self._validate_chunking()
+-		self._validate_system_generated_immutable()
+-
+-	def _validate_system_generated_immutable(self):
+-		# Gate on the DB flag so unsetting it can't bypass these guards.
+-		if self.is_new() or self.flags.ignore_permissions:
+-			return
+-		before = frappe.db.get_value(
+-			"Flow Knowledge Source",
+-			self.name,
+-			["source_type", "knowledge_base", "is_system_generated"],
+-			as_dict=True,
+-		)
+-		if not before or not before.is_system_generated:
+-			return
+-		if not self.is_system_generated:
+-			frappe.throw(
+-				_("Cannot remove the system-generated flag from knowledge source {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
+-		if before.source_type != self.source_type:
+-			frappe.throw(
+-				_("Cannot change the type of system-generated knowledge source {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
+-		if before.knowledge_base != self.knowledge_base:
+-			frappe.throw(
+-				_("Cannot move system-generated knowledge source {0} to another knowledge base.").format(
+-					self.name
+-				),
+-				title=_("Protected"),
+-			)
++		validate_immutable(self, ("source_type", "knowledge_base"))
+ 
+ 	def _validate_chunking(self):
+ 		"""0 inherits the global default. Only validate values set on the source itself."""
+@@ -108,11 +80,7 @@ class FlowKnowledgeSource(Document):
+ 		enqueue_ingestion(self.name)
+ 
+ 	def on_trash(self):
+-		if self.is_system_generated and not self.flags.ignore_permissions:
+-			frappe.throw(
+-				_("Cannot delete system-generated knowledge source {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
++		block_delete(self)
+ 		from flow.knowledge.ingest import purge_source
+ 
+ 		purge_source(self.name)
+diff --git a/frappe/flow/doctype/flow_tool/flow_tool.py b/frappe/flow/doctype/flow_tool/flow_tool.py
+index 8b1e94d98c..8a6763d7be 100644
+--- a/frappe/flow/doctype/flow_tool/flow_tool.py
++++ b/frappe/flow/doctype/flow_tool/flow_tool.py
+@@ -10,6 +10,8 @@ import frappe
+ from frappe import _
+ from frappe.model.document import Document
+ 
++from flow.system_generated import block_delete, block_rename, validate_immutable
++
+ SLUG_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+ IMPORT_PATH_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)+$")
+ MAIN_FUNCTION_NAME = "main"
+@@ -42,38 +44,13 @@ class FlowTool(Document):
+ 		self._validate_type_fields()
+ 		if self.type == "Script":
+ 			self._validate_code()
+-		self._validate_system_generated_immutable()
+-
+-	def _validate_system_generated_immutable(self):
+-		if not self.is_system_generated or self.is_new():
+-			return
+-		before = frappe.db.get_value("Flow Tool", self.name, ["import_path", "type"], as_dict=True)
+-		if before is None:
+-			return
+-		if before.import_path != self.import_path:
+-			frappe.throw(
+-				_("Cannot change import path of system-generated tool {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
+-		if before.type != self.type:
+-			frappe.throw(
+-				_("Cannot change type of system-generated tool {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
++		validate_immutable(self, ("type", "import_path"))
+ 
+ 	def on_trash(self):
+-		if self.is_system_generated:
+-			frappe.throw(
+-				_("Cannot delete system-generated tool {0}.").format(self.name),
+-				title=_("Protected"),
+-			)
++		block_delete(self, always=True)
+ 
+ 	def before_rename(self, old: str, _new: str, _merge: bool = False) -> None:
+-		if self.is_system_generated:
+-			frappe.throw(
+-				_("Cannot rename system-generated tool {0}.").format(old),
+-				title=_("Protected"),
+-			)
++		block_rename(self, old)
+ 
+ 	def to_tool(self):
+ 		"""Resolve this row into a runtime Tool the Agent can call."""
+diff --git a/frappe/flow/doctype/flow_tool/test_flow_tool.py b/frappe/flow/doctype/flow_tool/test_flow_tool.py
+index 4228cd01d2..49d7d90acc 100644
+--- a/frappe/flow/doctype/flow_tool/test_flow_tool.py
++++ b/frappe/flow/doctype/flow_tool/test_flow_tool.py
+@@ -97,3 +97,49 @@ class IntegrationTestFlowTool(IntegrationTestCase):
+ 		code = "def main(city: str):\n\treturn city\n\nmain('x')\n"
+ 		with self.assertRaisesRegex(frappe.ValidationError, "main"):
+ 			frappe.get_doc(_script(code=code)).insert()
++
++
++class TestFlowToolSystemGenerated(IntegrationTestCase):
++	"""Desk edits can't break system-generated tools; the owning app (ignore_permissions) can."""
++
++	def tearDown(self):
++		frappe.db.rollback()
++
++	def _tool(self):
++		return frappe.get_doc(_module(is_system_generated=1)).insert()
++
++	def test_cannot_delete_via_desk(self):
++		tool = self._tool()
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot delete system-generated"):
++			frappe.delete_doc("Flow Tool", tool.name)
++
++	def test_delete_blocked_even_with_ignore_permissions(self):
++		tool = self._tool()
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot delete system-generated"):
++			frappe.delete_doc("Flow Tool", tool.name, ignore_permissions=True)
++
++	def test_cannot_unset_flag(self):
++		tool = self._tool()
++		tool.is_system_generated = 0
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot remove the system-generated flag"):
++			tool.save()
++
++	def test_cannot_change_import_path(self):
++		tool = self._tool()
++		tool.import_path = "flow.tools.builtins.execute"
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot change Import Path"):
++			tool.save()
++
++	def test_owning_app_can_change_import_path(self):
++		tool = self._tool()
++		tool.import_path = "flow.tools.builtins.execute"
++		tool.save(ignore_permissions=True)
++		self.assertEqual(
++			frappe.db.get_value("Flow Tool", tool.name, "import_path"), "flow.tools.builtins.execute"
++		)
++
++	def test_description_stays_editable(self):
++		tool = self._tool()
++		tool.description = "Updated description."
++		tool.save()
++		self.assertEqual(frappe.db.get_value("Flow Tool", tool.name, "description"), "Updated description.")
+diff --git a/frappe/flow/tests/test_knowledge.py b/frappe/flow/tests/test_knowledge.py
+index e63656c80c..d6451d2ce1 100644
+--- a/frappe/flow/tests/test_knowledge.py
++++ b/frappe/flow/tests/test_knowledge.py
+@@ -1356,7 +1356,7 @@ class TestSystemGeneratedProtection(IntegrationTestCase):
+ 		source = self._source(self._kb())
+ 		source.source_type = "URL"
+ 		source.url = "https://example.com"
+-		with self.assertRaisesRegex(frappe.ValidationError, "Cannot change the type"):
++		with self.assertRaisesRegex(frappe.ValidationError, "Cannot change Source Type"):
+ 			source.save()
+ 
+ 	def test_owning_app_can_restructure_system_generated_source(self):
+diff --git a/frappe/flow/utils/__init__.py b/frappe/flow/utils/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/frappe/flow/utils/system_generated.py b/frappe/flow/utils/system_generated.py
+new file mode 100644
+index 0000000000..ed4ba282f1
+--- /dev/null
++++ b/frappe/flow/utils/system_generated.py
+@@ -0,0 +1,57 @@
++# Copyright (c) 2026, Frappe Technologies and contributors
++# License: MIT. See LICENSE
++
++"""Guards for rows flagged `is_system_generated`.
++
++Such rows are owned by the app that ships them: permission-checked (Desk/API)
++writes cannot break them, while the owning app keeps full control by passing
++`ignore_permissions=True`. Renames are blocked outright because frappe's
++rename_doc never propagates ignore_permissions to the doc.
++"""
++
++from __future__ import annotations
++
++import frappe
++from frappe import _
++
++
++def validate_immutable(doc, fields: tuple[str, ...] = ()) -> None:
++	"""Call from validate. Blocks unsetting the flag and edits to `fields`, comparing
++	against DB values so tampering with the flag can't disarm the other guards."""
++	if doc.is_new() or doc.flags.ignore_permissions:
++		return
++	before = frappe.db.get_value(doc.doctype, doc.name, ["is_system_generated", *fields], as_dict=True)
++	if not before or not before.is_system_generated:
++		return
++	if not doc.is_system_generated:
++		frappe.throw(
++			_("Cannot remove the system-generated flag from {0} {1}.").format(_(doc.doctype), doc.name),
++			title=_("Protected"),
++		)
++	for fieldname in fields:
++		if before.get(fieldname) != doc.get(fieldname):
++			frappe.throw(
++				_("Cannot change {0} of system-generated {1} {2}.").format(
++					_(doc.meta.get_label(fieldname)), _(doc.doctype), doc.name
++				),
++				title=_("Protected"),
++			)
++
++
++def block_delete(doc, always: bool = False) -> None:
++	"""Call from on_trash. `always=True` blocks even the owning app — for rows Flow
++	itself ships (builtin agent/tools) that must never disappear."""
++	if doc.is_system_generated and (always or not doc.flags.ignore_permissions):
++		frappe.throw(
++			_("Cannot delete system-generated {0} {1}.").format(_(doc.doctype), doc.name),
++			title=_("Protected"),
++		)
++
++
++def block_rename(doc, old: str) -> None:
++	"""Call from before_rename."""
++	if doc.is_system_generated:
++		frappe.throw(
++			_("Cannot rename system-generated {0} {1}.").format(_(doc.doctype), old),
++			title=_("Protected"),
++		)

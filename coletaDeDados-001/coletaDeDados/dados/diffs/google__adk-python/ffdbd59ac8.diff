@@ -1,0 +1,484 @@
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index 01476619..e2816c3a 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -216,49 +216,31 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+         # by its state.
+         #
+         # Crucially, the transfer *loop* remains under the control of `self`
+-        # (the initiating scheduler). If we handed over the entire loop
+-        # (via `await active_scheduler(...)`), the foreign scheduler would only
+-        # know its own context, causing `use_as_output` to remain False for the
+-        # rest of the chain even if execution later transfers back to `ctx`.
+-        if isinstance(active_scheduler, DynamicNodeScheduler):
+-          child_ctx = await active_scheduler._execute_step(
+-              curr_parent_ctx,
+-              curr_node,
+-              curr_input,
+-              node_name=curr_name,
+-              use_as_output=curr_use_as_output,
+-              run_id=curr_run_id,
+-              use_sub_branch=use_sub_branch,
+-              override_branch=override_branch,
+-              override_isolation_scope=override_isolation_scope,
+-              resume_inputs=curr_resume_inputs,
+-          )
+-        else:
+-          child_ctx = await active_scheduler(
+-              curr_parent_ctx,
+-              curr_node,
+-              curr_input,
+-              node_name=curr_name,
+-              use_as_output=curr_use_as_output,
+-              run_id=curr_run_id,
+-              use_sub_branch=use_sub_branch,
+-              override_branch=override_branch,
+-              override_isolation_scope=override_isolation_scope,
+-              resume_inputs=curr_resume_inputs,
++        # (the initiating scheduler). A foreign scheduler cannot own a
++        # transfer hop because the loop's use_as_output and run-id ownership
++        # would be lost.
++        if not isinstance(active_scheduler, DynamicNodeScheduler):
++          raise WorkflowInvariantError(
++              f'Foreign scheduler of type {type(active_scheduler).__name__}'
++              " cannot own a transfer hop because the loop's use_as_output and"
++              ' run-id ownership would be lost.'
+           )
++        step_scheduler = active_scheduler
+       else:
+-        child_ctx = await self._execute_step(
+-            curr_parent_ctx,
+-            curr_node,
+-            curr_input,
+-            node_name=curr_name,
+-            use_as_output=curr_use_as_output,
+-            run_id=curr_run_id,
+-            use_sub_branch=use_sub_branch,
+-            override_branch=override_branch,
+-            override_isolation_scope=override_isolation_scope,
+-            resume_inputs=curr_resume_inputs,
+-        )
++        step_scheduler = self
++
++      child_ctx = await step_scheduler._execute_step(
++          curr_parent_ctx,
++          curr_node,
++          curr_input,
++          node_name=curr_name,
++          use_as_output=curr_use_as_output,
++          run_id=curr_run_id,
++          use_sub_branch=use_sub_branch,
++          override_branch=override_branch,
++          override_isolation_scope=override_isolation_scope,
++          resume_inputs=curr_resume_inputs,
++      )
+ 
+       if child_ctx.error or child_ctx.interrupt_ids:
+         if self._enable_replay and child_ctx.interrupt_ids:
+@@ -507,6 +489,11 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+       # Rerun!
+       run.state.resume_inputs = result.resume_inputs or {}
+       logger.debug('node %s schedule: Rerunning execution.', node_path)
++      actual_isolation_scope = (
++          run.recovered_state.isolation_scope
++          if (run.recovered_state and run.recovered_state.isolation_scope)
++          else override_isolation_scope
++      )
+       return (
+           await self._run_node_internal(
+               curr_parent_ctx,
+@@ -519,7 +506,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+               is_fresh=False,
+               use_sub_branch=use_sub_branch,
+               override_branch=override_branch,
+-              override_isolation_scope=override_isolation_scope,
++              override_isolation_scope=actual_isolation_scope,
+           ),
+           True,
+       )
+diff --git a/src/google/adk/workflow/_trigger.py b/src/google/adk/workflow/_trigger.py
+index 77c9681a..2eebcbf3 100644
+--- a/src/google/adk/workflow/_trigger.py
++++ b/src/google/adk/workflow/_trigger.py
+@@ -43,11 +43,3 @@ class Trigger(BaseModel):
+   ``None`` inherits the parent's branch; the empty string is a distinct value
+   that overrides it with the root branch.
+   """
+-
+-  isolation_scope: str | None = None
+-  """Scope tag explicitly propagated to this trigger.
+-
+-  ``None`` on a freshly buffered trigger. It may be filled in later, just
+-  before the node starts, so a resumed run continues in the scope its earlier
+-  attempt used.
+-  """
+diff --git a/src/google/adk/workflow/_workflow.py b/src/google/adk/workflow/_workflow.py
+index c5d76969..8d1b1f0c 100644
+--- a/src/google/adk/workflow/_workflow.py
++++ b/src/google/adk/workflow/_workflow.py
+@@ -161,7 +161,7 @@ class Workflow(BaseNode):
+   )
+ 
+   max_concurrency: int | None = None
+-  """Maximum parallel graph-scheduled nodes. None means unlimited.
++  """Maximum parallel graph-scheduled nodes. None or <= 0 means unlimited.
+ 
+   Only applies to nodes triggered by graph edges. Dynamic nodes
+   (via ctx.run_node()) are excluded — they are awaited inline by
+@@ -519,7 +519,8 @@ class Workflow(BaseNode):
+   def _at_concurrency_limit(self, loop_state: _LoopState) -> bool:
+     """Check if max_concurrency has been reached."""
+     return (
+-        bool(self.max_concurrency)
++        self.max_concurrency is not None
++        and self.max_concurrency > 0
+         and len(loop_state.pending_tasks) >= self.max_concurrency
+     )
+ 
+@@ -545,31 +546,27 @@ class Workflow(BaseNode):
+   @staticmethod
+   def _compute_isolation_scope_for_node(
+       node: BaseNode,
+-      trigger: Trigger,
+       parent_ctx: Context | None,
+       run_id: str,
++      recovered_isolation_scope: str | None = None,
+   ) -> str | None:
+     """Decide the isolation_scope for a node about to run.
+ 
+     Order of precedence:
+-      1. Explicit ``trigger.isolation_scope`` — set by the resume path
+-         (``loop_state.recovered_executions[key].isolation_scope``) so a
+-         resumed run continues in its original scope.
+-      2. Task-mode LlmAgent node — gets the task agent's full node_path
+-         (``<parent_path>/<name>@<run_id>``) as its scope so its
+-         multi-turn conversation is isolated from peer workflow nodes.
+-         The full path (not just ``<name>@<run_id>``) is required so
+-         scopes stay unique across nested workflows or re-used node
+-         names in different graph positions.
++      1. Explicit ``recovered_isolation_scope`` from replay history so a
++         resumed run continues in its original recorded scope.
++      2. Task-mode LlmAgent node — gets its full node_path
++         (``<parent_path>/<name>@<run_id>``) as its scope so multi-turn
++         conversations stay isolated from peer workflow nodes.
+       3. Otherwise unscoped — workflow nodes share the workflow's
+          conversation view by default.
+ 
+-    Note: FC-driven task delegations (chat coordinator → task agent
++    Note: FC-driven task delegations (chat coordinator -> task agent
+     via ``ctx.run_node``) take a different path and set
+     ``override_isolation_scope=fc.id`` directly on the NodeRunner.
+     """
+-    if trigger.isolation_scope is not None:
+-      return trigger.isolation_scope
++    if recovered_isolation_scope is not None:
++      return recovered_isolation_scope
+     if getattr(node, "mode", None) == "task":
+       parent_path = parent_ctx.node_path if parent_ctx else ""
+       segment = f"{node.name}@{run_id}"
+@@ -624,8 +621,10 @@ class Workflow(BaseNode):
+ 
+     # Intercept execution based on historical session events.
+     key = f"{node_name}@{run_id}"
++    recovered_scope: str | None = None
+     if key in loop_state.recovered_executions:
+       recovered = loop_state.recovered_executions[key]
++      recovered_scope = recovered.isolation_scope
+ 
+       result = check_interception(
+           node=node,
+@@ -663,18 +662,6 @@ class Workflow(BaseNode):
+ 
+       node_state.resume_inputs = result.resume_inputs or {}
+ 
+-    # when re-running a node from replay, prefer the
+-    # recovered isolation_scope so the resumed run continues in its
+-    # original scope (rather than computing a fresh wf:<eid>).
+-    if (
+-        key in loop_state.recovered_executions
+-        and loop_state.recovered_executions[key].isolation_scope
+-        and trigger.isolation_scope is None
+-    ):
+-      trigger.isolation_scope = loop_state.recovered_executions[
+-          key
+-      ].isolation_scope
+-
+     resume_inputs = (
+         dict(node_state.resume_inputs) if node_state.resume_inputs else None
+     )
+@@ -685,7 +672,7 @@ class Workflow(BaseNode):
+             use_sub_branch=trigger.use_sub_branch,
+             override_branch=trigger.branch,
+             override_isolation_scope=self._compute_isolation_scope_for_node(
+-                node, trigger, ctx, run_id
++                node, ctx, run_id, recovered_isolation_scope=recovered_scope
+             ),
+             return_ctx=True,
+             resume_inputs=resume_inputs,
+diff --git a/src/google/adk/workflow/utils/_replay_manager.py b/src/google/adk/workflow/utils/_replay_manager.py
+index 402e4c58..a338b99a 100644
+--- a/src/google/adk/workflow/utils/_replay_manager.py
++++ b/src/google/adk/workflow/utils/_replay_manager.py
+@@ -343,6 +343,7 @@ class ReplayManager:
+ 
+     self._recovered_executions = raw_results
+     self._sequence_barrier = ReplaySequenceBarrier(sequence)
++    self._parent_sequence_barriers[ctx.node_path] = self._sequence_barrier
+     return raw_results, sequence
+ 
+   def prepare_parent_sequence_barrier(
+diff --git a/tests/unittests/workflow/test_dynamic_node_scheduler.py b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+index 2a1da97f..8ab23199 100644
+--- a/tests/unittests/workflow/test_dynamic_node_scheduler.py
++++ b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+@@ -20,6 +20,7 @@ lazy event scan that reconstructs dynamic node state.
+ 
+ from unittest.mock import AsyncMock
+ from unittest.mock import MagicMock
++from unittest.mock import patch
+ 
+ from google.adk.agents.context import Context
+ from google.adk.agents.llm_agent import LlmAgent
+@@ -30,9 +31,12 @@ from google.adk.workflow._base_node import BaseNode
+ from google.adk.workflow._dynamic_node_scheduler import DynamicNodeRun
+ from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler
+ from google.adk.workflow._dynamic_node_scheduler import DynamicNodeState
++from google.adk.workflow._errors import WorkflowInvariantError
+ from google.adk.workflow._node_state import NodeState
++from google.adk.workflow._node_state import NodeStatus
+ from google.adk.workflow._workflow import _LoopState
+ from google.adk.workflow._workflow import Workflow
++from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+ from pydantic import BaseModel
+ from pydantic import ValidationError
+ import pytest
+@@ -1217,3 +1221,137 @@ async def test_dynamic_node_scheduler_transfer_raises_on_invalid_target():
+       ValueError, match="Transfer target agent 'nonexistent_agent' not found."
+   ):
+     await scheduler(ctx, agent_a, 'input', node_name='agent_a')
++
++
++@pytest.mark.asyncio
++async def test_dynamic_node_scheduler_foreign_scheduler_raises_workflow_invariant_error():
++  """Verifies that an unsupported foreign scheduler raises WorkflowInvariantError naming the offending type."""
++  ctx, _ = _make_parent_ctx()
++
++  class CustomForeignScheduler:
++    pass
++
++  ctx._workflow_scheduler = CustomForeignScheduler()
++  state = DynamicNodeState()
++  scheduler = DynamicNodeScheduler(state=state)
++
++  with pytest.raises(WorkflowInvariantError) as exc_info:
++    await scheduler(
++        ctx,
++        BaseNode(name='test_node'),
++        'input_data',
++        node_name='test_node',
++    )
++
++  assert 'CustomForeignScheduler' in str(exc_info.value)
++  assert 'cannot own a transfer hop' in str(exc_info.value)
++
++
++@pytest.mark.asyncio
++async def test_dynamic_node_scheduler_transfer_to_foreign_scheduler_raises_workflow_invariant_error():
++  """Verifies that a transfer hop to a parent context with a foreign scheduler raises WorkflowInvariantError."""
++  agent_a = LlmAgent(name='agent_a', rerun_on_resume=True)
++  agent_b = LlmAgent(name='agent_b', rerun_on_resume=True)
++  parent = LlmAgent(name='parent', sub_agents=[agent_a], rerun_on_resume=True)
++  root = LlmAgent(
++      name='root', sub_agents=[parent, agent_b], rerun_on_resume=True
++  )
++  agent_a.parent_agent = parent
++  parent.parent_agent = root
++  agent_b.parent_agent = root
++
++  class OtherForeignScheduler:
++    pass
++
++  root_ctx, _ = _make_parent_ctx()
++  root_ctx.node = root
++  parent_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=parent,
++      run_id='1',
++  )
++  # Install foreign scheduler on root_ctx AFTER building parent_ctx so Hop 1
++  # executes on parent_ctx using the current scheduler and transfers to agent_b
++  # (whose parent is root_ctx) on Hop 2.
++  root_ctx._workflow_scheduler = OtherForeignScheduler()
++
++  child_ctx_a = Context(
++      root_ctx._invocation_context,
++      parent_ctx=parent_ctx,
++      node=agent_a,
++      run_id='1',
++      event_actions=EventActions(transfer_to_agent='parent'),
++  )
++  child_ctx_a.output = 'agent_a_out'
++  parent_ctx._run_node_standalone = AsyncMock(return_value=child_ctx_a)
++
++  state = DynamicNodeState()
++  scheduler = DynamicNodeScheduler(state=state)
++
++  with pytest.raises(WorkflowInvariantError) as exc_info:
++    await scheduler(
++        parent_ctx,
++        agent_a,
++        'init_input',
++        node_name='agent_a',
++    )
++
++  # Verify Hop 1 actually ran before Hop 2 failed on the foreign scheduler.
++  parent_ctx._run_node_standalone.assert_awaited_once()
++  assert 'OtherForeignScheduler' in str(exc_info.value)
++  assert 'cannot own a transfer hop' in str(exc_info.value)
++
++
++@pytest.mark.asyncio
++async def test_dynamic_node_scheduler_resumed_run_prefers_recovered_isolation_scope():
++  """Resuming an interrupted node prefers its recovered isolation_scope over a newly computed override_isolation_scope."""
++  ctx, _ = _make_parent_ctx()
++  state = DynamicNodeState()
++  scheduler = DynamicNodeScheduler(state=state)
++
++  node_path = f'{ctx.node_path}/task_node@1'
++  recovered = _ChildScanState(
++      run_id='1',
++      interrupt_ids={'req-1'},
++      isolation_scope='wf@1/task_node@1',
++  )
++  run = DynamicNodeRun(
++      state=NodeState(
++          status=NodeStatus.WAITING, run_id='1', interrupts=['req-1']
++      ),
++      recovered_state=recovered,
++  )
++  state.runs[node_path] = run
++
++  node = LlmAgent(name='task_node', rerun_on_resume=True)
++  expected_child_ctx = MagicMock(spec=Context)
++  expected_child_ctx.error = False
++  expected_child_ctx.interrupt_ids = set()
++  expected_child_ctx.actions = EventActions()
++  expected_child_ctx.output = 'resumed_output'
++  ctx._run_node_standalone = AsyncMock(return_value=expected_child_ctx)
++
++  with patch(
++      'google.adk.workflow._dynamic_node_scheduler.check_interception'
++  ) as mock_check:
++    mock_result = MagicMock()
++    mock_result.should_run = True
++    mock_result.resume_inputs = {'req-1': 'user_reply'}
++    mock_check.return_value = mock_result
++
++    result_ctx = await scheduler(
++        ctx,
++        node,
++        'input_data',
++        node_name='task_node',
++        run_id='1',
++        override_isolation_scope='recomputed_task_scope',
++    )
++
++  assert result_ctx is expected_child_ctx
++  ctx._run_node_standalone.assert_awaited_once()
++  assert (
++      ctx._run_node_standalone.call_args.kwargs['override_isolation_scope']
++      == 'wf@1/task_node@1'
++  )
+diff --git a/tests/unittests/workflow/test_workflow_concurrency.py b/tests/unittests/workflow/test_workflow_concurrency.py
+index bd2cf43a..ca3357f3 100644
+--- a/tests/unittests/workflow/test_workflow_concurrency.py
++++ b/tests/unittests/workflow/test_workflow_concurrency.py
+@@ -130,3 +130,43 @@ async def test_max_concurrency_limits_running_nodes(
+   await run_task
+   started_count = sum(1 for e in started_events if e.is_set())
+   assert started_count == num_nodes
++
++
++@pytest.mark.asyncio
++async def test_negative_max_concurrency_treated_as_unlimited(
++    request: pytest.FixtureRequest,
++):
++  """A negative max_concurrency is treated as unlimited and does not wedge the scheduler."""
++
++  class SimpleWorkerNode(BaseNode):
++
++    @override
++    async def _run_impl(
++        self,
++        *,
++        ctx: Context,
++        node_input: Any,
++    ) -> AsyncGenerator[Any, None]:
++      yield f'{self.name}_done'
++
++  class TerminalNode(BaseNode):
++
++    @override
++    async def _run_impl(
++        self, ctx: Context, node_input: Any
++    ) -> AsyncGenerator[Any, None]:
++      yield 'workflow_done'
++
++  nodes = [SimpleWorkerNode(name=f'Node{i}') for i in range(3)]
++  terminal_node = TerminalNode(name='Terminal')
++  agent = Workflow(
++      name='negative_concurrency_agent',
++      max_concurrency=-1,
++      edges=[(START, tuple(nodes), terminal_node)],
++  )
++
++  app = App(name=request.function.__name__, root_agent=agent)
++  runner = testing_utils.InMemoryRunner(app=app)
++  events = await runner.run_async(testing_utils.get_user_content('start'))
++  outputs = [e.output for e in events if e.output is not None]
++  assert 'workflow_done' in outputs
+diff --git a/tests/unittests/workflow/utils/test_replay_manager.py b/tests/unittests/workflow/utils/test_replay_manager.py
+index b92a2804..35fa60a2 100644
+--- a/tests/unittests/workflow/utils/test_replay_manager.py
++++ b/tests/unittests/workflow/utils/test_replay_manager.py
+@@ -980,3 +980,39 @@ def test_scan_workflow_events_sequence_composite_child_keys_on_descendant_reques
+ 
+   assert raw_results["composite@1"].interrupt_ids == {"req-1"}
+   assert sequence == ["composite@1", "sibling@1"]
++
++
++def test_scan_workflow_events_registers_parent_sequence_barrier():
++  """scan_workflow_events registers a transitive sequence barrier under ctx.node_path for prepare_parent_sequence_barrier."""
++  mgr = ReplayManager()
++  nested_ev = Event(
++      author="sub_agent",
++      node_info=NodeInfo(
++          path="wf@1/alpha@1/sub_agent@1",
++          run_id="1",
++          output_for=["wf@1/alpha@1"],
++      ),
++      invocation_id="inv-1",
++      output="alpha_nested_out",
++  )
++  direct_ev = Event(
++      author="beta",
++      node_info=NodeInfo(path="wf@1/beta@1", run_id="1"),
++      invocation_id="inv-1",
++      output="beta_out",
++  )
++
++  ctx = MagicMock()
++  ctx._invocation_context = MagicMock()
++  ctx._invocation_context.invocation_id = "inv-1"
++  ctx._invocation_context.session = MagicMock()
++  ctx._invocation_context.session.events = [nested_ev, direct_ev]
++  ctx.node_path = "wf@1"
++
++  _, sequence = mgr.scan_workflow_events(ctx)
++
++  assert sequence == ["alpha@1", "beta@1"]
++  assert mgr.sequence_barrier is not None
++  barrier = mgr.prepare_parent_sequence_barrier(ctx, "wf@1")
++  assert barrier is mgr.sequence_barrier
++  assert barrier.sequence == ["alpha@1", "beta@1"]

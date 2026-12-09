@@ -1,0 +1,288 @@
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index 4954bbb5..304db1b9 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -35,7 +35,6 @@ from ..events._node_path_builder import _NodePathBuilder
+ from ._base_node import BaseNode
+ from ._errors import DynamicNodeFailError
+ from ._errors import NodeInterruptedError
+-from ._errors import WorkflowConfigurationError
+ from ._errors import WorkflowInvariantError
+ from ._graph import NodeLike
+ from ._node_runner import NodeRunner
+@@ -75,6 +74,9 @@ class DynamicNodeRun:
+   recovered_state: _ChildScanState | None = None
+   """The raw scan state from events, used for replay interception."""
+ 
++  is_static: bool = False
++  """Whether this run was scheduled as a static graph node."""
++
+ 
+ @dataclass(kw_only=True)
+ class DynamicNodeState:
+@@ -434,23 +436,10 @@ class DynamicNodeScheduler:
+       logger.debug('node %s schedule: Awaiting existing task.', node_path)
+       return await run.task, True
+ 
+-    if run.recovered_state:
+-      recovered = run.recovered_state
+-      unresolved = recovered.interrupt_ids - recovered.resolved_ids
+-      if recovered.interrupt_ids and not unresolved:
+-        if curr_node.wait_for_output and not curr_node.rerun_on_resume:
+-          raise WorkflowConfigurationError(
+-              f'Node {node_path} is waiting for output but was called again'
+-              ' with rerun_on_resume=False. This would cause it to'
+-              ' auto-complete with empty output, which is likely a'
+-              ' configuration error. Consider setting rerun_on_resume=True.'
+-          )
+-
+-    # Delegate replay and same-turn interception check to ReplayInterceptor.
+     result = check_interception(
+         node=curr_node,
+         recovered=run.recovered_state,
+-        current_run=run,
++        current_run=None if run.is_static else run,
+     )
+ 
+     if not result.should_run:
+@@ -467,13 +456,24 @@ class DynamicNodeScheduler:
+         run.output = result.output
+         run.transfer_to_agent = result.transfer_to_agent
+ 
+-      # Create a high-fidelity mock context with cached results.
++      if run.is_static:
++        ancestor_path = (
++            curr_parent_ctx.node_path
++            if (use_as_output and curr_parent_ctx)
++            else None
++        )
++        ancestors = ([ancestor_path] if ancestor_path else []) + list(
++            (curr_parent_ctx._output_for_ancestors if curr_parent_ctx else None)
++            or []
++        )
++      else:
++        ancestors = []
+       mock_ctx = create_mock_context(
+           parent_ctx=curr_parent_ctx,
+           node=curr_node,
+           run_id=curr_run_id,
+           result=result,
+-          ancestors=[],
++          ancestors=ancestors,
+           node_path=node_path,
+           branch=(run.recovered_state.branch if run.recovered_state else None),
+       )
+diff --git a/src/google/adk/workflow/_workflow.py b/src/google/adk/workflow/_workflow.py
+index 649a56ed..9fbbf873 100644
+--- a/src/google/adk/workflow/_workflow.py
++++ b/src/google/adk/workflow/_workflow.py
+@@ -31,8 +31,10 @@ from typing import TYPE_CHECKING
+ from pydantic import Field
+ 
+ from ..events._branch_path import _BranchPath
++from ..events._node_path_builder import _NodePathBuilder
+ from ._base_node import BaseNode
+ from ._base_node import START
++from ._dynamic_node_scheduler import DynamicNodeRun
+ from ._dynamic_node_scheduler import DynamicNodeScheduler
+ from ._dynamic_node_scheduler import DynamicNodeState
+ from ._errors import WorkflowConfigurationError
+@@ -44,8 +46,6 @@ from ._node_status import NodeStatus
+ from ._trigger import Trigger
+ from .utils._rehydration_utils import _ChildScanState
+ from .utils._replay_interceptor import check_interception
+-from .utils._replay_interceptor import create_mock_context
+-from .utils._replay_sequence_barrier import ReplaySequenceBarrier
+ 
+ if TYPE_CHECKING:
+   from ..agents.context import Context
+@@ -88,9 +88,6 @@ class _LoopState(DynamicNodeState):
+   recovered_executions: dict[str, _ChildScanState] = field(default_factory=dict)
+   """Raw node states reconstructed from session events, keyed by node_name@run_id."""
+ 
+-  sequence_barrier: ReplaySequenceBarrier | None = None
+-  """Chronological sequence barrier to ensure deterministic replay ordering."""
+-
+   error_shut_down: bool = False
+   """Flag indicating that the workflow is shutting down due to an error."""
+ 
+@@ -236,7 +233,6 @@ class Workflow(BaseNode):
+     loop_state = _LoopState()
+     replay_mgr = loop_state.replay_manager
+     loop_state.recovered_executions, _ = replay_mgr.scan_workflow_events(ctx)
+-    loop_state.sequence_barrier = replay_mgr.sequence_barrier
+ 
+     if ctx.resume_inputs and not loop_state.recovered_executions:
+       logger.warning(
+@@ -282,13 +278,10 @@ class Workflow(BaseNode):
+     """Schedule and execute nodes until no more work."""
+     logger.debug("node %s execute loop start.", ctx.node_path)
+ 
++    barrier = loop_state.replay_manager.sequence_barrier
+     recovered_sequence_indices = {
+         node_path: i
+-        for i, node_path in enumerate(
+-            loop_state.sequence_barrier.sequence
+-            if loop_state.sequence_barrier
+-            else []
+-        )
++        for i, node_path in enumerate(barrier.sequence if barrier else [])
+     }
+ 
+     while True:
+@@ -340,10 +333,6 @@ class Workflow(BaseNode):
+ 
+         node = self._get_static_node_by_name(name)
+         child_ctx: Context = task.result()
+-        if loop_state.sequence_barrier:
+-          loop_state.sequence_barrier.check_and_advance(
+-              f"{name}@{child_ctx.run_id}"
+-          )
+ 
+         if child_ctx.error:
+           node_state = loop_state.nodes[name]
+@@ -601,58 +590,32 @@ class Workflow(BaseNode):
+       )
+     node_state.run_id = run_id
+ 
+-    # Intercept execution based on historical session events.
+     key = f"{node_name}@{run_id}"
+-    recovered_scope: str | None = None
+-    if key in loop_state.recovered_executions:
+-      recovered = loop_state.recovered_executions[key]
+-      recovered_scope = recovered.isolation_scope
+-
+-      result = check_interception(
+-          node=node,
+-          recovered=recovered,
+-      )
+-
+-      # Use _run_node_internal so the scheduler follows the recovered transfer.
+-      strands_pending_transfer = (
+-          not result.should_run
+-          and result.transfer_to_agent is not None
++    recovered = loop_state.recovered_executions.get(key)
++    recovered_scope = recovered.isolation_scope if recovered else None
++    if recovered is not None:
++      result = check_interception(node=node, recovered=recovered)
++      unresolved = recovered.interrupt_ids - recovered.resolved_ids
++      has_resolved_transfer_interrupt = (
++          result.transfer_to_agent is not None
+           and bool(recovered.interrupt_ids)
++          and not unresolved
+       )
+-
+-      if not result.should_run and not strands_pending_transfer:
+-        ancestor_path = ctx.node_path if is_terminal else None
+-
+-        if ancestor_path:
+-          ancestors = [ancestor_path] + list(ctx._output_for_ancestors or [])
+-        else:
+-          ancestors = list(ctx._output_for_ancestors or [])
+-
+-        mock_ctx = create_mock_context(
+-            parent_ctx=ctx,
+-            node=node,
+-            run_id=run_id,
+-            result=result,
+-            ancestors=ancestors,
+-            branch=recovered.branch,
+-        )
+-        # Mark this as a replayed no-op run so completion handling does not
+-        # emit a fresh checkpoint for a node that only fast-forwarded history.
++      if not result.should_run and not has_resolved_transfer_interrupt:
+         loop_state.replayed_nodes.add(node_name)
++      base_path = (
++          _NodePathBuilder.from_string(ctx.node_path)
++          if ctx.node_path
++          else _NodePathBuilder([])
++      )
++      node_path = str(base_path.append(node_name, run_id))
++      if node_path not in loop_state.runs:
++        loop_state.runs[node_path] = DynamicNodeRun(
++            state=NodeState(run_id=run_id),
++            recovered_state=recovered,
++            is_static=True,
++        )
+ 
+-        async def return_ctx() -> Context:
+-          if loop_state.sequence_barrier:
+-            await loop_state.sequence_barrier.wait(key)
+-          return mock_ctx
+-
+-        loop_state.pending_tasks[node_name] = asyncio.create_task(return_ctx())
+-        return False
+-
+-      node_state.resume_inputs = result.resume_inputs or {}
+-
+-    resume_inputs = (
+-        dict(node_state.resume_inputs) if node_state.resume_inputs else None
+-    )
+     loop_state.pending_tasks[node_name] = asyncio.create_task(
+         ctx._run_node_internal(
+             node,
+@@ -663,13 +626,12 @@ class Workflow(BaseNode):
+                 node, ctx, run_id, recovered_isolation_scope=recovered_scope
+             ),
+             return_ctx=True,
+-            resume_inputs=resume_inputs,
+             run_id=run_id,
+             use_as_output=is_terminal,
+             skip_run_id_validation=True,
+         )
+     )
+-    return True
++    return node_name not in loop_state.replayed_nodes
+ 
+   # --- Resumability checkpoints ---
+ 
+diff --git a/tests/unittests/workflow/test_dynamic_node_scheduler.py b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+index 2518571e..b6dd203c 100644
+--- a/tests/unittests/workflow/test_dynamic_node_scheduler.py
++++ b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+@@ -535,45 +535,6 @@ async def test_waiting_unresolved_propagates_interrupts():
+   assert 'fc-1' in tracker._state.interrupt_ids
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_calling_waiting_node_without_rerun_raises_value_error():
+-  """Calling a dynamic node that is waiting for output with rerun_on_resume=False raises ValueError."""
+-
+-  # Given a dynamic node waiting for output with rerun_on_resume=False
+-  class _WaitingNode(BaseNode):
+-    wait_for_output: bool = True
+-
+-    async def _run_impl(self, *, ctx, node_input):
+-      yield 'should not reach here'
+-
+-  ctx, _ = _make_parent_ctx()
+-  ls = _LoopState()
+-  from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+-
+-  ls.runs['wf/parent/child@r-1'] = DynamicNodeRun(
+-      state=NodeState(run_id='r-1'),
+-      recovered_state=_ChildScanState(
+-          run_id='r-1',
+-          interrupt_ids={'pause_req'},
+-          resolved_ids={'pause_req'},
+-      ),
+-  )
+-  scheduler = DynamicNodeScheduler(state=ls)
+-
+-  # When it is called again
+-  # Then it raises ValueError
+-  with pytest.raises(
+-      ValueError, match='is waiting for output but was called again'
+-  ):
+-    await scheduler(
+-        ctx,
+-        _WaitingNode(name='child'),
+-        'input',
+-        node_name='child',
+-        run_id='r-1',
+-    )
+-
+-
+ def test_get_dynamic_tasks_excludes_done_tasks():
+   """get_dynamic_tasks should not return completed tasks."""
+   import asyncio

@@ -1,0 +1,458 @@
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index e59e1ac6..7841823e 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -36,10 +36,9 @@ from ._node_status import NodeStatus
+ from ._schedule_dynamic_node import ScheduleDynamicNode
+ from .utils._rehydration_utils import _ChildScanState
+ from .utils._rehydration_utils import _reconstruct_node_states
+-from .utils._rehydration_utils import is_terminal_event
+ from .utils._replay_interceptor import check_interception
+ from .utils._replay_interceptor import create_mock_context
+-from .utils._replay_sequence_barrier import ReplaySequenceBarrier
++from .utils._replay_manager import ReplayManager
+ 
+ if TYPE_CHECKING:
+   from ..agents.context import Context
+@@ -121,7 +120,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+ 
+   def __init__(self, *, state: DynamicNodeState) -> None:
+     self._state = state
+-    self._parent_sequence_barriers: dict[str, ReplaySequenceBarrier] = {}
++    self._replay_manager = ReplayManager()
+ 
+   async def __call__(
+       self,
+@@ -163,9 +162,8 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+ 
+     # Rehydration chronological sequence barrier setup for the parent path
+     parent_path = ctx.node_path if ctx else ''
+-    if parent_path and parent_path not in self._parent_sequence_barriers:
+-      seq = self._scan_parent_child_sequence(ctx, parent_path)
+-      self._parent_sequence_barriers[parent_path] = ReplaySequenceBarrier(seq)
++    if parent_path:
++      self._replay_manager.prepare_parent_sequence_barrier(ctx, parent_path)
+ 
+     # Runtime schema validation.
+     if node_input is not None:
+@@ -220,8 +218,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+     # Advance chronological sequence for this parent path and key
+     parent_path = ctx.node_path if ctx else ''
+     key = f'{node_name or node.name}@{run_id}'
+-    if parent_path in self._parent_sequence_barriers:
+-      self._parent_sequence_barriers[parent_path].check_and_advance(key)
++    await self._replay_manager.advance_sequence(parent_path, key)
+ 
+     return child_ctx
+ 
+@@ -299,8 +296,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+       # Chronological sequence barrier wait for replayed dynamic nodes
+       parent_path = curr_parent_ctx.node_path if curr_parent_ctx else ''
+       key = f'{curr_name}@{curr_run_id}'
+-      if parent_path in self._parent_sequence_barriers:
+-        await self._parent_sequence_barriers[parent_path].wait(key)
++      await self._replay_manager.wait_sequence(parent_path, key)
+ 
+       return mock_ctx, True
+ 
+@@ -349,36 +345,6 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+ 
+     logger.debug('node %s rehydrate end.', node_path)
+ 
+-  def _scan_parent_child_sequence(
+-      self, ctx: Context, parent_path: str
+-  ) -> list[str]:
+-    """Scan historical events and extract direct dynamic child completion sequence."""
+-    ic = ctx._invocation_context
+-    base_path_builder = _NodePathBuilder.from_string(parent_path)
+-    sequence: list[str] = []
+-
+-    for event in ic.session.events:
+-      if event.invocation_id != ic.invocation_id:
+-        continue
+-      event_node_path = event.node_info.path or ''
+-      event_path_builder = _NodePathBuilder.from_string(event_node_path)
+-
+-      if not event_path_builder.is_descendant_of(base_path_builder):
+-        continue
+-
+-      child_path = base_path_builder.get_direct_child(event_path_builder)
+-      if event_path_builder != child_path:
+-        continue
+-
+-      segment = child_path.leaf_segment
+-
+-      if is_terminal_event(event):
+-        if segment in sequence:
+-          sequence.remove(segment)
+-        sequence.append(segment)
+-
+-    return sequence
+-
+   # --- Execution ---
+ 
+   async def _run_node_internal(
+diff --git a/src/google/adk/workflow/_workflow.py b/src/google/adk/workflow/_workflow.py
+index b6c92ab6..ff952392 100644
+--- a/src/google/adk/workflow/_workflow.py
++++ b/src/google/adk/workflow/_workflow.py
+@@ -41,10 +41,9 @@ from ._node_state import NodeState
+ from ._node_status import NodeStatus
+ from ._trigger import Trigger
+ from .utils._rehydration_utils import _ChildScanState
+-from .utils._rehydration_utils import _reconstruct_node_states
+-from .utils._rehydration_utils import is_terminal_event
+ from .utils._replay_interceptor import check_interception
+ from .utils._replay_interceptor import create_mock_context
++from .utils._replay_manager import ReplayManager
+ from .utils._replay_sequence_barrier import ReplaySequenceBarrier
+ 
+ if TYPE_CHECKING:
+@@ -253,10 +252,9 @@ class Workflow(BaseNode):
+     # --- SETUP: resume from events or start fresh ---
+     # TODO: resume from checkpoint event.
+     loop_state = _LoopState()
+-    loop_state.recovered_executions, recovered_sequence = (
+-        self._scan_child_events(ctx)
+-    )
+-    loop_state.sequence_barrier = ReplaySequenceBarrier(recovered_sequence)
++    replay_mgr = ReplayManager()
++    loop_state.recovered_executions, _ = replay_mgr.scan_workflow_events(ctx)
++    loop_state.sequence_barrier = replay_mgr.sequence_barrier
+ 
+     if ctx.resume_inputs and not loop_state.recovered_executions:
+       logger.warning(
+@@ -729,57 +727,6 @@ class Workflow(BaseNode):
+ 
+   # --- Resume ---
+ 
+-  def _scan_child_events(
+-      self, ctx: Context
+-  ) -> tuple[dict[str, _ChildScanState], list[str]]:
+-    """Scan session events and collect per-child state and completion sequence.
+-
+-    Forward pass through events for this invocation. For each direct
+-    child, tracks the latest run_id and accumulates output,
+-    interrupt IDs, and resolved interrupt IDs.
+-
+-    Returns:
+-      Tuple of:
+-        - dict of child_name → _ChildScanState.
+-        - list of child_name@run_id in chronological order of completion.
+-    """
+-    ic = ctx._invocation_context
+-    raw_results = _reconstruct_node_states(
+-        events=ic.session.events,
+-        base_path=ctx.node_path,
+-        group_by_direct_child=True,
+-        invocation_id=ic.invocation_id,
+-    )
+-
+-    from ..events._node_path_builder import _NodePathBuilder
+-
+-    # Build chronological sequence of completions
+-    sequence: list[str] = []
+-    base_path_builder = _NodePathBuilder.from_string(ctx.node_path)
+-
+-    for event in ic.session.events:
+-      if event.invocation_id != ic.invocation_id:
+-        continue
+-
+-      event_node_path = event.node_info.path or ''
+-      event_path_builder = _NodePathBuilder.from_string(event_node_path)
+-
+-      if not event_path_builder.is_descendant_of(base_path_builder):
+-        continue
+-
+-      child_path = base_path_builder.get_direct_child(event_path_builder)
+-      segment: str = child_path.leaf_segment
+-
+-      if is_terminal_event(event):
+-        # Maintain unique segments ordered by their LAST terminal event.
+-        # If a node interrupts in turn 1 and completes in turn 2, moving it
+-        # to the end ensures we record the order of its final completion.
+-        if segment in sequence:
+-          sequence.remove(segment)
+-        sequence.append(segment)
+-
+-    return raw_results, sequence
+-
+   # --- FINALIZE ---
+ 
+   def _finalize(self, loop_state: _LoopState, ctx: Context) -> None:
+diff --git a/src/google/adk/workflow/utils/_replay_manager.py b/src/google/adk/workflow/utils/_replay_manager.py
+new file mode 100644
+index 00000000..7446009f
+--- /dev/null
++++ b/src/google/adk/workflow/utils/_replay_manager.py
+@@ -0,0 +1,117 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""ReplayManager — unified orchestrator for event rehydration, interception, and sequence barriers."""
++
++from __future__ import annotations
++
++import logging
++
++from ...agents.context import Context
++from ...events._node_path_builder import _NodePathBuilder
++from ._rehydration_utils import _ChildScanState
++from ._rehydration_utils import _reconstruct_node_states
++from ._rehydration_utils import is_terminal_event
++from ._replay_sequence_barrier import ReplaySequenceBarrier
++
++logger = logging.getLogger("google_adk." + __name__)
++
++
++class ReplayManager:
++  """Unifies rehydration, replay interception, and sequence barrier synchronization across static and dynamic nodes."""
++
++  def __init__(self) -> None:
++    self._recovered_executions: dict[str, _ChildScanState] = {}
++    self._sequence_barrier: ReplaySequenceBarrier | None = None
++    self._parent_sequence_barriers: dict[str, ReplaySequenceBarrier] = {}
++
++  @property
++  def recovered_executions(self) -> dict[str, _ChildScanState]:
++    """Recovered child states from event scan."""
++    return self._recovered_executions
++
++  @property
++  def sequence_barrier(self) -> ReplaySequenceBarrier | None:
++    """Sequence barrier for deterministic replay ordering."""
++    return self._sequence_barrier
++
++  def _scan_sequence(
++      self, ctx: Context, base_path: str, strict_direct_child: bool = False
++  ) -> list[str]:
++    """Extract chronological child completion sequence under base_path."""
++    ic = ctx._invocation_context
++    base_path_builder = _NodePathBuilder.from_string(base_path)
++    sequence: list[str] = []
++
++    for event in ic.session.events:
++      if event.invocation_id != ic.invocation_id:
++        continue
++
++      event_node_path = event.node_info.path or ""
++      event_path_builder = _NodePathBuilder.from_string(event_node_path)
++
++      if not event_path_builder.is_descendant_of(base_path_builder):
++        continue
++
++      child_path = base_path_builder.get_direct_child(event_path_builder)
++      if strict_direct_child and event_path_builder != child_path:
++        continue
++
++      segment: str = child_path.leaf_segment
++
++      if is_terminal_event(event):
++        if segment in sequence:
++          sequence.remove(segment)
++        sequence.append(segment)
++
++    return sequence
++
++  def scan_workflow_events(
++      self, ctx: Context
++  ) -> tuple[dict[str, _ChildScanState], list[str]]:
++    """Scan session events for direct child workflow nodes and initialize sequence barrier."""
++    ic = ctx._invocation_context
++    raw_results = _reconstruct_node_states(
++        events=ic.session.events,
++        base_path=ctx.node_path,
++        group_by_direct_child=True,
++        invocation_id=ic.invocation_id,
++    )
++
++    sequence = self._scan_sequence(
++        ctx, ctx.node_path, strict_direct_child=False
++    )
++
++    self._recovered_executions = raw_results
++    self._sequence_barrier = ReplaySequenceBarrier(sequence)
++    return raw_results, sequence
++
++  def prepare_parent_sequence_barrier(
++      self, ctx: Context, parent_path: str
++  ) -> ReplaySequenceBarrier:
++    """Ensure a sequence barrier is set up for dynamic nodes under parent_path."""
++    if parent_path not in self._parent_sequence_barriers:
++      seq = self._scan_sequence(ctx, parent_path, strict_direct_child=True)
++      self._parent_sequence_barriers[parent_path] = ReplaySequenceBarrier(seq)
++    return self._parent_sequence_barriers[parent_path]
++
++  async def advance_sequence(self, parent_path: str, key: str) -> None:
++    """Advance sequence barrier if initialized for parent_path."""
++    if parent_path in self._parent_sequence_barriers:
++      self._parent_sequence_barriers[parent_path].check_and_advance(key)
++
++  async def wait_sequence(self, parent_path: str, key: str) -> None:
++    """Wait for sequence barrier if initialized for parent_path."""
++    if parent_path in self._parent_sequence_barriers:
++      await self._parent_sequence_barriers[parent_path].wait(key)
+diff --git a/tests/unittests/workflow/test_workflow_nested.py b/tests/unittests/workflow/test_workflow_nested.py
+index 8be4b484..90172006 100644
+--- a/tests/unittests/workflow/test_workflow_nested.py
++++ b/tests/unittests/workflow/test_workflow_nested.py
+@@ -1122,40 +1122,3 @@ async def test_nested_workflow_partial_resume():
+     if e.long_running_tool_ids:
+       final_interrupts.update(e.long_running_tool_ids)
+   assert not final_interrupts
+-
+-
+-@pytest.mark.asyncio
+-async def test_scan_child_events_ignores_descendant_run_id_resets():
+-  """_scan_child_events only resets run_id from direct child events."""
+-  from unittest.mock import MagicMock
+-
+-  from google.adk.events.event import Event
+-  from google.adk.events.event import NodeInfo
+-
+-  # We create a Workflow instance to test its private method _scan_child_events.
+-  wf = Workflow(name='wf', edges=[])
+-
+-  # Given a direct child event and a descendant event.
+-  event1 = Event(
+-      author='node',
+-      node_info=NodeInfo(path='wf@1/child@1', run_id='1'),
+-      invocation_id='test_inv',
+-  )
+-  event2 = Event(
+-      author='node',
+-      node_info=NodeInfo(path='wf@1/child@1/grandchild@2', run_id='2'),
+-      invocation_id='test_inv',
+-  )
+-
+-  ctx = MagicMock()
+-  ctx._invocation_context = MagicMock()
+-  ctx._invocation_context.invocation_id = 'test_inv'
+-  ctx._invocation_context.session = MagicMock()
+-  ctx._invocation_context.session.events = [event1, event2]
+-  # _scan_child_events reads ctx.node_path to determine the base workflow path.
+-  ctx.node_path = 'wf@1'
+-
+-  children = wf._scan_child_events(ctx)
+-
+-  # Assert child 'child' run_id remains '1' (not '2' from the descendant).
+-  assert children[0]['child@1'].run_id == '1'
+diff --git a/tests/unittests/workflow/utils/test_replay_manager.py b/tests/unittests/workflow/utils/test_replay_manager.py
+new file mode 100644
+index 00000000..7e3e0de9
+--- /dev/null
++++ b/tests/unittests/workflow/utils/test_replay_manager.py
+@@ -0,0 +1,102 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for ReplayManager utility."""
++
++from unittest.mock import MagicMock
++
++from google.adk.events.event import Event
++from google.adk.events.event import NodeInfo
++from google.adk.workflow.utils._replay_manager import ReplayManager
++import pytest
++
++
++def test_replay_manager_init() -> None:
++  """Tests that ReplayManager initializes with empty state."""
++  mgr = ReplayManager()
++  assert mgr.recovered_executions == {}
++  assert mgr.sequence_barrier is None
++
++
++def _make_event(
++    path='', output=None, interrupt_ids=None, invocation_id='inv-1'
++):
++  """Create a minimal Event for session event lists."""
++  event = MagicMock(spec=Event)
++  event.invocation_id = invocation_id
++  event.author = 'node'
++  event.output = output
++  event.partial = False
++  event.node_info = MagicMock(spec=NodeInfo)
++  event.node_info.path = path
++  event.node_info.output_for = None
++  event.node_info.message_as_output = None
++  event.branch = None
++  event.isolation_scope = None
++  event.long_running_tool_ids = set(interrupt_ids) if interrupt_ids else None
++  event.content = None
++  event.actions = None
++  return event
++
++
++@pytest.mark.asyncio
++async def test_scan_workflow_events():
++  """Scan workflow events populates recovered_executions and sequence_barrier."""
++  mgr = ReplayManager()
++  events = [
++      _make_event(path='wf/child1@1', output='out1'),
++      _make_event(path='wf/child2@1', output='out2'),
++  ]
++  ctx = MagicMock()
++  ctx._invocation_context = MagicMock()
++  ctx._invocation_context.invocation_id = 'inv-1'
++  ctx._invocation_context.session = MagicMock()
++  ctx._invocation_context.session.events = events
++  ctx.node_path = 'wf'
++
++  recovered, sequence = mgr.scan_workflow_events(ctx)
++
++  assert 'child1@1' in recovered
++  assert 'child2@1' in recovered
++  assert sequence == ['child1@1', 'child2@1']
++  assert mgr.sequence_barrier is not None
++
++
++@pytest.mark.asyncio
++async def test_scan_child_events_ignores_descendant_run_id_resets():
++  """scan_workflow_events only resets run_id from direct child events."""
++  mgr = ReplayManager()
++
++  event1 = Event(
++      author='node',
++      node_info=NodeInfo(path='wf@1/child@1', run_id='1'),
++      invocation_id='test_inv',
++  )
++  event2 = Event(
++      author='node',
++      node_info=NodeInfo(path='wf@1/child@1/grandchild@2', run_id='2'),
++      invocation_id='test_inv',
++  )
++
++  ctx = MagicMock()
++  ctx._invocation_context = MagicMock()
++  ctx._invocation_context.invocation_id = 'test_inv'
++  ctx._invocation_context.session = MagicMock()
++  ctx._invocation_context.session.events = [event1, event2]
++  ctx.node_path = 'wf@1'
++
++  children, _ = mgr.scan_workflow_events(ctx)
++
++  # Assert child 'child' run_id remains '1' (not '2' from the descendant).
++  assert children['child@1'].run_id == '1'

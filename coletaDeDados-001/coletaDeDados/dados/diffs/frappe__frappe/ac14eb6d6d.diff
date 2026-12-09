@@ -1,0 +1,223 @@
+diff --git a/frappe/studio/ai/agent/tools/files.py b/frappe/studio/ai/agent/tools/files.py
+index cd494cc9b1..289eb98ded 100644
+--- a/frappe/studio/ai/agent/tools/files.py
++++ b/frappe/studio/ai/agent/tools/files.py
+@@ -61,12 +61,10 @@ def run_write_app_file(ctx, args: dict) -> str:
+ 		api.write_studio_file(*ref, path, content)
+ 	except Exception as error:
+ 		return _fail(error)
+-	build_hint = (
+-		" Run trigger_app_build once your files are ready so the running app picks them up."
+-		if frappe.get_cached_doc("Studio App", ref[1]).builds_bundle()
+-		else ""
++	return (
++		f"Wrote {path}. Import it from a page script via '@app/{path.rsplit('.', 1)[0]}'. "
++		"Run trigger_app_build once your files are ready so the running app picks them up."
+ 	)
+-	return f"Wrote {path}. Import it from a page script via '@app/{path.rsplit('.', 1)[0]}'.{build_hint}"
+ 
+ 
+ def run_delete_app_file(ctx, args: dict) -> str:
+@@ -90,8 +88,6 @@ def run_trigger_app_build(ctx, args: dict) -> str:
+ 	if isinstance(ref, str):
+ 		return ref
+ 	_, studio_app = ref
+-	if not frappe.get_cached_doc("Studio App", studio_app).builds_bundle():
+-		return "This app has no build — its files compile in the browser and are already live."
+ 	frappe.enqueue_doc("Studio App", studio_app, "build_app_bundle", queue="long", timeout=1200)
+ 	return (
+ 		"Started an app rebuild. The file changes appear in the running app only after it finishes — "
+diff --git a/frappe/studio/build.py b/frappe/studio/build.py
+index 342cbb381d..8f756631c2 100644
+--- a/frappe/studio/build.py
++++ b/frappe/studio/build.py
+@@ -375,7 +375,6 @@ def get_published_custom_apps() -> list[str]:
+ 			.on(StudioPage.studio_app == StudioApp.name)
+ 			.select(StudioApp.name)
+ 			.where(StudioApp.is_standard == 0)
+-			.where(StudioApp.build_on_publish == 1)
+ 			.where(StudioPage.published == 1)
+ 		)
+ 		.distinct()
+diff --git a/frappe/studio/doctype/studio_app/studio_app.json b/frappe/studio/doctype/studio_app/studio_app.json
+index 547e516cac..d4e1af9e8d 100644
+--- a/frappe/studio/doctype/studio_app/studio_app.json
++++ b/frappe/studio/doctype/studio_app/studio_app.json
+@@ -15,8 +15,7 @@
+   "favicon",
+   "export_section",
+   "is_standard",
+-  "frappe_app",
+-  "build_on_publish"
++  "frappe_app"
+  ],
+  "fields": [
+   {
+@@ -71,14 +70,6 @@
+    "fieldtype": "Select",
+    "label": "Frappe App (for export)",
+    "mandatory_depends_on": "is_standard"
+-  },
+-  {
+-   "default": "1",
+-   "depends_on": "eval:!doc.is_standard",
+-   "description": "Build an optimised bundle with Vite when the app is published. Needs Node on the server. When off, the browser compiles the app's files and publishing is instant.",
+-   "fieldname": "build_on_publish",
+-   "fieldtype": "Check",
+-   "label": "Build Bundle on Publish"
+   }
+  ],
+  "index_web_pages_for_search": 1,
+@@ -92,7 +83,7 @@
+    "link_fieldname": "studio_app"
+   }
+  ],
+- "modified": "2026-10-30 12:00:00.000000",
++ "modified": "2026-11-03 19:07:51.344105",
+  "modified_by": "Administrator",
+  "module": "Studio",
+  "name": "Studio App",
+diff --git a/frappe/studio/doctype/studio_app/studio_app.py b/frappe/studio/doctype/studio_app/studio_app.py
+index 00b39e7cd9..ea03d1a8a9 100644
+--- a/frappe/studio/doctype/studio_app/studio_app.py
++++ b/frappe/studio/doctype/studio_app/studio_app.py
+@@ -82,10 +82,10 @@ class StudioAppRenderer(DocumentPage):
+ 				self.context.stylesheets = manifest.get("stylesheets", [])
+ 				self.context.script = manifest.get("script")
+ 			else:
+-				# an app that ships no bundle renders through the editor's renderer, which compiles
+-				# its files in the browser; one that should have a bundle is missing its build
++				# the build is missing or failed, so the editor's renderer takes over and compiles
++				# the app's files in the browser
+ 				self.use_studio_renderer()
+-				self.context.assets_not_found = self.context.doc.builds_bundle()
++				self.context.assets_not_found = True
+ 
+ 	def use_studio_renderer(self):
+ 		"""Serve the app with the editor's own renderer instead of its published build."""
+@@ -108,7 +108,6 @@ class StudioApp(WebsiteGenerator):
+ 		app_home: DF.Link | None
+ 		app_name: DF.Data | None
+ 		app_title: DF.Data
+-		build_on_publish: DF.Check
+ 		favicon: DF.AttachImage | None
+ 		frappe_app: DF.Literal[None]
+ 		is_standard: DF.Check
+@@ -213,8 +212,6 @@ class StudioApp(WebsiteGenerator):
+ 		self.export_app()
+ 		if not self.flags.in_insert and self.has_value_changed("is_standard") and not self.is_standard:
+ 			self.delete_app_folder()
+-		if self.has_value_changed("build_on_publish") and not self.builds_bundle():
+-			self.delete_app_build()
+ 		publish_doc_change("Studio App", self.name, self.name)
+ 
+ 	def on_trash(self):
+@@ -273,19 +270,12 @@ class StudioApp(WebsiteGenerator):
+ 			frappe.throw(_("Folder {0} already exists.").format(new_path))
+ 		move_folder(old_path, new_path)
+ 
+-	def builds_bundle(self) -> bool:
+-		"""Whether the app ships a Vite bundle. A repository app always does; a database app only
+-		when asked for one — otherwise the browser compiles its files and publishing needs no Node."""
+-		return bool(self.is_standard or self.build_on_publish)
+-
+ 	@frappe.whitelist()
+ 	def generate_app_build(self) -> dict:
+ 		"""Build the app bundle. Failures are logged to an Error Log and returned as
+ 		`build_error` instead of raised, so callers can surface them in the UI."""
+ 		if not frappe.has_permission("Studio App", ptype="write"):
+ 			frappe.throw(_("You do not have permission to generate the app build"), frappe.PermissionError)
+-		if not self.builds_bundle():
+-			return {"build_error": None}
+ 
+ 		try:
+ 			self.build_app_bundle()
+@@ -435,8 +425,7 @@ class StudioApp(WebsiteGenerator):
+ 		if os.path.isdir(app_path) and not os.path.isfile(get_app_file_path(app_path)):
+ 			frappe.throw(_("Folder {0} exists and is not a Studio app.").format(app_path))
+ 		frappe.create_folder(app_path)
+-		# build_on_publish only decides how a database app is served; a repository app always builds
+-		write_document_file(self, folder=app_path, exclude_fields=["build_on_publish"])
++		write_document_file(self, folder=app_path)
+ 		self.write_tsconfig(app_path)
+ 		return app_path
+ 
+diff --git a/frappe/studio/doctype/studio_app/test_studio_app.py b/frappe/studio/doctype/studio_app/test_studio_app.py
+index f05fc394e2..dbc45ea397 100644
+--- a/frappe/studio/doctype/studio_app/test_studio_app.py
++++ b/frappe/studio/doctype/studio_app/test_studio_app.py
+@@ -62,18 +62,14 @@ class TestStudioApp(FrappeTestCase):
+ 
+ 		app.reload()
+ 		self.assertTrue(app.uses_db_files())
+-		self.assertFalse(app.builds_bundle() and app.get_assets_from_manifest())
++		self.assertIsNone(app.get_assets_from_manifest())
+ 
+ 		html = get_website_response("shop-demo/board").get_data(as_text=True)
+ 		# no bundle to serve, so the shared renderer takes over and compiles the files in the browser
+ 		self.assertIn("window.uses_db_files = true", html)
+ 		self.assertIn("/assets/frappe/studio/", html)
+-
+-		app.build_on_publish = 0
+-		app.save()
+-		html = get_website_response("shop-demo/board").get_data(as_text=True)
+-		# an app that ships no bundle is not a broken build, so it gets no warning
+-		self.assertNotIn("Could not find app assets", html)
++		# every app is built on publish, so a missing bundle means the build failed or has not run
++		self.assertIn("Could not find app assets", html)
+ 
+ 	def test_app_favicon(self):
+ 		app = make_studio_app(app_title="Favicon App", app_name="favicon-app")
+@@ -570,18 +566,6 @@ class TestStudioAppBuilder(FrappeTestCase):
+ 		self.assertTrue(staged["folder"].endswith(f"/studio/{frappe.scrub(app.name)}"))
+ 		self.assertTrue(staged["utils"])
+ 
+-	def test_a_database_app_that_opts_out_of_the_build_is_not_built(self):
+-		app = make_studio_app(app_title="No Build App", app_name="no-build-app")
+-		make_studio_page(app.name, published=1)
+-		self.assertIn(app.name, get_published_custom_apps())
+-
+-		app.reload()  # the first page became the app home
+-		app.build_on_publish = 0
+-		app.save()
+-		self.assertNotIn(app.name, get_published_custom_apps())
+-		self.assertFalse(app.builds_bundle())
+-		self.assertIsNone(app.generate_app_build()["build_error"])
+-
+ 	def test_passes_the_app_folder_to_tailwind(self):
+ 		builder = StudioAppBuilder("folder-app", is_standard=True, frappe_app="frappe")
+ 		with (
+diff --git a/skills/studio-app-building/SKILL.md b/skills/studio-app-building/SKILL.md
+index a0382419a5..c72fd35e19 100644
+--- a/skills/studio-app-building/SKILL.md
++++ b/skills/studio-app-building/SKILL.md
+@@ -91,11 +91,10 @@ no npm. Needing anything else is the signal to export the app to a repository.
+   `.ts` file.
+ - Shared code (stores, composables, `.vue` components) lives in the app's own
+   files and is imported via `@app/...`, wherever those files are stored.
+-- Tailwind runs at build time. A database app that keeps `build_on_publish`
+-  on is built like any other app; one that turns it off renders through the
+-  shared Studio renderer, which only carries the classes that stylesheet was
+-  built with. Stay close to the classes the editor already uses there, or keep
+-  the build on.
++- Tailwind runs at build time, and every app is built on publish, so the built
++  CSS carries the app's own classes. An app whose build failed or has not run
++  yet falls back to the shared Studio renderer, which only carries the classes
++  that stylesheet was built with. Publish the app again to get its own CSS.
+ - Tailwind only scans files inside the `studio/` app folder. If the app imports
+   code from outside that folder (for example a `shared/` package that the
+   Frappe app's frontend also uses), Tailwind classes used in that code will not
+diff --git a/studio/frontend/src/types/Studio/StudioApp.ts b/studio/frontend/src/types/Studio/StudioApp.ts
+index 3d2dc325a6..ead69980d0 100644
+--- a/studio/frontend/src/types/Studio/StudioApp.ts
++++ b/studio/frontend/src/types/Studio/StudioApp.ts
+@@ -20,9 +20,6 @@ export interface StudioApp {
+ 	is_standard: 0 | 1
+ 	/**	Frappe App : Target Frappe App for export */
+ 	frappe_app?: string
+-	/**	Build Bundle on Publish : Check — a database app can be built with Vite instead of
+-	 * compiled in the browser */
+-	build_on_publish?: 0 | 1
+ }
+ 
+ export type NewStudioApp = Pick<StudioApp, "app_title" | "route" | "app_name"> & {

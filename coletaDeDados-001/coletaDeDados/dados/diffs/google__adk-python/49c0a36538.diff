@@ -1,0 +1,650 @@
+diff --git a/src/google/adk/apps/compaction.py b/src/google/adk/apps/compaction.py
+index 59f75524..ca6ae8f5 100644
+--- a/src/google/adk/apps/compaction.py
++++ b/src/google/adk/apps/compaction.py
+@@ -15,6 +15,7 @@
+ from __future__ import annotations
+ 
+ import logging
++from typing import AsyncGenerator
+ 
+ from google.genai import types
+ 
+@@ -443,7 +444,7 @@ async def _run_compaction_for_sliding_window(
+     session_service: BaseSessionService,
+     *,
+     skip_token_compaction: bool = False,
+-):
++) -> AsyncGenerator[Event, None]:
+   """Runs compaction for SlidingWindowCompactor.
+ 
+   This method implements the sliding window compaction logic. It determines
+@@ -521,16 +522,21 @@ async def _run_compaction_for_sliding_window(
+   Args:
+     app: The application instance.
+     session: The session containing events to compact.
+-    session_service: The session service for appending events.
++    session_service: The session service, used by the token-threshold fallback.
+     skip_token_compaction: Whether to skip token-threshold compaction.
++
++  Yields:
++    The sliding-window compaction event, if one is produced. The caller (the
++    runner loop) is responsible for appending it to the session, so that
++    persistence of this event stays at the runtime's synchronization point.
+   """
+   events = session.events
+   if not events:
+-    return None
++    return
+ 
+   config = app.events_compaction_config
+   if config is None:
+-    return None
++    return
+ 
+   # Prefer token-threshold compaction if configured and triggered.
+   if not skip_token_compaction and _has_token_threshold_config(config):
+@@ -538,13 +544,13 @@ async def _run_compaction_for_sliding_window(
+         app, session, session_service
+     )
+     if token_compacted:
+-      return None
++      return
+ 
+   if not _has_sliding_window_config(config):
+-    return None
++    return
+ 
+   if config.compaction_interval is None or config.overlap_size is None:
+-    return None
++    return
+ 
+   # Find the last compaction event and its range.
+   last_compacted_end_timestamp = 0.0
+@@ -573,7 +579,7 @@ async def _run_compaction_for_sliding_window(
+   ]
+ 
+   if len(new_invocation_ids) < config.compaction_interval:
+-    return None  # Not enough new invocations to trigger compaction.
++    return  # Not enough new invocations to trigger compaction.
+ 
+   # Determine the range of invocations to compact.
+   # The end of the compaction range is the last of the new invocations.
+@@ -613,13 +619,13 @@ async def _run_compaction_for_sliding_window(
+       events_to_compact = _longest_self_contained_prefix(events_to_compact)
+ 
+   if not events_to_compact:
+-    return None
++    return
+ 
+   if app.root_agent is None:
+-    return None
++    return
+   _ensure_compaction_summarizer(config=config, agent=app.root_agent)
+   if config.summarizer is None:
+-    return None
++    return
+ 
+   compaction_event = await _summarize_events_with_trace(
+       session=session,
+@@ -627,6 +633,6 @@ async def _run_compaction_for_sliding_window(
+       events_to_compact=events_to_compact,
+       trigger='sliding_window',
+   )
+-  if compaction_event:
+-    await session_service.append_event(session=session, event=compaction_event)
+   logger.debug('Event compactor finished.')
++  if compaction_event:
++    yield compaction_event
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index 9802801d..d5718e4c 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -584,12 +584,18 @@ class Runner:
+           logger.debug('Running event compactor.')
+           from google.adk.apps.compaction import _run_compaction_for_sliding_window
+ 
+-          await _run_compaction_for_sliding_window(
+-              self.app,
+-              session,
+-              self.session_service,
+-              skip_token_compaction=ic.token_compaction_checked,
+-          )
++          async with aclosing(
++              _run_compaction_for_sliding_window(
++                  self.app,
++                  session,
++                  self.session_service,
++                  skip_token_compaction=ic.token_compaction_checked,
++              )
++          ) as compaction_events:
++            async for compaction_event in compaction_events:
++              await self.session_service.append_event(
++                  session=session, event=compaction_event
++              )
+ 
+   async def _run_node_live(
+       self,
+@@ -1130,12 +1136,18 @@ class Runner:
+           logger.debug('Running event compactor.')
+           from google.adk.apps.compaction import _run_compaction_for_sliding_window
+ 
+-          await _run_compaction_for_sliding_window(
+-              self.app,
+-              invocation_context.session,
+-              self.session_service,
+-              skip_token_compaction=invocation_context.token_compaction_checked,
+-          )
++          async with aclosing(
++              _run_compaction_for_sliding_window(
++                  self.app,
++                  invocation_context.session,
++                  self.session_service,
++                  skip_token_compaction=invocation_context.token_compaction_checked,
++              )
++          ) as compaction_events:
++            async for compaction_event in compaction_events:
++              await self.session_service.append_event(
++                  session=invocation_context.session, event=compaction_event
++              )
+ 
+     async with aclosing(_run_with_trace(new_message, invocation_id)) as agen:
+       async for event in agen:
+diff --git a/tests/unittests/apps/test_compaction.py b/tests/unittests/apps/test_compaction.py
+index 1f146e6c..2f53e1e9 100644
+--- a/tests/unittests/apps/test_compaction.py
++++ b/tests/unittests/apps/test_compaction.py
+@@ -212,15 +212,93 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         invocation_id=Event.new_id(),
+     )
+ 
++  async def _run_sliding_window(self, app, session, session_service, **kwargs):
++    """Drains the sliding-window generator, appending like the runner loop.
++
++    Compaction now yields its event instead of appending it, so the runner is
++    the single append site. This mirrors that behavior so the existing append
++    assertions still exercise the produce-then-persist path.
++    """
++    async for compaction_event in _run_compaction_for_sliding_window(
++        app, session, session_service, **kwargs
++    ):
++      await session_service.append_event(
++          session=session, event=compaction_event
++      )
++
+   async def test_run_compaction_for_sliding_window_no_events(self):
+     app = App(name='test', root_agent=Mock(spec=BaseAgent))
+     session = Session(app_name='test', user_id='u1', id='s1', events=[])
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+     self.mock_compactor.maybe_summarize_events.assert_not_called()
+     self.mock_session_service.append_event.assert_not_called()
+ 
++  async def test_sliding_window_yields_event_without_appending(self):
++    app = App(
++        name='test',
++        root_agent=Mock(spec=BaseAgent),
++        events_compaction_config=EventsCompactionConfig(
++            summarizer=self.mock_compactor,
++            compaction_interval=2,
++            overlap_size=1,
++        ),
++    )
++    events = [
++        self._create_event(1.0, 'inv1', 'e1'),
++        self._create_event(2.0, 'inv2', 'e2'),
++        self._create_event(3.0, 'inv3', 'e3'),
++        self._create_event(4.0, 'inv4', 'e4'),
++    ]
++    session = Session(app_name='test', user_id='u1', id='s1', events=events)
++    mock_compacted_event = self._create_compacted_event(
++        1.0, 4.0, 'Summary inv1-inv4'
++    )
++    self.mock_compactor.maybe_summarize_events.return_value = (
++        mock_compacted_event
++    )
++
++    yielded = [
++        event
++        async for event in _run_compaction_for_sliding_window(
++            app, session, self.mock_session_service
++        )
++    ]
++
++    # The compaction event is yielded to the caller (the runner loop), and the
++    # function itself never appends -- persistence is the runner's job.
++    self.assertEqual(yielded, [mock_compacted_event])
++    self.mock_session_service.append_event.assert_not_called()
++
++  async def test_sliding_window_yields_nothing_when_no_compaction(self):
++    app = App(
++        name='test',
++        root_agent=Mock(spec=BaseAgent),
++        events_compaction_config=EventsCompactionConfig(
++            summarizer=self.mock_compactor,
++            compaction_interval=3,
++            overlap_size=1,
++        ),
++    )
++    session = Session(
++        app_name='test',
++        user_id='u1',
++        id='s1',
++        events=[
++            self._create_event(1.0, 'inv1', 'e1'),
++            self._create_event(2.0, 'inv2', 'e2'),
++        ],
++    )
++
++    yielded = [
++        event
++        async for event in _run_compaction_for_sliding_window(
++            app, session, self.mock_session_service
++        )
++    ]
++
++    self.assertEqual(yielded, [])
++    self.mock_session_service.append_event.assert_not_called()
++
+   async def test_run_compaction_for_sliding_window_not_enough_new_invocations(
+       self,
+   ):
+@@ -243,9 +321,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+             self._create_event(2.0, 'inv2', 'e2'),
+         ],
+     )
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+     self.mock_compactor.maybe_summarize_events.assert_not_called()
+     self.mock_session_service.append_event.assert_not_called()
+ 
+@@ -274,9 +350,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     # Expected events to compact: inv1, inv2, inv3, inv4
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+@@ -326,9 +400,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     # New invocations are inv3, inv4, inv5 (3 new) > threshold (2).
+     # Overlap size is 1, so start from 1 inv before inv3, which is inv2.
+@@ -361,9 +433,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+ 
+     self.mock_compactor.maybe_summarize_events.return_value = None
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     self.mock_compactor.maybe_summarize_events.assert_called_once()
+     self.mock_session_service.append_event.assert_not_called()
+@@ -483,9 +553,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -535,9 +603,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -581,9 +647,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -618,7 +682,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         ],
+     )
+ 
+-    await _run_compaction_for_sliding_window(
++    await self._run_sliding_window(
+         app,
+         session,
+         self.mock_session_service,
+@@ -662,9 +726,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -714,9 +776,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -769,9 +829,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -830,9 +888,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1021,9 +1077,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1058,9 +1112,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         )
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     appended_event = self.mock_session_service.append_event.call_args[1][
+         'event'
+@@ -1104,9 +1156,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1143,9 +1193,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         )
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     appended_event = self.mock_session_service.append_event.call_args[1][
+         'event'
+@@ -1188,9 +1236,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1294,9 +1340,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1333,9 +1377,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1374,9 +1416,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1415,9 +1455,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1447,9 +1485,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+     ]
+     session = Session(app_name='test', user_id='u1', id='s1', events=events)
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     self.mock_compactor.maybe_summarize_events.assert_not_called()
+     self.mock_session_service.append_event.assert_not_called()
+@@ -1483,9 +1519,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1525,9 +1559,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1565,9 +1597,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1676,9 +1706,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1727,9 +1755,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1772,9 +1798,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1815,9 +1839,7 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
+         mock_compacted_event
+     )
+ 
+-    await _run_compaction_for_sliding_window(
+-        app, session, self.mock_session_service
+-    )
++    await self._run_sliding_window(app, session, self.mock_session_service)
+ 
+     compacted_events_arg = self.mock_compactor.maybe_summarize_events.call_args[
+         1
+@@ -1929,7 +1951,10 @@ async def test_run_compaction_for_sliding_window_adds_summary_trace(
+   )
+   session_service = AsyncMock(spec=BaseSessionService)
+ 
+-  await _run_compaction_for_sliding_window(app, session, session_service)
++  async for _ in _run_compaction_for_sliding_window(
++      app, session, session_service
++  ):
++    pass
+ 
+   spans = span_exporter.get_finished_spans()
+   summary_span = next(
+diff --git a/tests/unittests/apps/test_compaction_runner_e2e.py b/tests/unittests/apps/test_compaction_runner_e2e.py
+index 0a6f0632..a1f6a515 100644
+--- a/tests/unittests/apps/test_compaction_runner_e2e.py
++++ b/tests/unittests/apps/test_compaction_runner_e2e.py
+@@ -150,3 +150,63 @@ async def test_runner_compaction_does_not_break_execution():
+       if part.function_call is not None:
+         prompt_call_ids.append(part.function_call.id)
+   assert "call-1" in prompt_call_ids
++
++
++@pytest.mark.asyncio
++async def test_runner_appends_sliding_window_compaction_event():
++  """The runner loop, not compaction, persists the sliding-window event.
++
++  Compaction now yields its event and the runner is the single append site.
++  With a sliding-window config (no token threshold), the full ``run_async``
++  path must leave a compaction event persisted in the session -- proving the
++  runner performed the append the compaction function no longer does.
++  """
++  agent_model = testing_utils.MockModel.create(responses=["final answer"])
++  agent = Agent(name="agent", model=agent_model)
++  app = App(
++      name="test_app",
++      root_agent=agent,
++      events_compaction_config=EventsCompactionConfig(
++          compaction_interval=2,
++          overlap_size=0,
++          summarizer=LlmEventSummarizer(
++              llm=testing_utils.MockModel.create(responses=["summary"])
++          ),
++      ),
++  )
++  session_service = InMemorySessionService()
++  session = await session_service.create_session(
++      app_name="test_app", user_id="u1", session_id="s1"
++  )
++  events = [
++      Event(
++          timestamp=1.0,
++          invocation_id="inv1",
++          author="user",
++          content=Content(role="user", parts=[Part(text="hello")]),
++      ),
++      Event(
++          timestamp=2.0,
++          invocation_id="inv2",
++          author="user",
++          content=Content(role="user", parts=[Part(text="world")]),
++      ),
++  ]
++  for event in events:
++    await session_service.append_event(session=session, event=event)
++
++  runner = Runner(app=app, session_service=session_service)
++  async for _ in runner.run_async(
++      user_id="u1", session_id="s1", new_message=None
++  ):
++    pass
++
++  refreshed = await session_service.get_session(
++      app_name="test_app", user_id="u1", session_id="s1"
++  )
++  compaction_events = [
++      event for event in refreshed.events if event.actions.compaction
++  ]
++  assert (
++      compaction_events
++  ), "runner did not append the sliding-window compaction event"

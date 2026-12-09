@@ -1,0 +1,446 @@
+diff --git a/frappe/core/report/postgres_index_suggestions/__init__.py b/frappe/core/report/postgres_index_suggestions/__init__.py
+deleted file mode 100644
+index e69de29bb2..0000000000
+diff --git a/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.js b/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.js
+deleted file mode 100644
+index 04c6d0481b..0000000000
+--- a/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.js
++++ /dev/null
+@@ -1,13 +0,0 @@
+-// Copyright (c) 2025, Frappe Technologies and contributors
+-// For license information, please see license.txt
+-
+-frappe.query_reports["Postgres Index Suggestions"] = {
+-	filters: [
+-		{
+-			fieldname: "min_rows",
+-			label: __("Minimum Rows"),
+-			fieldtype: "Int",
+-			default: 10000,
+-		},
+-	],
+-};
+diff --git a/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.json b/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.json
+deleted file mode 100644
+index 66a6a7440c..0000000000
+--- a/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.json
++++ /dev/null
+@@ -1,27 +0,0 @@
+-{
+- "add_total_row": 0,
+- "columns": [],
+- "creation": "2025-01-01 00:00:00.000000",
+- "disable_prepared_report": 0,
+- "disabled": 0,
+- "docstatus": 0,
+- "doctype": "Report",
+- "filters": [],
+- "idx": 0,
+- "is_standard": "Yes",
+- "modified": "2025-01-01 00:00:00.000000",
+- "modified_by": "Administrator",
+- "module": "Core",
+- "name": "Postgres Index Suggestions",
+- "owner": "Administrator",
+- "prepared_report": 0,
+- "query": "",
+- "ref_doctype": "System Settings",
+- "report_name": "Postgres Index Suggestions",
+- "report_type": "Script Report",
+- "roles": [
+-  {
+-   "role": "System Manager"
+-  }
+- ]
+-}
+diff --git a/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.py b/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.py
+deleted file mode 100644
+index 931a77ec25..0000000000
+--- a/frappe/core/report/postgres_index_suggestions/postgres_index_suggestions.py
++++ /dev/null
+@@ -1,134 +0,0 @@
+-# Copyright (c) 2025, Frappe Technologies and contributors
+-# For license information, please see license.txt
+-
+-import re
+-from collections import Counter, defaultdict
+-
+-import frappe
+-from frappe import _
+-from frappe.modules.utils import get_doctype_app_map
+-from frappe.utils import cint
+-
+-# columns never worth suggesting a standalone index on: the primary key, the child-table linkage
+-# columns frappe already covers, and the standard ordering/audit columns that appear in almost
+-# every query's ORDER BY and would otherwise drown out the meaningful filter columns.
+-SKIP_COLUMNS = {
+-	"name",
+-	"parent",
+-	"parenttype",
+-	"parentfield",
+-	"docstatus",
+-	"idx",
+-	"creation",
+-	"modified",
+-	"modified_by",
+-	"owner",
+-}
+-FROM_TABLE = re.compile(r'FROM\s+"(tab[^"]+)"', re.IGNORECASE)
+-PREDICATE = re.compile(r'"(\w+)"\s*(?:=|<|>|<=|>=|!=|<>|\bIN\b|\bLIKE\b|\bBETWEEN\b)', re.IGNORECASE)
+-ORDER_BY = re.compile(r'ORDER BY\s+"(\w+)"', re.IGNORECASE)
+-
+-
+-def get_columns():
+-	return [
+-		{"label": _("Table"), "fieldname": "table_name", "fieldtype": "Data", "width": 260},
+-		{"label": _("App"), "fieldname": "app", "fieldtype": "Data", "width": 110},
+-		{"label": _("Rows"), "fieldname": "rows", "fieldtype": "Int", "width": 100},
+-		{"label": _("Seq Scans"), "fieldname": "seq_scan", "fieldtype": "Int", "width": 100},
+-		{"label": _("Rows / Seq Scan"), "fieldname": "rows_per_seq_scan", "fieldtype": "Int", "width": 120},
+-		{"label": _("Index Scans"), "fieldname": "idx_scan", "fieldtype": "Int", "width": 100},
+-		{"label": _("Suggested Columns"), "fieldname": "suggestion", "fieldtype": "Data", "width": 300},
+-	]
+-
+-
+-def execute(filters=None):
+-	frappe.only_for("System Manager")
+-	if frappe.db.db_type != "postgres":
+-		frappe.throw(_("This report is only available on PostgreSQL sites."))
+-
+-	min_rows = cint((filters or {}).get("min_rows")) or 10000
+-	# pg_stat_user_tables is always available (no extension). Tables read mostly via sequential
+-	# scans -- and big enough to matter -- are the ones that most likely need an index.
+-	data = frappe.db.sql(
+-		"""
+-		SELECT
+-			relname AS table_name,
+-			n_live_tup AS rows,
+-			seq_scan,
+-			(seq_tup_read / nullif(seq_scan, 0))::bigint AS rows_per_seq_scan,
+-			coalesce(idx_scan, 0) AS idx_scan
+-		FROM pg_stat_user_tables
+-		WHERE seq_scan > coalesce(idx_scan, 0)
+-			AND n_live_tup >= %(min_rows)s
+-			AND seq_tup_read > 0
+-		ORDER BY seq_tup_read DESC
+-		LIMIT 50
+-		""",
+-		{"min_rows": min_rows},
+-		as_dict=True,
+-	)
+-
+-	suggestions = _suggested_columns({row["table_name"] for row in data})
+-	app_map = get_doctype_app_map()
+-	for row in data:
+-		table = row["table_name"]
+-		columns = suggestions.get(table)
+-		row["suggestion"] = _("Consider indexing: {0}").format(", ".join(columns)) if columns else ""
+-		# relname is the physical table (e.g. "tabSales Invoice"); map it back to the owning app
+-		row["app"] = app_map.get(table[3:]) if table.startswith("tab") else None
+-
+-	return get_columns(), data
+-
+-
+-def _suggested_columns(tables: set) -> dict:
+-	"""For each table, the columns its queries most often filter or sort on that aren't already an
+-	index's leading key -- mined from pg_stat_statements. Empty if the extension isn't enabled."""
+-	try:
+-		statements = frappe.db.sql(
+-			"""
+-			SELECT query, calls
+-			FROM pg_stat_statements s
+-			JOIN pg_database d ON d.oid = s.dbid
+-			WHERE d.datname = current_database()
+-			"""
+-		)
+-	except Exception:
+-		# pg_stat_statements not installed -- fall back to no column-level suggestions.
+-		frappe.db.rollback()
+-		return {}
+-
+-	indexed = _leading_indexed_columns(tables)
+-	usage = defaultdict(Counter)
+-	for query, calls in statements:
+-		# Only single-table queries: a column in a JOIN can't be attributed to one table reliably.
+-		if " JOIN " in f" {query.upper()} ":
+-			continue
+-		match = FROM_TABLE.search(query)
+-		if not match or match.group(1) not in tables:
+-			continue
+-		table = match.group(1)
+-		referenced = set(PREDICATE.findall(query)) | set(ORDER_BY.findall(query))
+-		for column in referenced - SKIP_COLUMNS - indexed.get(table, set()):
+-			usage[table][column] += calls or 1
+-
+-	return {table: [column for column, _count in counter.most_common(3)] for table, counter in usage.items()}
+-
+-
+-def _leading_indexed_columns(tables: set) -> dict:
+-	"""The columns already usable as an index's leading key, per table -- so we don't re-suggest them."""
+-	indexed = defaultdict(set)
+-	if not tables:
+-		return indexed
+-	rows = frappe.db.sql(
+-		"""
+-		SELECT t.relname AS table_name, a.attname AS column_name
+-		FROM pg_index ix
+-		JOIN pg_class t ON t.oid = ix.indrelid
+-		JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ix.indkey[0]
+-		WHERE t.relname IN %(tables)s
+-		""",
+-		{"tables": tuple(tables)},
+-	)
+-	for table_name, column_name in rows:
+-		indexed[table_name].add(column_name)
+-	return indexed
+diff --git a/frappe/core/report/postgres_query_stats/__init__.py b/frappe/core/report/postgres_query_stats/__init__.py
+deleted file mode 100644
+index e69de29bb2..0000000000
+diff --git a/frappe/core/report/postgres_query_stats/postgres_query_stats.json b/frappe/core/report/postgres_query_stats/postgres_query_stats.json
+deleted file mode 100644
+index b9b2542330..0000000000
+--- a/frappe/core/report/postgres_query_stats/postgres_query_stats.json
++++ /dev/null
+@@ -1,27 +0,0 @@
+-{
+- "add_total_row": 0,
+- "columns": [],
+- "creation": "2025-01-01 00:00:00.000000",
+- "disable_prepared_report": 0,
+- "disabled": 0,
+- "docstatus": 0,
+- "doctype": "Report",
+- "filters": [],
+- "idx": 0,
+- "is_standard": "Yes",
+- "modified": "2025-01-01 00:00:00.000000",
+- "modified_by": "Administrator",
+- "module": "Core",
+- "name": "Postgres Query Stats",
+- "owner": "Administrator",
+- "prepared_report": 0,
+- "query": "",
+- "ref_doctype": "System Settings",
+- "report_name": "Postgres Query Stats",
+- "report_type": "Script Report",
+- "roles": [
+-  {
+-   "role": "System Manager"
+-  }
+- ]
+-}
+diff --git a/frappe/core/report/postgres_query_stats/postgres_query_stats.py b/frappe/core/report/postgres_query_stats/postgres_query_stats.py
+deleted file mode 100644
+index 483a5ae01e..0000000000
+--- a/frappe/core/report/postgres_query_stats/postgres_query_stats.py
++++ /dev/null
+@@ -1,126 +0,0 @@
+-# Copyright (c) 2025, Frappe Technologies and contributors
+-# For license information, please see license.txt
+-
+-import re
+-
+-from psycopg2.errors import ObjectNotInPrerequisiteState
+-
+-import frappe
+-from frappe import _
+-from frappe.modules.utils import get_doctype_app_map
+-from frappe.utils import cint
+-
+-# frappe quotes table identifiers, so tables appear as "tabDoctype Name" in the normalized query text
+-TABLE_IN_QUERY = re.compile(r'"tab([^"]+)"')
+-SAVE_POINT = "postgres_query_stats"
+-
+-
+-def get_columns():
+-	return [
+-		{"label": _("Query"), "fieldname": "query", "fieldtype": "Data", "width": 520},
+-		{"label": _("App"), "fieldname": "app", "fieldtype": "Data", "width": 110},
+-		{"label": _("Calls"), "fieldname": "calls", "fieldtype": "Int", "width": 90},
+-		{"label": _("Total (ms)"), "fieldname": "total_ms", "fieldtype": "Float", "width": 120},
+-		{"label": _("Mean (ms)"), "fieldname": "mean_ms", "fieldtype": "Float", "width": 110},
+-		{"label": _("Rows"), "fieldname": "rows", "fieldtype": "Int", "width": 90},
+-		{"label": _("Cache Hit %"), "fieldname": "cache_hit_pct", "fieldtype": "Percent", "width": 110},
+-	]
+-
+-
+-def execute(filters=None):
+-	frappe.only_for("System Manager")
+-	if frappe.db.db_type != "postgres":
+-		frappe.throw(_("This report is only available on PostgreSQL sites."))
+-
+-	data = get_query_stats(cint((filters or {}).get("limit")) or 50)
+-
+-	app_map = get_doctype_app_map()
+-	for row in data:
+-		# pg_stat_statements returns "<insufficient privilege>" for queries run by other roles,
+-		# or NULL if the text was evicted. The datatable eats the angle brackets as an HTML tag,
+-		# so relabel those so the cell is never blank.
+-		text = row.get("query") or ""
+-		row["app"] = _apps_in_query(text, app_map)
+-		if not text or (text.startswith("<") and text.endswith(">")):
+-			row["query"] = text.strip("<>") or "(query text unavailable)"
+-
+-	return get_columns(), data
+-
+-
+-def get_query_stats(limit: int) -> list[dict]:
+-	"""Top queries by total execution time, or a message naming the missing setup step."""
+-	frappe.db.savepoint(SAVE_POINT)
+-	try:
+-		# scope to current_database() so a shared cluster only shows this site's queries
+-		data = frappe.db.sql(
+-			"""
+-			SELECT
+-				query,
+-				calls,
+-				round(total_exec_time::numeric, 2) AS total_ms,
+-				round(mean_exec_time::numeric, 2) AS mean_ms,
+-				rows,
+-				round(100.0 * shared_blks_hit
+-					/ nullif(shared_blks_hit + shared_blks_read, 0), 1) AS cache_hit_pct
+-			FROM pg_stat_statements s
+-			JOIN pg_database d ON d.oid = s.dbid
+-			WHERE d.datname = current_database()
+-			ORDER BY total_exec_time DESC
+-			LIMIT %(limit)s
+-			""",
+-			{"limit": limit},
+-			as_dict=True,
+-		)
+-	except Exception as exception:
+-		# postgres aborts the whole transaction on a failed statement. Undo just this query so
+-		# the checks below, and the caller's error reporting, still have a usable connection --
+-		# a plain rollback would also discard unrelated work done earlier in the request.
+-		frappe.db.rollback(save_point=SAVE_POINT)
+-		_throw_missing_setup_step(exception)
+-	else:
+-		frappe.db.release_savepoint(SAVE_POINT)
+-		return data
+-
+-
+-def _throw_missing_setup_step(exception: Exception) -> None:
+-	"""Name the pg_stat_statements setup steps the administrator is missing."""
+-	if isinstance(exception, ObjectNotInPrerequisiteState):
+-		frappe.throw(
+-			_(
+-				"pg_stat_statements is enabled in this site's database but not loaded on the server. "
+-				"A PostgreSQL administrator must add 'pg_stat_statements' to shared_preload_libraries "
+-				"and restart PostgreSQL."
+-			)
+-		)
+-
+-	# Only a missing pg_stat_statements view means the extension isn't enabled. Re-raise
+-	# anything else (privilege error, connection drop, a future column rename) so it is not
+-	# misreported as "extension not installed".
+-	if not frappe.db.is_table_missing(exception):
+-		raise exception
+-
+-	# the site role cannot read shared_preload_libraries, so name both steps
+-	frappe.throw(
+-		_(
+-			"pg_stat_statements is not enabled in this site's database. A PostgreSQL superuser must "
+-			"run CREATE EXTENSION pg_stat_statements; in this database. If 'pg_stat_statements' is "
+-			"not in shared_preload_libraries yet, also add it there and restart PostgreSQL."
+-		)
+-	)
+-
+-
+-def _apps_in_query(query: str, app_map: dict) -> str:
+-	"""Best-effort: the app(s) owning the frappe tables a query touches, joined for display."""
+-	apps = {app_map.get(doctype) for doctype in TABLE_IN_QUERY.findall(query)}
+-	return ", ".join(sorted(app for app in apps if app))
+-
+-
+-@frappe.whitelist()
+-def reset_stats():
+-	frappe.only_for("System Manager")
+-	if frappe.db.db_type == "postgres":
+-		# Scope the reset to THIS site's database -- the unqualified reset wipes stats for every
+-		# database in the cluster, clobbering other sites. Scoped form needs PostgreSQL 12+.
+-		frappe.db.sql(
+-			"SELECT pg_stat_statements_reset(0, (SELECT oid FROM pg_database WHERE datname = current_database()), 0)"
+-		)
+diff --git a/frappe/core/report/postgres_query_stats/test_postgres_query_stats.py b/frappe/core/report/postgres_query_stats/test_postgres_query_stats.py
+deleted file mode 100644
+index 8c451ab4c3..0000000000
+--- a/frappe/core/report/postgres_query_stats/test_postgres_query_stats.py
++++ /dev/null
+@@ -1,57 +0,0 @@
+-# Copyright (c) 2025, Frappe Technologies and contributors
+-# For license information, please see license.txt
+-
+-import unittest
+-
+-from psycopg2.errors import ObjectNotInPrerequisiteState
+-
+-import frappe
+-from frappe.core.report.postgres_query_stats.postgres_query_stats import get_query_stats
+-from frappe.tests import IntegrationTestCase
+-
+-STATS_TABLE = "pg_stat_statements s"
+-
+-
+-@unittest.skipUnless(frappe.db.db_type == "postgres", "pg_stat_statements is PostgreSQL only")
+-class TestPostgresQueryStats(IntegrationTestCase):
+-	def fail_stats_query(self, exception: Exception | None = None):
+-		"""Stand in for PostgreSQL: abort the transaction for real, then raise `exception`,
+-		or the driver's missing-relation error when none is given."""
+-		real_sql = frappe.db.sql
+-
+-		def sql(query, *args, **kwargs):
+-			if STATS_TABLE not in str(query):
+-				return real_sql(query, *args, **kwargs)
+-			# abort the transaction through the driver, skipping frappe's query error logging
+-			try:
+-				frappe.db._cursor.execute("SELECT 1 FROM pg_stat_statements_not_loaded")
+-			except Exception as missing_relation:
+-				raise (exception or missing_relation) from None
+-
+-		frappe.db.sql = sql
+-		self.addCleanup(lambda: delattr(frappe.db, "sql"))
+-
+-	def test_preload_library_missing_names_the_setup_step(self):
+-		self.fail_stats_query(ObjectNotInPrerequisiteState("pg_stat_statements must be loaded"))
+-
+-		with self.assertRaises(frappe.ValidationError) as raised:
+-			get_query_stats(50)
+-
+-		self.assertIn("shared_preload_libraries", str(raised.exception))
+-		# the savepoint rollback must leave the connection usable for the rest of the request
+-		self.assertEqual(frappe.db.sql("SELECT 1")[0][0], 1)
+-
+-	def test_missing_view_names_the_setup_steps(self):
+-		self.fail_stats_query()
+-
+-		with self.assertRaises(frappe.ValidationError) as raised:
+-			get_query_stats(50)
+-
+-		self.assertIn("CREATE EXTENSION pg_stat_statements", str(raised.exception))
+-		self.assertEqual(frappe.db.sql("SELECT 1")[0][0], 1)
+-
+-	def test_unrelated_failure_is_reraised(self):
+-		self.fail_stats_query(RuntimeError("connection reset"))
+-
+-		with self.assertRaises(RuntimeError):
+-			get_query_stats(50)
+diff --git a/frappe/database/postgres/setup_db.py b/frappe/database/postgres/setup_db.py
+index 1b0e44635d..66f4af1ae3 100644
+--- a/frappe/database/postgres/setup_db.py
++++ b/frappe/database/postgres/setup_db.py
+@@ -42,14 +42,7 @@ def setup_database():
+ 		db_conn.commit()
+ 		db_conn.sql("end")
+ 		db_conn.sql(f'GRANT ALL ON SCHEMA {db_conn.db_schema} TO "{frappe.conf.db_user}"')
+-		db_conn.sql("end")  # persist the schema grant before the best-effort setup below
+-		# Best-effort setup for the Postgres Query Stats report: skip silently if the extension
+-		# is unavailable or the root role cannot create it.
+-		try:
+-			db_conn.sql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
+-			db_conn.sql("end")
+-		except Exception:
+-			db_conn.rollback()
++		db_conn.sql("end")  # persist the schema grant
+ 	finally:
+ 		db_conn.close()
+ 

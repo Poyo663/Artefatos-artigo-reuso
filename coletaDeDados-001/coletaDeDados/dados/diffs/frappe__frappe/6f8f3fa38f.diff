@@ -1,0 +1,817 @@
+diff --git a/frappe/studio/ai/agent/selectors.py b/frappe/studio/ai/agent/selectors.py
+index 98104d168a..932638db4b 100644
+--- a/frappe/studio/ai/agent/selectors.py
++++ b/frappe/studio/ai/agent/selectors.py
+@@ -11,7 +11,7 @@ from collections.abc import Iterator
+ 
+ def child_blocks(block: dict) -> Iterator[dict]:
+ 	"""A block's direct child blocks: its `children` PLUS blocks nested in named slots
+-	(componentSlots[<name>].slotContent when that content is a block list). Slotted blocks
++	(componentSlots[<name>].slotContent). Slotted blocks
+ 	are real children of the block — walking only `children` makes them unreachable for
+ 	selection and ref-validation."""
+ 	for child in block.get("children") or []:
+diff --git a/frappe/studio/ai/agent/tools/blocks.py b/frappe/studio/ai/agent/tools/blocks.py
+index 9bbce86972..c1b70b35bb 100644
+--- a/frappe/studio/ai/agent/tools/blocks.py
++++ b/frappe/studio/ai/agent/tools/blocks.py
+@@ -151,7 +151,7 @@ add_block = Tool(
+ 					},
+ 					"slots": {
+ 						"type": "object",
+-						"description": 'NAMED slots (only for components that expose them): {"<slotName>": [ child block objects ]} — each value is a list of blocks in this same schema, or a raw HTML string. Use "c" for default-slot content; use "slots" only for named slots.',
++						"description": 'NAMED slots (only for components that expose them): {"<slotName>": [ child block objects ]} — each value is a list of blocks in this same schema. Use "c" for default-slot content; use "slots" only for named slots.',
+ 					},
+ 				},
+ 				"required": ["name"],
+@@ -210,11 +210,11 @@ set_slot = Tool(
+ 	description=(
+ 		"Fill a NAMED slot of a block that ALREADY EXISTS on the page — the component-specific slots "
+ 		"a frappe-ui component exposes beyond its default slot (e.g. a card's header/footer, a custom "
+-		"prefix/suffix). Replaces that slot's content. Provide EITHER 'blocks' (a list of block "
+-		"definitions in the add_block schema — they get their ids on the canvas, so bake any bindings/"
+-		"events into their props) OR 'html' (a raw HTML string). For default-slot content, add children "
+-		"with add_block instead; for a block you are CREATING this turn, put named slots in its add_block "
+-		"'slots' field rather than calling this."
++		"prefix/suffix). Replaces that slot's content with 'blocks' (a list of block definitions in the "
++		"add_block schema — they get their ids on the canvas, so bake any bindings/events into their "
++		"props). A slot only holds blocks: for a text label use a TextBlock. For default-slot content, "
++		"add children with add_block instead; for a block you are CREATING this turn, put named slots in "
++		"its add_block 'slots' field rather than calling this."
+ 	),
+ 	parameters={
+ 		"type": "object",
+@@ -229,12 +229,8 @@ set_slot = Tool(
+ 				"description": "Block definitions to place in the slot (add_block schema, recursively). Do NOT include ids.",
+ 				"items": {"type": "object"},
+ 			},
+-			"html": {
+-				"type": "string",
+-				"description": "Raw HTML for the slot, as an alternative to 'blocks'.",
+-			},
+ 		},
+-		"required": ["component_id", "slot_name"],
++		"required": ["component_id", "slot_name", "blocks"],
+ 	},
+ )
+ 
+diff --git a/frappe/studio/ai/block_codec.py b/frappe/studio/ai/block_codec.py
+index 012c105ea2..136686469f 100644
+--- a/frappe/studio/ai/block_codec.py
++++ b/frappe/studio/ai/block_codec.py
+@@ -62,9 +62,9 @@ class BlockCodec:
+ 
+ 	@staticmethod
+ 	def _compress_slots(slots: dict, depth: int) -> dict:
+-		"""Compact componentSlots to {slotName: [compact blocks] | "html string"}. Slot
+-		children use the SAME compact shape as `c` (recurse), and the derived slotId/
+-		parentBlockId are dropped (the client regenerates them). Empty slots are omitted."""
++		"""Compact componentSlots to {slotName: [compact blocks]}. Slot children use the SAME
++		compact shape as `c` (recurse), and the derived slotId/parentBlockId are dropped (the
++		client regenerates them). Empty slots are omitted."""
+ 		out = {}
+ 		for name, slot in slots.items():
+ 			if not isinstance(slot, dict):
+@@ -74,24 +74,19 @@ class BlockCodec:
+ 				blocks = [BlockCodec.compress(b, depth + 1) for b in content if isinstance(b, dict)]
+ 				if blocks:
+ 					out[name] = blocks
+-			elif isinstance(content, str) and content.strip():
+-				out[name] = content
+ 		return out
+ 
+ 	@staticmethod
+ 	def _expand_slots(slots: dict) -> dict:
+-		"""Expand compact slots ({slotName: [blocks] | "html"}) into componentSlots. slotId/
++		"""Expand compact slots ({slotName: [blocks]}) into componentSlots. slotId/
+ 		parentBlockId are backfilled by the frontend Block constructor (initializeSlots)."""
+ 		out = {}
+ 		if not isinstance(slots, dict):
+ 			return out
+ 		for name, content in slots.items():
+-			if isinstance(content, list):
+-				slot_content = [BlockCodec.expand(b) for b in content if isinstance(b, dict)]
+-			elif isinstance(content, str):
+-				slot_content = content
+-			else:
++			if not isinstance(content, list):
+ 				continue
++			slot_content = [BlockCodec.expand(b) for b in content if isinstance(b, dict)]
+ 			out[name] = {"slotName": name, "slotContent": slot_content}
+ 		return out
+ 
+diff --git a/frappe/studio/ai/prompts.py b/frappe/studio/ai/prompts.py
+index 85512b211c..05441895c4 100644
+--- a/frappe/studio/ai/prompts.py
++++ b/frappe/studio/ai/prompts.py
+@@ -123,7 +123,7 @@ BLOCK_SCHEMA = """BLOCK SCHEMA (each block is a JSON object with these optional
+ - "events": { }                 — event handlers, eventName → JS script, e.g. {"click":"counter.value++"}. Variables are refs (write with .value); the script also sees data sources and route/router.
+ - "visibility": "expr"          — render the block only when a {{ }} expression is truthy, e.g. "{{ todos.data.length > 0 }}"
+ - "c": [ ]                       — children list (array of block objects). These are the block's DEFAULT-slot content (e.g. a Dialog's body, a ContextMenu's target surface).
+-- "slots": { }                  — NAMED slots only, for components that expose them: {"<slotName>": [ ...child block objects... ]} (each value is a block list in THIS same schema, or a raw HTML string). Default content goes in "c" — use "slots" only for a component's named slots. On an EXISTING block, fill a named slot with set_slot(component_id, slot_name, blocks) and drop a wrong one with remove_slot(component_id, slot_name).
++- "slots": { }                  — NAMED slots only, for components that expose them: {"<slotName>": [ ...child block objects... ]} (each value is a block list in THIS same schema — a slot holds blocks only, so use a TextBlock for a plain label). Default content goes in "c" — use "slots" only for a component's named slots. On an EXISTING block, fill a named slot with set_slot(component_id, slot_name, blocks) and drop a wrong one with remove_slot(component_id, slot_name).
+   NAMED SLOTS RULE: use ONLY a component's real slot names — the ones listed after `# slots:` in its catalog entry below. NEVER invent a slot name (e.g. Sidebar's footer is called "footer-items", not "footer"); content placed in a slot the component doesn't declare silently does not render. If a component shows no `# slots:`, treat it as having none — use its props or default-slot "c".
+ 
+ ROOT BLOCK — the page root is:
+diff --git a/frappe/studio/build.py b/frappe/studio/build.py
+index 83afcbc119..9a219daddd 100644
+--- a/frappe/studio/build.py
++++ b/frappe/studio/build.py
+@@ -180,9 +180,10 @@ class StudioAppBuilder:
+ 
+ 		if slots := block.get("componentSlots"):
+ 			for slot in slots.values():
+-				if isinstance(slot.get("slotContent"), str):
++				content = slot.get("slotContent")
++				if not isinstance(content, list):
+ 					continue
+-				for slot_child in slot.get("slotContent"):
++				for slot_child in content:
+ 					self._add_block_components(slot_child)
+ 
+ 	def _add_studio_components(self, block: dict):
+diff --git a/frappe/studio/doctype/studio_app/test_studio_app.py b/frappe/studio/doctype/studio_app/test_studio_app.py
+index 9caeac22d4..9c5f78b422 100644
+--- a/frappe/studio/doctype/studio_app/test_studio_app.py
++++ b/frappe/studio/doctype/studio_app/test_studio_app.py
+@@ -74,8 +74,8 @@ class TestStudioAppBuilder(FrappeTestCase):
+ 		self.assertIn("Dialog", builder.components)
+ 		self.assertIn("TextInput", builder.components)
+ 
+-	def test_handles_string_slot_content(self):
+-		"""String slot content should be gracefully skipped without errors."""
++	def test_handles_non_block_slot_content(self):
++		"""Legacy string slot content should be gracefully skipped without errors."""
+ 		app = make_studio_app(app_title="Str Slot App", app_name="str-slot-app")
+ 		blocks = json.dumps(
+ 			[
+diff --git a/frappe/studio/doctype/studio_page/patches/migrate_slot_content_to_blocks.py b/frappe/studio/doctype/studio_page/patches/migrate_slot_content_to_blocks.py
+new file mode 100644
+index 0000000000..d559d563c0
+--- /dev/null
++++ b/frappe/studio/doctype/studio_page/patches/migrate_slot_content_to_blocks.py
+@@ -0,0 +1,69 @@
++"""Slots now hold blocks only — string/HTML slot content is no longer rendered.
++
++Convert every leftover string into an equivalent block so existing pages keep their
++content: markup becomes an HTML block, plain text a TextBlock.
++"""
++
++import re
++
++import frappe
++
++HTML_PATTERN = re.compile(r"<[a-z][\s\S]*>", re.IGNORECASE)
++
++
++def execute():
++	pages = frappe.get_all("Studio Page", fields=["name", "blocks", "draft_blocks"])
++	for page in pages:
++		updates = {}
++		for field in ("blocks", "draft_blocks"):
++			blocks = frappe.parse_json(page.get(field) or "[]")
++			if blocks and migrate_blocks(blocks):
++				updates[field] = frappe.as_json(blocks)
++		if updates:
++			frappe.get_doc("Studio Page", page.name).update(updates).save()
++
++	components = frappe.get_all("Studio Component", fields=["name", "block"])
++	for component in components:
++		block = frappe.parse_json(component.get("block") or "{}")
++		if block and migrate_blocks([block]):
++			frappe.get_doc("Studio Component", component.name).update({"block": frappe.as_json(block)}).save()
++
++
++def migrate_blocks(blocks) -> bool:
++	"""Rewrite string slot content in place. Returns True if anything changed."""
++	migrated = False
++	for block in blocks:
++		if not isinstance(block, dict):
++			continue
++
++		for slot_name, slot in (block.get("componentSlots") or {}).items():
++			content = slot.get("slotContent") if isinstance(slot, dict) else None
++			if isinstance(content, list):
++				migrated = migrate_blocks(content) or migrated
++			elif isinstance(content, str):
++				slot["slotContent"] = as_blocks(content, slot_name)
++				migrated = True
++
++		migrated = migrate_blocks(block.get("children") or []) or migrated
++
++	return migrated
++
++
++def as_blocks(content: str, slot_name: str) -> list[dict]:
++	if not content.strip():
++		return []
++
++	if HTML_PATTERN.search(content):
++		component_name, props = "HTML", {"html": content}
++	else:
++		component_name, props = "TextBlock", {"text": content, "tag": "p"}
++
++	return [
++		{
++			"componentId": f"{component_name}-{frappe.generate_hash(length=9)}",
++			"componentName": component_name,
++			"componentProps": props,
++			"children": [],
++			"parentSlotName": slot_name,
++		}
++	]
+diff --git a/frappe/studio/doctype/studio_page/studio_page.py b/frappe/studio/doctype/studio_page/studio_page.py
+index 8979c24d4e..b65a076fca 100644
+--- a/frappe/studio/doctype/studio_page/studio_page.py
++++ b/frappe/studio/doctype/studio_page/studio_page.py
+@@ -164,9 +164,10 @@ class StudioPage(Document):
+ 
+ 			if slots := block.get("componentSlots"):
+ 				for slot in slots.values():
+-					if isinstance(slot.get("slotContent"), str):
++					content = slot.get("slotContent")
++					if not isinstance(content, list):
+ 						continue
+-					for slot_child in slot.get("slotContent"):
++					for slot_child in content:
+ 						add_component(slot_child)
+ 
+ 		def get_root_block(blocks):
+diff --git a/frappe/studio/patches.txt b/frappe/studio/patches.txt
+index 5c4b63beaa..cf53f16c91 100644
+--- a/frappe/studio/patches.txt
++++ b/frappe/studio/patches.txt
+@@ -15,4 +15,5 @@ studio.studio.doctype.studio_page.patches.migrate_watchers_to_page_script
+ studio.studio.doctype.studio_page.patches.migrate_espresso_color_tokens_v2
+ studio.studio.doctype.studio_page.patches.migrate_text_size_tokens_v2
+ studio.studio.doctype.studio_page.patches.migrate_event_actions_to_script
+-studio.studio.doctype.studio_ai_session.patches.migrate_ai_session_messages_to_doctype
+\ No newline at end of file
++studio.studio.doctype.studio_ai_session.patches.migrate_ai_session_messages_to_doctype
++studio.studio.doctype.studio_page.patches.migrate_slot_content_to_blocks
+\ No newline at end of file
+diff --git a/studio/src/components/AppComponent.vue b/studio/src/components/AppComponent.vue
+index 84b80063db..d766481c87 100644
+--- a/studio/src/components/AppComponent.vue
++++ b/studio/src/components/AppComponent.vue
+@@ -21,21 +21,13 @@
+ 				:key="slotName"
+ 				v-slot:[slotName]="slotProps"
+ 			>
+-				<template v-if="Array.isArray(slot.slotContent)">
+-					<SlotScopeProvider :scope="slotProps">
+-						<AppComponent
+-							v-for="slotBlock in slot.slotContent"
+-							:block="slotBlock"
+-							:key="slotBlock.componentId"
+-						/>
+-					</SlotScopeProvider>
+-				</template>
+-				<template v-else-if="isHTML(slot.slotContent)">
+-					<component :is="{ template: slot.slotContent }" v-bind="slotProps" />
+-				</template>
+-				<template v-else v-bind="slotProps">
+-					{{ slot.slotContent }}
+-				</template>
++				<SlotScopeProvider :scope="slotProps">
++					<AppComponent
++						v-for="slotBlock in slot.slotContent"
++						:block="slotBlock"
++						:key="slotBlock.componentId"
++					/>
++				</SlotScopeProvider>
+ 			</template>
+ 
+ 			<AppComponent v-for="child in block?.children" :key="child.componentId" :block="child" />
+@@ -62,7 +54,7 @@ import Block from "@/utils/block"
+ import { computed, onMounted, ref, useAttrs, inject, type ComputedRef, h } from "vue"
+ import type { ComponentPublicInstance } from "vue"
+ import { createResource } from "frappe-ui"
+-import { getComponentRoot, isHTML, isObjectEmpty } from "@/utils/helpers"
++import { getComponentRoot, isObjectEmpty } from "@/utils/helpers"
+ import { useScreenSize } from "@/utils/useScreenSize"
+ import { isDynamicValue } from "@/utils/code"
+ import { resolveEventListener } from "@/utils/eventModifiers"
+diff --git a/studio/src/components/ComponentContextMenu.vue b/studio/src/components/ComponentContextMenu.vue
+index ff73cfad4d..dd698a27bf 100644
+--- a/studio/src/components/ComponentContextMenu.vue
++++ b/studio/src/components/ComponentContextMenu.vue
+@@ -17,17 +17,14 @@ import { ref, Ref } from "vue"
+ import { vOnClickOutside } from "@vueuse/components"
+ import ContextMenu from "@/components/ContextMenu.vue"
+ import Block from "@/utils/block"
+-import useStudioStore from "@/stores/studioStore"
+ import useCanvasStore from "@/stores/canvasStore"
+ import useComponentEditorStore from "@/stores/componentEditorStore"
+ import type { ContextMenuOption } from "@/types"
+-import { isObjectEmpty } from "@/utils/helpers"
+ import { getBlockCopy, getComponentBlock } from "@/utils/serializer"
+ import getBlockTemplate from "@/utils/blockTemplate"
+ import FormDialog from "@/components/FormDialog.vue"
+ import { toast } from "frappe-ui"
+ 
+-const store = useStudioStore()
+ const canvasStore = useCanvasStore()
+ 
+ const contextMenuVisible = ref(false)
+@@ -129,15 +126,6 @@ const contextMenuOptions: ContextMenuOption[] = [
+ 			return !block.value.isRoot() && Boolean(block.value.getParentBlock())
+ 		},
+ 	},
+-	{
+-		label: "Edit Slot",
+-		action: () => {
+-			store.showSlotEditorDialog = true
+-		},
+-		condition: () =>
+-			!isObjectEmpty(block.value.componentSlots) &&
+-			block.value.isSlotEditable(canvasStore.activeCanvas?.selectedSlot),
+-	},
+ 	{
+ 		label: "Save as Component",
+ 		action: () => {
+diff --git a/studio/src/components/ComponentEditor.vue b/studio/src/components/ComponentEditor.vue
+index 91fc94b75a..874b5c82f9 100644
+--- a/studio/src/components/ComponentEditor.vue
++++ b/studio/src/components/ComponentEditor.vue
+@@ -60,39 +60,13 @@
+ 			</div>
+ 		</template>
+ 	</div>
+-
+-	<Dialog
+-		v-if="canvasStore.activeCanvas?.selectedSlot?.slotId"
+-		v-model="store.showSlotEditorDialog"
+-		class="overscroll-none"
+-		:title="`Edit #${canvasStore.activeCanvas?.selectedSlot?.slotName} slot for ${block.componentName}`"
+-		size="3xl"
+-	>
+-		<template #default>
+-			<Code
+-				:modelValue="block.getSlotContent(canvasStore.activeCanvas?.selectedSlot?.slotName) || ''"
+-				language="html"
+-				height="60vh"
+-				:showSaveButton="true"
+-				@save="
+-					(val) => {
+-						if (!canvasStore.activeCanvas?.selectedSlot) return
+-						props.block.updateSlot(canvasStore.activeCanvas?.selectedSlot?.slotName, val)
+-						store.showSlotEditorDialog = false
+-					}
+-				"
+-			/>
+-		</template>
+-	</Dialog>
+ </template>
+ 
+ <script setup lang="ts">
+ import { ref, computed, onMounted, Ref, watchEffect, nextTick, inject, watch } from "vue"
+-import { Dialog } from "frappe-ui"
+ import BoxResizer from "@/components/BoxResizer.vue"
+ import PaddingHandler from "@/components/PaddingHandler.vue"
+ import MarginHandler from "@/components/MarginHandler.vue"
+-import Code from "@/components/Code.vue"
+ import LucideRepeat from "~icons/lucide/repeat"
+ 
+ import Block from "@/utils/block"
+diff --git a/studio/src/components/ComponentLayers.vue b/studio/src/components/ComponentLayers.vue
+index 3f4c164e15..1c84d2cfd9 100644
+--- a/studio/src/components/ComponentLayers.vue
++++ b/studio/src/components/ComponentLayers.vue
+@@ -119,7 +119,7 @@
+ 								:style="{ paddingLeft: `${childIndent}px` }"
+ 							>
+ 								<FeatherIcon
+-									v-if="isSlotExpandable(slot, element)"
++									v-if="isSlotExpandable(slot)"
+ 									:name="isSlotExpanded(slot) ? 'chevron-down' : 'chevron-right'"
+ 									class="h-3 w-3"
+ 									@click.stop="toggleSlotExpanded(slot)"
+@@ -128,7 +128,7 @@
+ 								<span class="min-h-[1em] min-w-[2em] truncate" :title="slot.slotName">#{{ slotName }}</span>
+ 							</div>
+ 
+-							<div v-if="Array.isArray(slot.slotContent) && isSlotExpanded(slot)">
++							<div v-if="isSlotExpanded(slot)">
+ 								<ComponentLayers :blocks="slot.slotContent" ref="slotLayer" :indent="slotIndent" />
+ 							</div>
+ 						</div>
+@@ -252,8 +252,8 @@ const isSlotExpanded = (slot: Slot) => {
+ 	return expandedSlots.value.has(slot.slotId)
+ }
+ 
+-const isSlotExpandable = (slot: Slot, block: Block) => {
+-	return !block.isSlotEditable(slot) && slot.slotContent?.length > 0
++const isSlotExpandable = (slot: Slot) => {
++	return slot.slotContent.length > 0
+ }
+ 
+ const toggleSlotExpanded = (slot: Slot) => {
+@@ -387,10 +387,7 @@ const moveBlockAdjacent = (draggedBlock: Block, targetBlock: Block, position: "b
+ 	draggedBlock.parentBlock = targetParent
+ 	if (targetBlock.isSlotBlock()) {
+ 		draggedBlock.parentSlotName = targetBlock.parentSlotName
+-		let slotContent = targetParent.getSlotContent(targetBlock.parentSlotName!)
+-		if (Array.isArray(slotContent)) {
+-			slotContent.splice(insertIndex, 0, draggedBlock)
+-		}
++		targetParent.getSlotContent(targetBlock.parentSlotName!)?.splice(insertIndex, 0, draggedBlock)
+ 	} else {
+ 		delete draggedBlock.parentSlotName
+ 		targetParent.children.splice(insertIndex, 0, draggedBlock)
+diff --git a/studio/src/components/ComponentProperties.vue b/studio/src/components/ComponentProperties.vue
+index 1646ee0af9..84f22676f7 100644
+--- a/studio/src/components/ComponentProperties.vue
++++ b/studio/src/components/ComponentProperties.vue
+@@ -22,30 +22,15 @@
+ 					</Combobox>
+ 				</template>
+ 
+-				<div class="flex flex-col gap-3" v-if="!isObjectEmpty(block?.componentSlots)">
++				<div class="flex flex-col gap-2" v-if="!isObjectEmpty(block?.componentSlots)">
+ 					<div
+ 						v-for="(slot, name) in block?.componentSlots"
+ 						:key="name"
+-						class="flex w-full flex-row justify-between"
++						class="flex w-full items-center justify-between gap-2"
+ 					>
+-						<div class="flex w-full cursor-pointer items-center justify-between gap-2">
+-							<div class="relative w-full">
+-								<InlineInput
+-									:label="name"
+-									type="textarea"
+-									:modelValue="getSlotContent(slot)"
+-									@update:modelValue="(slotContent) => block?.updateSlot(name, slotContent)"
+-									:disabled="Array.isArray(slot.slotContent)"
+-								/>
+-								<Badge
+-									v-if="Array.isArray(slot.slotContent)"
+-									variant="subtle"
+-									theme="blue"
+-									class="absolute left-2 top-8"
+-								>
+-									Component Tree
+-								</Badge>
+-							</div>
++						<span class="text-base text-ink-gray-8">#{{ name }}</span>
++						<div class="flex items-center gap-2">
++							<span class="text-sm text-ink-gray-5">{{ getSlotSummary(slot) }}</span>
+ 							<Button variant="subtle" size="sm" icon="lucide-x" @click="block?.removeSlot(name)" />
+ 						</div>
+ 					</div>
+@@ -105,7 +90,6 @@ import Block from "@/utils/block"
+ import { getComponentSlots } from "@/utils/components"
+ import PropsEditor from "@/components/PropsEditor.vue"
+ import ObjectEditor from "@/components/ObjectEditor.vue"
+-import InlineInput from "@/components/InlineInput.vue"
+ import EmptyState from "@/components/EmptyState.vue"
+ import type { Slot } from "@/types"
+ import { isObjectEmpty } from "@/utils/helpers"
+@@ -142,11 +126,10 @@ watchEffect(async () => {
+ 	componentSlots.value = slots.map((slot) => slot.name)
+ })
+ 
+-const getSlotContent = (slot: Slot) => {
+-	if (!slot.slotContent) return ""
+-	else if (typeof slot.slotContent === "string") return slot.slotContent
+-	// hack to show the clear button for slot blocks
+-	return " "
++const getSlotSummary = (slot: Slot) => {
++	const count = slot.slotContent.length
++	if (!count) return "Empty"
++	return count === 1 ? "1 block" : `${count} blocks`
+ }
+ 
+ const sections: Record<string, { condition?: any; collapsed?: any; searchKeyWords: string }> = {
+diff --git a/studio/src/components/SearchBlock.vue b/studio/src/components/SearchBlock.vue
+index e6c80b3964..3bff2e96ed 100644
+--- a/studio/src/components/SearchBlock.vue
++++ b/studio/src/components/SearchBlock.vue
+@@ -435,9 +435,7 @@ const searchWithFilters = (searchTerm: string): Block[] => {
+ 
+ 		if (block.componentSlots) {
+ 			Object.values(block.componentSlots).forEach((slot) => {
+-				if (Array.isArray(slot.slotContent)) {
+-					slot.slotContent.forEach((child) => searchInBlock(child))
+-				}
++				slot.slotContent.forEach((child) => searchInBlock(child))
+ 			})
+ 		}
+ 	}
+diff --git a/studio/src/components/StudioComponent.vue b/studio/src/components/StudioComponent.vue
+index aa399b1eea..b66778e687 100644
+--- a/studio/src/components/StudioComponent.vue
++++ b/studio/src/components/StudioComponent.vue
+@@ -37,41 +37,25 @@
+ 				:key="slotName"
+ 				v-slot:[slotName]="slotProps"
+ 			>
+-				<template v-if="Array.isArray(slot.slotContent)">
+-					<SlotScopeProvider :scope="slotProps">
+-						<StudioComponent
+-							v-for="slotBlock in slot?.slotContent"
+-							:key="slotBlock.componentId"
+-							:block="slotBlock"
+-							:class="slotClasses"
+-							:data-slot-id="slot.slotId"
+-							:data-slot-name="slotName"
+-							:data-component-id="block.componentId"
+-						/>
+-					</SlotScopeProvider>
+-				</template>
+-				<template v-else-if="isHTML(slot.slotContent)">
+-					<component
+-						v-memo="[slot.slotContent]"
+-						:is="{ template: slot.slotContent }"
++				<SlotScopeProvider v-if="slot.slotContent.length" :scope="slotProps">
++					<StudioComponent
++						v-for="slotBlock in slot.slotContent"
++						:key="slotBlock.componentId"
++						:block="slotBlock"
+ 						:class="slotClasses"
+ 						:data-slot-id="slot.slotId"
+ 						:data-slot-name="slotName"
+ 						:data-component-id="block.componentId"
+-						v-bind="slotProps"
+ 					/>
+-				</template>
+-				<template v-else>
+-					<div
+-						:class="[slotClasses, !slot.slotContent ? 'min-h-5 w-full' : '']"
+-						:data-slot-id="slot.slotId"
+-						:data-slot-name="slotName"
+-						:data-component-id="block.componentId"
+-						v-bind="slotProps"
+-					>
+-						{{ slot.slotContent }}
+-					</div>
+-				</template>
++				</SlotScopeProvider>
++				<!-- drop target for an empty slot -->
++				<div
++					v-else
++					:class="[slotClasses, 'min-h-5 w-full']"
++					:data-slot-id="slot.slotId"
++					:data-slot-name="slotName"
++					:data-component-id="block.componentId"
++				/>
+ 			</template>
+ 
+ 			<StudioComponent
+@@ -124,7 +108,7 @@ import { customVueComponentsRegistry } from "@/globals"
+ 
+ import Block from "@/utils/block"
+ import useCanvasStore from "@/stores/canvasStore"
+-import { getComponentRoot, isHTML, isObjectEmpty } from "@/utils/helpers"
++import { getComponentRoot, isObjectEmpty } from "@/utils/helpers"
+ import { isDynamicValue } from "@/utils/code"
+ 
+ import type { CanvasProps } from "@/types/StudioCanvas"
+diff --git a/studio/src/components/ai/toolDispatch.ts b/studio/src/components/ai/toolDispatch.ts
+index 1c09356f4a..50027c23bb 100644
+--- a/studio/src/components/ai/toolDispatch.ts
++++ b/studio/src/components/ai/toolDispatch.ts
+@@ -131,15 +131,11 @@ export class ToolDispatcher {
+ 		newParent.addChild(options, typeof args.index === "number" ? args.index : null)
+ 	}
+ 
+-	/** Fill a named slot of an existing block. `html` sets a raw-string slot; `blocks`
+-	 * replaces the slot with expanded child blocks (their ids are assigned on the canvas). */
++	/** Fill a named slot of an existing block, replacing it with expanded child blocks
++	 * (their ids are assigned on the canvas). */
+ 	private setSlot(args: Record<string, any>) {
+ 		const block = this.ctx.getCanvas()?.findBlock(args.component_id)
+ 		if (!block || !args.slot_name) return
+-		if (typeof args.html === "string") {
+-			block.updateSlot(args.slot_name, args.html)
+-			return
+-		}
+ 		if (Array.isArray(args.blocks)) {
+ 			if (!block.getSlot(args.slot_name)) block.addSlot(args.slot_name)
+ 			block.getSlot(args.slot_name).slotContent = []
+diff --git a/studio/src/stores/studioStore.ts b/studio/src/stores/studioStore.ts
+index e53382c724..c07744ebab 100644
+--- a/studio/src/stores/studioStore.ts
++++ b/studio/src/stores/studioStore.ts
+@@ -53,7 +53,6 @@ const useStudioStore = defineStore("store", () => {
+ 	const componentContextMenu = ref<InstanceType<typeof ComponentContextMenu> | null>(null)
+ 
+ 	// dialogs
+-	const showSlotEditorDialog = ref(false)
+ 	const showSearchBlock = ref(false)
+ 	const showStudioSettingsDialog = ref(false)
+ 	const showPageOptions = ref(false)
+@@ -598,7 +597,6 @@ const useStudioStore = defineStore("store", () => {
+ 		mode,
+ 		componentContextMenu,
+ 		// dialogs
+-		showSlotEditorDialog,
+ 		showSearchBlock,
+ 		showStudioSettingsDialog,
+ 		showPageOptions,
+diff --git a/studio/src/types/index.ts b/studio/src/types/index.ts
+index 8bd4a3ce67..58e016a0cf 100644
+--- a/studio/src/types/index.ts
++++ b/studio/src/types/index.ts
+@@ -42,7 +42,7 @@ export type StudioMode = "select" | "container"
+ export interface Slot {
+ 	slotId: string
+ 	slotName: string
+-	slotContent: string | Block[]
++	slotContent: Block[]
+ 	parentBlockId: string
+ }
+ 
+diff --git a/studio/src/utils/block.ts b/studio/src/utils/block.ts
+index e85016b5f5..c5e47ac3e5 100644
+--- a/studio/src/utils/block.ts
++++ b/studio/src/utils/block.ts
+@@ -159,14 +159,7 @@ class Block implements BlockOptions {
+ 		if (index === -1) return
+ 
+ 		if (child.isSlotBlock()) {
+-			let slotContent = this.getSlotContent(child.parentSlotName!)
+-			if (!Array.isArray(slotContent)) return
+-
+-			if (slotContent.length === 1) {
+-				this.updateSlot(child.parentSlotName!, "")
+-			} else {
+-				slotContent.splice(index, 1)
+-			}
++			this.getSlotContent(child.parentSlotName!)?.splice(index, 1)
+ 		} else {
+ 			this.children.splice(index, 1)
+ 		}
+@@ -185,9 +178,8 @@ class Block implements BlockOptions {
+ 
+ 	getChildIndex(child: Block) {
+ 		if (child.parentSlotName) {
+-			return (
+-				this.getSlotContent(child.parentSlotName) as Block[]
+-			)?.findIndex((block) => block.componentId === child.componentId)
++			return this.getSlotContent(child.parentSlotName)
++				?.findIndex((block) => block.componentId === child.componentId)
+ 		}
+ 		return this.children.findIndex((block) => block.componentId === child.componentId)
+ 	}
+@@ -197,10 +189,8 @@ class Block implements BlockOptions {
+ 		const child = this.children.find((block) => block.componentId === componentId)
+ 		if (child) return child
+ 		for (const slot of Object.values(this.componentSlots)) {
+-			if (Array.isArray(slot.slotContent)) {
+-				const found = slot.slotContent.find((block) => block.componentId === componentId)
+-				if (found) return found
+-			}
++			const found = slot.slotContent.find((block) => block.componentId === componentId)
++			if (found) return found
+ 		}
+ 		return null
+ 	}
+@@ -646,12 +636,11 @@ class Block implements BlockOptions {
+ 			}
+ 			slot.parentBlockId = this.componentId
+ 
+-			if (Array.isArray(slot.slotContent)) {
+-				slot.slotContent = slot.slotContent.map((block) => {
+-					block.parentBlock = this
+-					return reactive(new Block(block))
+-				})
+-			}
++			// legacy pages may carry string slot content; those are migrated, ignore any leftovers
++			slot.slotContent = (Array.isArray(slot.slotContent) ? slot.slotContent : []).map((block) => {
++				block.parentBlock = this
++				return reactive(new Block(block))
++			})
+ 		})
+ 	}
+ 
+@@ -659,7 +648,7 @@ class Block implements BlockOptions {
+ 		this.componentSlots[slotName] = {
+ 			slotName: slotName,
+ 			slotId: this.generateSlotId(slotName),
+-			slotContent: "",
++			slotContent: [],
+ 			parentBlockId: this.componentId
+ 		}
+ 		nextTick(() => {
+@@ -668,24 +657,16 @@ class Block implements BlockOptions {
+ 		})
+ 	}
+ 
+-	updateSlot(slotName: string, content: string | Block | BlockOptions, index?: number | null) {
+-		if (typeof content === "string") {
+-			this.componentSlots[slotName].slotContent = content
+-		} else {
+-			if (!Array.isArray(this.componentSlots[slotName].slotContent)) {
+-				this.componentSlots[slotName].slotContent = []
+-			}
+-
+-			// for top-level blocks inside a slot
+-			content.parentSlotName = slotName
+-			content.parentBlock = this
+-			const slotContent = this.componentSlots[slotName].slotContent as Block[]
+-			index = this.getValidIndex(index, slotContent.length)
+-			const childBlock = reactive(new Block(content))
+-			slotContent.splice(index, 0, childBlock)
+-			childBlock.selectBlock()
+-			return childBlock
+-		}
++	updateSlot(slotName: string, content: Block | BlockOptions, index?: number | null) {
++		// for top-level blocks inside a slot
++		content.parentSlotName = slotName
++		content.parentBlock = this
++		const slotContent = this.componentSlots[slotName].slotContent
++		index = this.getValidIndex(index, slotContent.length)
++		const childBlock = reactive(new Block(content))
++		slotContent.splice(index, 0, childBlock)
++		childBlock.selectBlock()
++		return childBlock
+ 	}
+ 
+ 	removeSlot(slotName: string) {
+@@ -708,16 +689,6 @@ class Block implements BlockOptions {
+ 		return `${this.componentId}:${slotName}`
+ 	}
+ 
+-	isSlotEditable(slot: Slot | undefined | null) {
+-		if (!slot) return false
+-
+-		return Boolean(
+-			!this.isRoot()
+-			&& slot.slotId
+-			&& typeof slot.slotContent === "string"
+-		)
+-	}
+-
+ 	isSlotBlock() {
+ 		return Boolean(this.parentSlotName)
+ 	}
+diff --git a/studio/src/utils/blockCodec.ts b/studio/src/utils/blockCodec.ts
+index cf2ad19382..138b4b6c71 100644
+--- a/studio/src/utils/blockCodec.ts
++++ b/studio/src/utils/blockCodec.ts
+@@ -26,8 +26,8 @@ export function expandBlock(node: Record<string, any>): BlockOptions {
+ 	return block
+ }
+ 
+-/** Expand the compact `slots` map ({slotName: [compact blocks] | "html string"}) into Studio
+- * componentSlots. slotId/parentBlockId are backfilled by the Block constructor (initializeSlots).
++/** Expand the compact `slots` map ({slotName: [compact blocks]}) into Studio componentSlots.
++ * slotId/parentBlockId are backfilled by the Block constructor (initializeSlots).
+  * Mirrors BlockCodec._expand_slots. */
+ function expandSlots(slots: Record<string, any> | undefined): Record<string, any> {
+ 	const out: Record<string, any> = {}
+@@ -35,8 +35,6 @@ function expandSlots(slots: Record<string, any> | undefined): Record<string, any
+ 	for (const [name, content] of Object.entries(slots)) {
+ 		if (Array.isArray(content)) {
+ 			out[name] = { slotName: name, slotContent: content.map(expandBlock) }
+-		} else if (typeof content === "string") {
+-			out[name] = { slotName: name, slotContent: content }
+ 		}
+ 	}
+ 	return out
+diff --git a/studio/src/utils/serializer.ts b/studio/src/utils/serializer.ts
+index 0239098fa3..ca5761354e 100644
+--- a/studio/src/utils/serializer.ts
++++ b/studio/src/utils/serializer.ts
+@@ -104,10 +104,8 @@ function getBlockInstance(options: BlockOptions | string, retainId = true): Bloc
+ 
+ 			// clear componentId of slot children
+ 			for (let slot of Object.values(block.componentSlots || {})) {
+-				if (Array.isArray(slot.slotContent)) {
+-					for (let child of slot.slotContent) {
+-						deleteComponentId(child)
+-					}
++				for (let child of slot.slotContent || []) {
++					deleteComponentId(child)
+ 				}
+ 			}
+ 		}
+@@ -153,9 +151,7 @@ function getBlockCopyWithoutParent(block: BlockOptions | Block) {
+ 
+ 	// remove parentBlock reference for slot children
+ 	for (const slot of Object.values(blockCopy.componentSlots || {})) {
+-		if (Array.isArray(slot.slotContent)) {
+-			slot.slotContent = slot.slotContent.map((child) => getBlockCopyWithoutParent(child))
+-		}
++		slot.slotContent = slot.slotContent.map(getBlockCopyWithoutParent) as Block[]
+ 	}
+ 
+ 	return blockCopy
+diff --git a/studio/src/utils/useCanvasUtils.ts b/studio/src/utils/useCanvasUtils.ts
+index f031f89aff..6a39e3321f 100644
+--- a/studio/src/utils/useCanvasUtils.ts
++++ b/studio/src/utils/useCanvasUtils.ts
+@@ -85,10 +85,8 @@ export function useCanvasUtils(
+ 
+ 			if (block.componentSlots) {
+ 				for (const slot of Object.values(block.componentSlots)) {
+-					if (Array.isArray(slot.slotContent)) {
+-						const found = findBlock(componentId, slot.slotContent)
+-						if (found) return found
+-					}
++					const found = findBlock(componentId, slot.slotContent)
++					if (found) return found
+ 				}
+ 			}
+ 		}

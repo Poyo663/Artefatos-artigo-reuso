@@ -1,0 +1,155 @@
+diff --git a/frappe/query_builder/custom_functions.py b/frappe/query_builder/custom_functions.py
+index 446a4df2d2..6b6dd137ab 100644
+--- a/frappe/query_builder/custom_functions.py
++++ b/frappe/query_builder/custom_functions.py
+@@ -1,12 +1,50 @@
+ from pypika import functions as fn
++from pypika.utils import builder
+ 
+ 
+ 
+ class GROUP_CONCAT(fn.DistinctOptionFunction):
+-    def __init__(self, col, alias=None):
+-        super(GROUP_CONCAT, self).__init__("GROUP_CONCAT", col, alias=alias)
++	def __init__(self, col, alias=None):
++		super(GROUP_CONCAT, self).__init__("GROUP_CONCAT", col, alias=alias)
+ 
+ 
+ class STRING_AGG(fn.DistinctOptionFunction):
+-    def __init__(self, col, val=",", alias=None):
+-        super(STRING_AGG, self).__init__("STRING_AGG", col, val, alias=alias)
++	def __init__(self, col, val=",", alias=None):
++		super(STRING_AGG, self).__init__("STRING_AGG", col, val, alias=alias)
++
++class Match(fn.DistinctOptionFunction):
++	def __init__(self, col, *args, **kwargs):
++		alias = kwargs.get("alias")
++		super(Match, self).__init__(" MATCH", col, *args, alias=alias)
++		self._Against = False
++
++	def get_function_sql(self, **kwargs):
++		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
++
++		# n = len(self.name) + 1
++		if self._Against:
++			return s + f" AGAINST ('+{self._Against}*' IN BOOLEAN MODE)"
++		return s
++
++	@builder
++	def Against(self, b):
++		self._Against = b
++
++
++class TO_TSVECTOR(fn.DistinctOptionFunction):
++	def __init__(self, col, *args, **kwargs):
++		alias = kwargs.get("alias")
++		super(TO_TSVECTOR, self).__init__("TO_TSVECTOR", col, *args, alias=alias)
++		self._PLAINTO_TSQUERY = False
++
++	def get_function_sql(self, **kwargs):
++		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
++
++		# n = len(self.name) + 1
++		if self._PLAINTO_TSQUERY:
++			return s + f" @@ PLAINTO_TSQUERY('{self._PLAINTO_TSQUERY}')"
++		return s
++
++	@builder
++	def Against(self, b):
++		self._PLAINTO_TSQUERY = b
+diff --git a/frappe/query_builder/qb.py b/frappe/query_builder/qb.py
+index fb92eed56b..2c1e3e103a 100644
+--- a/frappe/query_builder/qb.py
++++ b/frappe/query_builder/qb.py
+@@ -2,7 +2,7 @@ from pypika import MySQLQuery, Order, PostgreSQLQuery
+ from pypika import functions as fn
+ from pypika import terms
+ from pypika.queries import Schema, Table
+-from .custom_functions import GROUP_CONCAT, STRING_AGG
++import frappe.query_builder.custom_functions as SpecialFuncs
+ 
+ def qb(db_type):
+ 	if not db_type:
+@@ -15,6 +15,7 @@ class common:
+ 	terms = terms
+ 	desc = Order.desc
+ 	Schema = Schema
++
+ 	@staticmethod
+ 	def Table(classname:str, *args, **kwargs):
+ 		if not classname.startswith("__"):
+@@ -23,7 +24,9 @@ class common:
+ 
+ class MariaDB(common, MySQLQuery,):
+ 	Field = terms.Field
+-	GROUP_CONCAT = GROUP_CONCAT
++	GROUP_CONCAT = SpecialFuncs.GROUP_CONCAT
++	Match = SpecialFuncs.Match
++
+ 
+ 	def __init__(self) -> None:
+ 		super().__init__()
+@@ -50,7 +53,8 @@ class MariaDB(common, MySQLQuery,):
+ class Postgres(common, PostgreSQLQuery,):
+ 	postgres_field = {"table_name": "relname", "table_rows": "n_tup_ins"}
+ 	information_schema_translation = {"tables": "pg_stat_all_tables"}
+-	GROUP_CONCAT = STRING_AGG
++	GROUP_CONCAT = SpecialFuncs.STRING_AGG
++	Match = SpecialFuncs.TO_TSVECTOR
+ 
+ 	def __init__(self) -> None:
+ 		super().__init__()
+diff --git a/frappe/utils/global_search.py b/frappe/utils/global_search.py
+index 6391fcf7ef..62db9d8e1b 100644
+--- a/frappe/utils/global_search.py
++++ b/frappe/utils/global_search.py
+@@ -423,39 +423,25 @@ def search(text, start=0, limit=20, doctype=""):
+ 		if not text:
+ 			continue
+ 
+-		conditions = '1=1'
+-		offset = ''
++		global_search = frappe.qb.Table("__global_search")
+ 
+-		mariadb_text = frappe.db.escape('+' + text + '*')
++		rank = frappe.qb.Match(global_search.content).Against(text).as_("rank")
+ 
+-		mariadb_fields = '`doctype`, `name`, `content`, MATCH (`content`) AGAINST ({} IN BOOLEAN MODE) AS rank'.format(mariadb_text)
+-		postgres_fields = '`doctype`, `name`, `content`, TO_TSVECTOR("content") @@ PLAINTO_TSQUERY({}) AS rank'.format(frappe.db.escape(text))
+-
+-		values = {}
++		q = (frappe.qb.from_(global_search)
++			.select(global_search.doctype,global_search.name,global_search.content,rank)
++			.orderby("rank", order=frappe.qb.desc)
++			.limit(limit))
+ 
+ 		if doctype:
+-			conditions = '`doctype` = %(doctype)s'
+-			values['doctype'] = doctype
++			q = q.where(global_search.doctype == doctype)
+ 		elif allowed_doctypes:
+-			conditions = '`doctype` IN %(allowed_doctypes)s'
+-			values['allowed_doctypes'] = tuple(allowed_doctypes)
++			q = q.where(global_search.doctype.isin(allowed_doctypes))
+ 
+ 		if int(start) > 0:
+-			offset = 'OFFSET {}'.format(start)
++			q = q.offset(int(start))
+ 
+-		common_query = """
+-				SELECT {fields}
+-				FROM `__global_search`
+-				WHERE {conditions}
+-				ORDER BY rank DESC
+-				LIMIT {limit}
+-				{offset}
+-			"""
+ 
+-		result = frappe.db.multisql({
+-				'mariadb': common_query.format(fields=mariadb_fields, conditions=conditions, limit=limit, offset=offset),
+-				'postgres': common_query.format(fields=postgres_fields, conditions=conditions, limit=limit, offset=offset)
+-			}, values=values, as_dict=True)
++		result = frappe.db.sql(q.get_sql(),as_dict=True)
+ 
+ 		results.extend(result)
+ 

@@ -1,0 +1,165 @@
+diff --git a/frappe/__init__.py b/frappe/__init__.py
+index 68a87e5226..f87807a7cb 100644
+--- a/frappe/__init__.py
++++ b/frappe/__init__.py
+@@ -207,7 +207,6 @@ def init(site: str, sites_path: str = ".", new_site: bool = False, force=False)
+ 			"read_only": False,
+ 		}
+ 	)
+-	local.rollback_observers = []
+ 	local.locked_documents = []
+ 	local.test_objects = {}
+ 
+diff --git a/frappe/commands/utils.py b/frappe/commands/utils.py
+index 03374986d4..e44009a886 100644
+--- a/frappe/commands/utils.py
++++ b/frappe/commands/utils.py
+@@ -623,7 +623,7 @@ frappe.db.connect()
+ 
+ 
+ def _console_cleanup():
+-	# Execute rollback_observers on console close
++	# Execute after_rollback on console close
+ 	frappe.db.rollback()
+ 	frappe.destroy()
+ 
+diff --git a/frappe/core/doctype/file/file.py b/frappe/core/doctype/file/file.py
+index 3728bd0af0..c4cefc7271 100755
+--- a/frappe/core/doctype/file/file.py
++++ b/frappe/core/doctype/file/file.py
+@@ -69,7 +69,7 @@ class File(Document):
+ 		else:
+ 			self.save_file(content=self.get_content())
+ 			self.flags.new_file = True
+-			frappe.local.rollback_observers.append(self)
++			frappe.db.after_rollback.add(self.on_rollback)
+ 
+ 	def after_insert(self):
+ 		if not self.is_folder:
+@@ -121,10 +121,16 @@ class File(Document):
+ 			self.add_comment_in_reference_doc("Attachment Removed", _("Removed {0}").format(self.file_name))
+ 
+ 	def on_rollback(self):
++		rollback_flags = ("new_file", "original_content", "original_path")
++
++		def pop_rollback_flags():
++			for flag in rollback_flags:
++				self.flags.pop(flag, None)
++
+ 		# following condition is only executed when an insert has been rolledback
+ 		if self.flags.new_file:
+ 			self._delete_file_on_disk()
+-			self.flags.pop("new_file")
++			pop_rollback_flags()
+ 			return
+ 
+ 		# if original_content flag is set, this rollback should revert the file to its original state
+@@ -139,14 +145,14 @@ class File(Document):
+ 			with open(file_path, mode) as f:
+ 				f.write(self.flags.original_content)
+ 				os.fsync(f.fileno())
+-				self.flags.pop("original_content")
++				pop_rollback_flags()
+ 
+ 		# used in case file path (File.file_url) has been changed
+ 		if self.flags.original_path:
+ 			target = self.flags.original_path["old"]
+ 			source = self.flags.original_path["new"]
+ 			shutil.move(source, target)
+-			self.flags.pop("original_path")
++			pop_rollback_flags()
+ 
+ 	def get_name_based_on_parent_folder(self) -> str | None:
+ 		if self.folder:
+@@ -218,7 +224,7 @@ class File(Document):
+ 		# Uses os.rename which is an atomic operation
+ 		shutil.move(source, target)
+ 		self.flags.original_path = {"old": source, "new": target}
+-		frappe.local.rollback_observers.append(self)
++		frappe.db.after_rollback.add(self.on_rollback)
+ 
+ 		self.file_url = updated_file_url
+ 		update_existing_file_docs(self)
+@@ -520,7 +526,7 @@ class File(Document):
+ 			f.write(self._content)
+ 			os.fsync(f.fileno())
+ 
+-		frappe.local.rollback_observers.append(self)
++		frappe.db.after_rollback.add(self.on_rollback)
+ 
+ 		return file_path
+ 
+diff --git a/frappe/core/doctype/file/test_file.py b/frappe/core/doctype/file/test_file.py
+index 51e065f710..bbe8bb6d1a 100644
+--- a/frappe/core/doctype/file/test_file.py
++++ b/frappe/core/doctype/file/test_file.py
+@@ -17,7 +17,7 @@ from frappe.core.api.file import (
+ 	move_file,
+ 	unzip_file,
+ )
+-from frappe.core.doctype.file.utils import get_extension
++from frappe.core.doctype.file.utils import delete_file, get_extension
+ from frappe.exceptions import ValidationError
+ from frappe.tests.utils import FrappeTestCase
+ from frappe.utils import get_files_path
+@@ -77,6 +77,16 @@ class TestSimpleFile(FrappeTestCase):
+ 		self.assertEqual(content, self.test_content)
+ 
+ 
++class TestFSRollbacks(FrappeTestCase):
++	def test_rollback_from_file_system(self):
++		file_name = content = frappe.generate_hash()
++		file = frappe.new_doc("File", file_name=file_name, content=content).insert()
++		self.assertTrue(file.exists_on_disk())
++
++		frappe.db.rollback()
++		self.assertFalse(file.exists_on_disk())
++
++
+ class TestBase64File(FrappeTestCase):
+ 	def setUp(self):
+ 		self.attached_to_doctype, self.attached_to_docname = make_test_doc()
+diff --git a/frappe/database/database.py b/frappe/database/database.py
+index ab752e0a6b..cd00e28554 100644
+--- a/frappe/database/database.py
++++ b/frappe/database/database.py
+@@ -125,7 +125,6 @@ class Database:
+ 		self.cur_db_name = self.user
+ 		self._conn = self.get_connection()
+ 		self._cursor = self._conn.cursor()
+-		frappe.local.rollback_observers = []
+ 
+ 		try:
+ 			if execution_timeout := get_query_execution_timeout():
+@@ -988,7 +987,6 @@ class Database:
+ 
+ 		self.after_commit.run()
+ 
+-		frappe.local.rollback_observers = []
+ 		self.flush_realtime_log()
+ 		enqueue_jobs_after_commit()
+ 		flush_local_link_count()
+@@ -1008,11 +1006,6 @@ class Database:
+ 
+ 			self.after_rollback.run()
+ 
+-			for obj in dict.fromkeys(frappe.local.rollback_observers):
+-				if hasattr(obj, "on_rollback"):
+-					obj.on_rollback()
+-			frappe.local.rollback_observers = []
+-
+ 			frappe.local.realtime_log = []
+ 			frappe.flags.enqueue_after_commit = []
+ 
+diff --git a/frappe/tests/utils.py b/frappe/tests/utils.py
+index e1517e38a0..df02ee2789 100644
+--- a/frappe/tests/utils.py
++++ b/frappe/tests/utils.py
+@@ -101,7 +101,6 @@ def _commit_watcher():
+ 
+ 
+ def _rollback_db():
+-	frappe.local.rollback_observers = []
+ 	frappe.db.value_cache = {}
+ 	frappe.db.rollback()
+ 

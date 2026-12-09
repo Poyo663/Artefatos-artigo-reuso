@@ -1,0 +1,1603 @@
+diff --git a/src/google/adk/evaluation/agent_evaluator.py b/src/google/adk/evaluation/agent_evaluator.py
+index a1c64743..b7f06a07 100644
+--- a/src/google/adk/evaluation/agent_evaluator.py
++++ b/src/google/adk/evaluation/agent_evaluator.py
+@@ -14,6 +14,7 @@
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Awaitable
+ from collections.abc import Mapping
+ import importlib
+ import json
+@@ -26,6 +27,7 @@ from typing import cast
+ from typing import Dict
+ from typing import List
+ from typing import Optional
++from typing import Protocol
+ from typing import Union
+ import uuid
+ 
+@@ -45,6 +47,7 @@ from .eval_config import EvalConfig
+ from .eval_config import get_eval_metrics_from_config
+ from .eval_config import get_evaluation_criteria_or_default
+ from .eval_config import LiveModelConfig
++from .eval_metrics import _get_metric_threshold
+ from .eval_metrics import BaseCriterion
+ from .eval_metrics import EvalMetric
+ from .eval_metrics import EvalMetricResult
+@@ -70,6 +73,13 @@ RESPONSE_EVALUATION_SCORE_KEY = PrebuiltMetrics.RESPONSE_EVALUATION_SCORE.value
+ RESPONSE_MATCH_SCORE_KEY = PrebuiltMetrics.RESPONSE_MATCH_SCORE.value
+ SAFETY_V1_KEY = PrebuiltMetrics.SAFETY_V1.value
+ 
++
++class _AsyncAgentFactory(Protocol):
++
++  def __call__(self) -> Awaitable[tuple[BaseAgent, object]]:
++    """Loads a root agent and optional cleanup metadata."""
++
++
+ ALLOWED_CRITERIA = [
+     TOOL_TRAJECTORY_SCORE_KEY,
+     RESPONSE_EVALUATION_SCORE_KEY,
+@@ -192,7 +202,7 @@ class AgentEvaluator:
+       failures_per_eval_case = AgentEvaluator._process_metrics_and_get_failures(
+           eval_metric_results=eval_metric_results,
+           print_detailed_results=print_detailed_results,
+-          agent_module=agent_name,
++          agent_module=agent_module,
+       )
+ 
+       failures.extend(failures_per_eval_case)
+@@ -536,18 +546,25 @@ class AgentEvaluator:
+           " name should endwith `.agent`."
+       )
+ 
+-    agent_module_with_agent = (
+-        agent_module.agent if hasattr(agent_module, "agent") else agent_module
++    agent_module_with_agent: object = getattr(
++        agent_module, "agent", agent_module
+     )
+-    if hasattr(agent_module_with_agent, "root_agent"):
+-      root_agent = agent_module_with_agent.root_agent
+-    elif hasattr(agent_module_with_agent, "get_agent_async"):
+-      root_agent, _ = await agent_module_with_agent.get_agent_async()
+-    else:
+-      raise ValueError(
+-          f"Module {module_name} does not have a root_agent or"
+-          " get_agent_async method."
++    root_candidate: object = getattr(
++        agent_module_with_agent, "root_agent", None
++    )
++    if root_candidate is None:
++      factory_candidate: object = getattr(
++          agent_module_with_agent, "get_agent_async", None
+       )
++      if not callable(factory_candidate):
++        raise ValueError(
++            f"Module {module_name} does not have a root_agent or"
++            " get_agent_async method."
++        )
++      factory = cast(_AsyncAgentFactory, factory_candidate)
++      root_candidate, _ = await factory()
++
++    root_agent = cast(BaseAgent, root_candidate)
+ 
+     app = getattr(agent_module_with_agent, "app", None)
+     if not isinstance(app, App):
+@@ -555,8 +572,10 @@ class AgentEvaluator:
+ 
+     agent_for_eval = root_agent
+     if agent_name:
+-      agent_for_eval = root_agent.find_agent(agent_name)
+-      assert agent_for_eval, f"Sub-Agent `{agent_name}` not found."
++      selected_agent = root_agent.find_agent(agent_name)
++      if selected_agent is None:
++        raise ValueError(f"Sub-Agent {agent_name!r} not found.")
++      agent_for_eval = selected_agent
+ 
+     return agent_for_eval, app
+ 
+@@ -718,9 +737,11 @@ class AgentEvaluator:
+         metric_name,
+         eval_metric_results_with_invocations,
+     ) in eval_metric_results.items():
+-      threshold = eval_metric_results_with_invocations[
+-          0
+-      ].eval_metric_result.threshold
++      if not eval_metric_results_with_invocations:
++        continue
++      threshold = _get_metric_threshold(
++          eval_metric_results_with_invocations[0].eval_metric_result
++      )
+       scores = [
+           m.eval_metric_result.score
+           for m in eval_metric_results_with_invocations
+diff --git a/src/google/adk/evaluation/base_eval_service.py b/src/google/adk/evaluation/base_eval_service.py
+index 927dd8cd..34c5fe2f 100644
+--- a/src/google/adk/evaluation/base_eval_service.py
++++ b/src/google/adk/evaluation/base_eval_service.py
+@@ -191,7 +191,7 @@ class BaseEvalService(ABC):
+   """A service to run Evals for an ADK agent."""
+ 
+   @abstractmethod
+-  async def perform_inference(
++  def perform_inference(
+       self,
+       inference_request: InferenceRequest,
+   ) -> AsyncGenerator[InferenceResult, None]:
+@@ -202,7 +202,7 @@ class BaseEvalService(ABC):
+     """
+ 
+   @abstractmethod
+-  async def evaluate(
++  def evaluate(
+       self,
+       evaluate_request: EvaluateRequest,
+   ) -> AsyncGenerator[EvalCaseResult, None]:
+diff --git a/src/google/adk/evaluation/custom_metric_evaluator.py b/src/google/adk/evaluation/custom_metric_evaluator.py
+index 5811f611..f12e16b8 100644
+--- a/src/google/adk/evaluation/custom_metric_evaluator.py
++++ b/src/google/adk/evaluation/custom_metric_evaluator.py
+@@ -14,6 +14,7 @@
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Awaitable
+ import importlib
+ import inspect
+ from typing import Callable
+@@ -31,13 +32,36 @@ from .evaluator import Evaluator
+ 
+ def _get_metric_function(
+     custom_function_path: str,
+-) -> Callable[..., EvaluationResult]:
++) -> Callable[
++    [
++        EvalMetric,
++        list[Invocation],
++        Optional[list[Invocation]],
++        Optional[ConversationScenario],
++    ],
++    EvaluationResult | Awaitable[EvaluationResult],
++]:
+   """Returns the custom metric function from the given path."""
+   try:
+     module_name, function_name = custom_function_path.rsplit(".", 1)
+     module = importlib.import_module(module_name)
+     metric_function = getattr(module, function_name)
+-    return cast(Callable[..., EvaluationResult], metric_function)
++    if not callable(metric_function):
++      raise TypeError(
++          f"Custom metric {custom_function_path} does not refer to a callable."
++      )
++    return cast(
++        Callable[
++            [
++                EvalMetric,
++                list[Invocation],
++                Optional[list[Invocation]],
++                Optional[ConversationScenario],
++            ],
++            EvaluationResult | Awaitable[EvaluationResult],
++        ],
++        metric_function,
++    )
+   except (ImportError, AttributeError, ValueError) as e:
+     raise ImportError(
+         f"Could not import custom metric function from {custom_function_path}"
+@@ -55,23 +79,17 @@ class _CustomMetricEvaluator(Evaluator):
+   async def evaluate_invocations(
+       self,
+       actual_invocations: list[Invocation],
+-      expected_invocations: Optional[list[Invocation]],
++      expected_invocations: Optional[list[Invocation]] = None,
+       conversation_scenario: Optional[ConversationScenario] = None,
+   ) -> EvaluationResult:
+     eval_metric = self._eval_metric.model_copy(deep=True)
+     eval_metric.threshold = None
+-    if inspect.iscoroutinefunction(self._metric_function):
+-      eval_result = await self._metric_function(
+-          eval_metric,
+-          actual_invocations,
+-          expected_invocations,
+-          conversation_scenario,
+-      )
+-    else:
+-      eval_result = self._metric_function(
+-          eval_metric,
+-          actual_invocations,
+-          expected_invocations,
+-          conversation_scenario,
+-      )
++    eval_result = self._metric_function(
++        eval_metric,
++        actual_invocations,
++        expected_invocations,
++        conversation_scenario,
++    )
++    if inspect.isawaitable(eval_result):
++      return await eval_result
+     return eval_result
+diff --git a/src/google/adk/evaluation/eval_metrics.py b/src/google/adk/evaluation/eval_metrics.py
+index 0c8e81b1..3cd19c3e 100644
+--- a/src/google/adk/evaluation/eval_metrics.py
++++ b/src/google/adk/evaluation/eval_metrics.py
+@@ -307,6 +307,17 @@ class EvalMetric(EvalBaseModel):
+   _config_custom_function_path: Optional[str] = PrivateAttr(default=None)
+ 
+ 
++def _get_metric_threshold(eval_metric: EvalMetric) -> float:
++  """Returns the configured threshold or rejects an incomplete metric."""
++  if eval_metric.criterion is not None:
++    return eval_metric.criterion.threshold
++  if eval_metric.threshold is not None:
++    return eval_metric.threshold
++  raise ValueError(
++      f"Evaluation metric {eval_metric.metric_name!r} requires a threshold."
++  )
++
++
+ class EvalMetricResultDetails(EvalBaseModel):
+   rubric_scores: Optional[list[RubricScore]] = Field(
+       default=None,
+@@ -395,7 +406,7 @@ class MetricInfo(EvalBaseModel):
+ 
+   metric_name: str = Field(description="The name of the metric.")
+ 
+-  description: str = Field(
++  description: Optional[str] = Field(
+       default=None, description="A 2 to 3 line description of the metric."
+   )
+ 
+diff --git a/src/google/adk/evaluation/evaluation_generator.py b/src/google/adk/evaluation/evaluation_generator.py
+index c6c39785..71edba29 100644
+--- a/src/google/adk/evaluation/evaluation_generator.py
++++ b/src/google/adk/evaluation/evaluation_generator.py
+@@ -20,6 +20,8 @@ import importlib
+ import logging
+ from typing import Any
+ from typing import AsyncGenerator
++from typing import Callable
++from typing import cast
+ from typing import Optional
+ from typing import TYPE_CHECKING
+ import uuid
+@@ -30,10 +32,12 @@ from pydantic import BaseModel
+ from websockets.exceptions import ConnectionClosed
+ from websockets.exceptions import ConnectionClosedOK
+ 
++from ..agents.base_agent import BaseAgent
+ from ..agents.callback_context import CallbackContext
+ from ..agents.invocation_context import InvocationContext
+ from ..agents.live_request_queue import LiveRequestQueue
+ from ..agents.llm_agent import Agent
++from ..agents.readonly_context import ReadonlyContext
+ from ..agents.run_config import RunConfig
+ from ..agents.run_config import StreamingMode
+ from ..apps.app import App
+@@ -134,7 +138,7 @@ _APP_KEY = "app"
+ 
+ 
+ def _build_eval_runner_kwargs(
+-    root_agent: Agent,
++    root_agent: BaseAgent,
+     app_name: str,
+     app: Optional[App],
+     internal_eval_plugins: list[BasePlugin],
+@@ -195,7 +199,7 @@ class _LiveSession:
+     self.turn_complete_event = asyncio.Event()
+     self.live_finished = asyncio.Event()
+     self.current_invocation_id = Event.new_id()
+-    self.consume_task = None
++    self.consume_task: Optional[asyncio.Task[None]] = None
+ 
+   async def __aenter__(self) -> _LiveSession:
+     """Starts the background task."""
+@@ -219,20 +223,25 @@ class _LiveSession:
+           ),
+       )
+ 
++      root_agent = self.runner.agent
++      if not isinstance(root_agent, BaseAgent):
++        raise ValueError("Live evaluation requires an agent root node.")
++
+       invocation_context = self.runner._new_invocation_context_for_live(
+           self.session,
+           live_request_queue=self.live_request_queue,
+           run_config=run_config,
+       )
+-      invocation_context.agent = self.runner._find_agent_to_run(
+-          self.session, self.runner.agent
+-      )
++      agent_to_run = self.runner._find_agent_to_run(self.session, root_agent)
++      if not isinstance(agent_to_run, Agent):
++        raise ValueError("Live evaluation requires an LlmAgent.")
++      invocation_context.agent = agent_to_run
+ 
+       callback_context = None
+       llm_request = LlmRequest()
+ 
+       async with Aclosing(
+-          invocation_context.agent._llm_flow._preprocess_async(
++          agent_to_run._llm_flow._preprocess_async(
+               invocation_context, llm_request
+           )
+       ) as agen:
+@@ -250,9 +259,7 @@ class _LiveSession:
+       )
+ 
+       in_function_call_loop = False
+-      async with Aclosing(
+-          invocation_context.agent.run_live(invocation_context)
+-      ) as agen:
++      async with Aclosing(agent_to_run.run_live(invocation_context)) as agen:
+         async for event in agen:
+           assert event is not None
+           event.invocation_id = self.current_invocation_id
+@@ -272,14 +279,14 @@ class _LiveSession:
+             inv_context = InvocationContext(
+                 session_service=self.runner.session_service,
+                 invocation_id=event.invocation_id,
+-                agent=self.runner.agent,
++                agent=root_agent,
+                 session=self.session,
+                 run_config=run_config,
+             )
+ 
+             if isinstance(self.runner.agent, Agent):
+               resolved_tools = await self.runner.agent.canonical_tools(
+-                  inv_context
++                  ReadonlyContext(inv_context)
+               )
+               tools_dict = {t.name: t for t in resolved_tools}
+             else:
+@@ -340,14 +347,16 @@ class _LiveSession:
+     from google.genai import errors
+ 
+     self.live_request_queue.close()
++    consume_task = self.consume_task
++    if consume_task is None:
++      raise RuntimeError("Live session was exited before it was started.")
+     try:
+-      await asyncio.wait_for(self.consume_task, timeout=30)
++      await asyncio.wait_for(consume_task, timeout=30)
+     except asyncio.TimeoutError:
+       logger.warning("Timed out waiting for run_live to finish.")
+-      assert self.consume_task is not None
+-      self.consume_task.cancel()
++      consume_task.cancel()
+       try:
+-        await self.consume_task
++        await consume_task
+       except asyncio.CancelledError:
+         pass
+     except (ConnectionClosed, errors.APIError) as e:
+@@ -414,7 +423,10 @@ class EvaluationGenerator:
+     return results
+ 
+   @staticmethod
+-  def generate_responses_from_session(session_path, eval_dataset):
++  def generate_responses_from_session(
++      session_path: str,
++      eval_dataset: list[list[dict[str, object]]],
++  ) -> list[list[dict[str, object]]]:
+     """Returns evaluation responses by combining session data with eval data.
+ 
+     Args:
+@@ -449,24 +461,34 @@ class EvaluationGenerator:
+     """Process a query using the agent and evaluation dataset."""
+     module_path = f"{module_name}"
+     agent_module = importlib.import_module(module_path)
++    agent_package = getattr(agent_module, "agent", None)
+     # Prefer the wrapping `App` when the module exposes one, so that
+     # `app.plugins`, context-cache, and resumability configs participate
+     # in eval runs the same way they do for `adk web` / `adk run`.
+-    app_obj = getattr(agent_module.agent, "app", None)
+-    root_agent: Any
++    app_obj = getattr(agent_package, "app", None)
+     if isinstance(app_obj, App):
+       root_agent = app_obj.root_agent
+     else:
+       app_obj = None
+-      root_agent = agent_module.agent.root_agent
++      root_agent = getattr(agent_package, "root_agent", None)
++    if not isinstance(root_agent, BaseAgent):
++      raise TypeError(
++          f"Module {module_name!r} does not expose agent.root_agent."
++      )
+ 
+-    reset_func = getattr(agent_module.agent, "reset_data", None)
++    reset_candidate = getattr(agent_package, "reset_data", None)
++    reset_func: Optional[Callable[[], object]] = None
++    if reset_candidate is not None:
++      if not callable(reset_candidate):
++        raise TypeError("agent.reset_data must be callable when provided.")
++      reset_func = cast(Callable[[], object], reset_candidate)
+ 
+     agent_to_evaluate = root_agent
+     if agent_name:
+-      found_agent = root_agent.find_agent(agent_name)
+-      assert found_agent, f"Sub-Agent `{agent_name}` not found."
+-      agent_to_evaluate = found_agent
++      selected_agent = root_agent.find_agent(agent_name)
++      if selected_agent is None:
++        raise ValueError(f"Sub-Agent {agent_name!r} not found.")
++      agent_to_evaluate = selected_agent
+ 
+     return await EvaluationGenerator._generate_inferences_from_root_agent(
+         agent_to_evaluate,
+@@ -552,7 +574,7 @@ class EvaluationGenerator:
+   async def _generate_inferences_from_root_agent_live(
+       root_agent: Agent,
+       user_simulator: UserSimulator,
+-      reset_func: Optional[Any] = None,
++      reset_func: Optional[Callable[[], object]] = None,
+       initial_session: Optional[SessionInput] = None,
+       session_id: Optional[str] = None,
+       session_service: Optional[BaseSessionService] = None,
+@@ -630,6 +652,11 @@ class EvaluationGenerator:
+               )
+           )
+           if next_user_message.status == UserSimulatorStatus.SUCCESS:
++            user_message = next_user_message.user_message
++            if user_message is None:
++              raise RuntimeError(
++                  "A successful user-simulator result must include a message."
++              )
+             live_session.current_invocation_id = Event.new_id()
+             live_session.turn_complete_event.clear()
+ 
+@@ -640,7 +667,7 @@ class EvaluationGenerator:
+             ) in EvaluationGenerator._generate_inferences_for_single_user_invocation_live(
+                 live_request_queue=live_session.live_request_queue,
+                 event_queue=live_session.event_queue,
+-                user_message=next_user_message.user_message,
++                user_message=user_message,
+                 current_invocation_id=live_session.current_invocation_id,
+                 turn_complete_event=live_session.turn_complete_event,
+                 live_timeout_seconds=live_timeout_seconds,
+@@ -667,9 +694,9 @@ class EvaluationGenerator:
+ 
+   @staticmethod
+   async def _generate_inferences_from_root_agent(
+-      root_agent: Agent,
++      root_agent: BaseAgent,
+       user_simulator: UserSimulator,
+-      reset_func: Optional[Any] = None,
++      reset_func: Optional[Callable[[], object]] = None,
+       initial_session: Optional[SessionInput] = None,
+       session_id: Optional[str] = None,
+       session_service: Optional[BaseSessionService] = None,
+@@ -738,10 +765,15 @@ class EvaluationGenerator:
+             copy.deepcopy(events)
+         )
+         if next_user_message.status == UserSimulatorStatus.SUCCESS:
++          user_message = next_user_message.user_message
++          if user_message is None:
++            raise RuntimeError(
++                "A successful user-simulator result must include a message."
++            )
+           async for (
+               event
+           ) in EvaluationGenerator._generate_inferences_for_single_user_invocation(
+-              runner, user_id, session_id, next_user_message.user_message
++              runner, user_id, session_id, user_message
+           ):
+             events.append(event)
+         else:  # no message generated
+@@ -873,7 +905,7 @@ class EvaluationGenerator:
+     """Rewrites native-audio Live transcription events into text content events."""
+     # Only consolidated (non-partial) transcription events are rewritten,
+     # mirroring `contents.py`; every other event passes through untouched.
+-    normalized = []
++    normalized: list[Event] = []
+     for event in events:
+       if event.content is not None or event.partial:
+         normalized.append(event)
+@@ -900,7 +932,9 @@ class EvaluationGenerator:
+     return normalized
+ 
+   @staticmethod
+-  def _collect_events_by_invocation_id(events: list[Event]) -> dict[str, Event]:
++  def _collect_events_by_invocation_id(
++      events: list[Event],
++  ) -> dict[str, list[Event]]:
+     # Group Events by invocation id. Events that share the same invocation id
+     # belong to the same invocation.
+     events_by_invocation_id: dict[str, list[Event]] = {}
+@@ -916,16 +950,21 @@ class EvaluationGenerator:
+     return events_by_invocation_id
+ 
+   @staticmethod
+-  def _process_query_with_session(session_data, data):
++  def _process_query_with_session(
++      session_data: Session,
++      data: list[dict[str, object]],
++  ) -> list[dict[str, object]]:
+     """Process the queries using the existing session data without invoking the runner."""
+     responses = data.copy()
+ 
+     # Iterate through the provided queries and align them with the session
+     # events
+     for index, eval_entry in enumerate(responses):
+-      query = eval_entry["query"]
+-      actual_tool_uses = []
+-      response = None
++      query = eval_entry.get("query")
++      if not isinstance(query, str):
++        raise ValueError("Each evaluation entry must contain a string query.")
++      actual_tool_uses: list[dict[str, object]] = []
++      response: Optional[str] = None
+ 
+       # Search for the corresponding session events
+       for event in session_data.events:
+@@ -939,15 +978,19 @@ class EvaluationGenerator:
+           # Look for subsequent tool usage or model responses
+           for subsequent_event in session_data.events:
+             if subsequent_event.invocation_id == event.invocation_id:
++              content = subsequent_event.content
++              if content is None or not content.parts:
++                continue
++              first_part = content.parts[0]
+               # Extract tool usage
+-              if subsequent_event.content.parts[0].function_call:
+-                call = subsequent_event.content.parts[0].function_call
++              if first_part.function_call:
++                call = first_part.function_call
+                 actual_tool_uses.append(
+                     {"tool_name": call.name, "tool_input": call.args}
+                 )
+               # Extract final response
+               elif subsequent_event.author != "user":
+-                response = subsequent_event.content.parts[0].text
++                response = first_part.text
+ 
+       # Update the results for the current query
+       responses[index]["actual_tool_use"] = actual_tool_uses
+diff --git a/src/google/adk/evaluation/evaluator.py b/src/google/adk/evaluation/evaluator.py
+index 5580ad66..b22b9814 100644
+--- a/src/google/adk/evaluation/evaluator.py
++++ b/src/google/adk/evaluation/evaluator.py
+@@ -14,6 +14,7 @@
+ from __future__ import annotations
+ 
+ from abc import ABC
++from collections.abc import Awaitable
+ from typing import ClassVar
+ from typing import Optional
+ 
+@@ -75,7 +76,7 @@ class Evaluator(ABC):
+       actual_invocations: list[Invocation],
+       expected_invocations: Optional[list[Invocation]] = None,
+       conversation_scenario: Optional[ConversationScenario] = None,
+-  ) -> EvaluationResult:
++  ) -> EvaluationResult | Awaitable[EvaluationResult]:
+     """Returns EvaluationResult after performing evaluations using actual and expected invocations.
+ 
+     Args:
+diff --git a/src/google/adk/evaluation/final_response_match_v1.py b/src/google/adk/evaluation/final_response_match_v1.py
+index 972d7ba4..941c5621 100644
+--- a/src/google/adk/evaluation/final_response_match_v1.py
++++ b/src/google/adk/evaluation/final_response_match_v1.py
+@@ -14,6 +14,7 @@
+ 
+ from __future__ import annotations
+ 
++from typing import Any
+ from typing import Optional
+ import unicodedata
+ 
+@@ -53,6 +54,9 @@ class RougeEvaluator(Evaluator):
+     _validate_invocation_lengths(actual_invocations, expected_invocations)
+     del conversation_scenario  # not used by this metric.
+ 
++    threshold = self._eval_metric.threshold
++    assert threshold is not None
++
+     total_score = 0.0
+     num_invocations = 0
+     per_invocation_results = []
+@@ -68,7 +72,7 @@ class RougeEvaluator(Evaluator):
+               actual_invocation=actual,
+               expected_invocation=expected,
+               score=score,
+-              eval_status=_get_eval_status(score, self._eval_metric.threshold),
++              eval_status=_get_eval_status(score, threshold),
+           )
+       )
+       total_score += score
+@@ -78,9 +82,7 @@ class RougeEvaluator(Evaluator):
+       overall_score = total_score / num_invocations
+       return EvaluationResult(
+           overall_score=overall_score,
+-          overall_eval_status=_get_eval_status(
+-              overall_score, self._eval_metric.threshold
+-          ),
++          overall_eval_status=_get_eval_status(overall_score, threshold),
+           per_invocation_results=per_invocation_results,
+       )
+ 
+@@ -150,7 +152,7 @@ class _UnicodeAwareTokenizer:
+ 
+   def tokenize(self, text: str) -> list[str]:
+     text = unicodedata.normalize("NFKC", text).lower()
+-    processed_chars = []
++    processed_chars: list[str] = []
+     for char in text:
+       if _is_cjk(char):
+         processed_chars.extend([" ", char, " "])
+@@ -166,7 +168,7 @@ class _UnicodeAwareTokenizer:
+       else:
+         processed_chars.append(" ")
+     words = "".join(processed_chars).split()
+-    tokens = []
++    tokens: list[str] = []
+     for word in words:
+       if word.isascii():
+         tokens.extend(self._default_tokenizer.tokenize(word))
+@@ -175,7 +177,7 @@ class _UnicodeAwareTokenizer:
+     return tokens
+ 
+ 
+-def _calculate_rouge_1_scores(candidate: str, reference: str):
++def _calculate_rouge_1_scores(candidate: str, reference: str) -> Any:
+   """Calculates the ROUGE-1 score between a candidate and reference text.
+ 
+   ROUGE-1 measures the overlap of unigrams (single words) between the
+diff --git a/src/google/adk/evaluation/final_response_match_v2.py b/src/google/adk/evaluation/final_response_match_v2.py
+index a36b8405..5579f52f 100644
+--- a/src/google/adk/evaluation/final_response_match_v2.py
++++ b/src/google/adk/evaluation/final_response_match_v2.py
+@@ -127,7 +127,7 @@ def _parse_critique(response: str) -> Label:
+ 
+ 
+ @experimental
+-class FinalResponseMatchV2Evaluator(LlmAsJudge):
++class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
+   """V2 final response match evaluator which uses an LLM to judge responses.
+ 
+   The evaluator prompts the LLM to output whether the agent final response is
+diff --git a/src/google/adk/evaluation/hallucinations_v1.py b/src/google/adk/evaluation/hallucinations_v1.py
+index 1e4fa990..5e323893 100644
+--- a/src/google/adk/evaluation/hallucinations_v1.py
++++ b/src/google/adk/evaluation/hallucinations_v1.py
+@@ -518,9 +518,10 @@ class HallucinationsV1Evaluator(Evaluator):
+           self._judge_model.generate_content_async(segmenter_llm_request)
+       ) as agen:
+         segmenter_response = await agen.__anext__()
+-        sentences = _parse_sentences(
+-            get_text_from_content(segmenter_response.content)
+-        )
++        segmenter_text = get_text_from_content(segmenter_response.content)
++        if segmenter_text is None:
++          return None, "Segmenter returned no text."
++        sentences = _parse_sentences(segmenter_text)
+     except Exception as e:
+       return None, f"Error during sentence segmentation: {e}"
+ 
+@@ -552,9 +553,10 @@ class HallucinationsV1Evaluator(Evaluator):
+           self._judge_model.generate_content_async(validator_llm_request)
+       ) as agen:
+         validator_response = await agen.__anext__()
+-        validation_results = _parse_validation_results(
+-            get_text_from_content(validator_response.content)
+-        )
++        validator_text = get_text_from_content(validator_response.content)
++        if validator_text is None:
++          return None, "Sentence validator returned no text."
++        validation_results = _parse_validation_results(validator_text)
+     except Exception as e:
+       return None, f"Error during sentence validation: {e}"
+ 
+@@ -680,19 +682,23 @@ class HallucinationsV1Evaluator(Evaluator):
+       per_invocation_results: list[PerInvocationResult],
+   ) -> EvaluationResult:
+     """Aggregates the per invocation results to get the overall score."""
+-    valid_results = [r for r in per_invocation_results if r.score is not None]
+-    if not valid_results:
++    valid_scores = [
++        result.score
++        for result in per_invocation_results
++        if result.score is not None
++    ]
++    if not valid_scores:
+       return EvaluationResult(
+           overall_score=None,
+           overall_eval_status=EvalStatus.NOT_EVALUATED,
+           per_invocation_results=per_invocation_results,
+       )
+ 
+-    overall_fs_score = statistics.mean([r.score for r in valid_results])
++    overall_fs_score = statistics.mean(valid_scores)
+     return EvaluationResult(
+         overall_score=overall_fs_score,
+         overall_eval_status=get_eval_status(
+-            overall_fs_score, self._eval_metric.threshold
++            overall_fs_score, self._criterion.threshold
+         ),
+         per_invocation_results=per_invocation_results,
+     )
+@@ -709,15 +715,15 @@ class HallucinationsV1Evaluator(Evaluator):
+ 
+     # expected_invocations are not required by the metric and if they are not
+     # supplied, we provide a list of None to rest of the code.
+-    expected_invocations = (
++    expected_by_invocation: list[Optional[Invocation]] = (
+         [None] * len(actual_invocations)
+         if expected_invocations is None
+-        else expected_invocations
++        else list(expected_invocations)
+     )
+ 
+     per_invocation_results = []
+     for actual, expected in zip(
+-        actual_invocations, expected_invocations, strict=True
++        actual_invocations, expected_by_invocation, strict=True
+     ):
+       step_evaluations = self._get_steps_to_evaluate(actual)
+ 
+@@ -751,7 +757,7 @@ class HallucinationsV1Evaluator(Evaluator):
+               expected_invocation=expected,
+               score=invocation_score,
+               eval_status=get_eval_status(
+-                  invocation_score, self._eval_metric.threshold
++                  invocation_score, self._criterion.threshold
+               ),
+               rubric_scores=[],
+           )
+diff --git a/src/google/adk/evaluation/llm_as_judge.py b/src/google/adk/evaluation/llm_as_judge.py
+index e6941030..6b7a7aa9 100644
+--- a/src/google/adk/evaluation/llm_as_judge.py
++++ b/src/google/adk/evaluation/llm_as_judge.py
+@@ -15,7 +15,10 @@
+ from __future__ import annotations
+ 
+ from abc import abstractmethod
++from collections.abc import Sequence
++from typing import Generic
+ from typing import Optional
++from typing import TypeVar
+ 
+ from google.genai import types as genai_types
+ from pydantic import ValidationError
+@@ -31,8 +34,9 @@ from ._retry_options_utils import add_default_retry_options_if_not_present
+ from .common import EvalBaseModel
+ from .eval_case import ConversationScenario
+ from .eval_case import Invocation
+-from .eval_metrics import BaseCriterion
+ from .eval_metrics import EvalMetric
++from .eval_metrics import LlmAsAJudgeCriterion
++from .eval_metrics import RubricsBasedCriterion
+ from .eval_metrics import RubricScore
+ from .evaluator import _validate_invocation_lengths
+ from .evaluator import EvaluationResult
+@@ -46,8 +50,16 @@ class AutoRaterScore(EvalBaseModel):
+   rubric_scores: Optional[list[RubricScore]] = None
+ 
+ 
++# RubricsBasedCriterion is a sibling of LlmAsAJudgeCriterion, not a subclass,
++# so the two are spelled as a value restriction rather than as a union bound;
++# both declare judge_model_options, which is all this class reads.
++_CriterionT = TypeVar(
++    "_CriterionT", LlmAsAJudgeCriterion, RubricsBasedCriterion
++)
++
++
+ @experimental
+-class LlmAsJudge(Evaluator):
++class LlmAsJudge(Evaluator, Generic[_CriterionT]):
+   """Evaluator based on a LLM.
+ 
+   It is meant to be extended by specific auto-raters for different evaluation
+@@ -65,7 +77,7 @@ class LlmAsJudge(Evaluator):
+   def __init__(
+       self,
+       eval_metric: EvalMetric,
+-      criterion_type: type[BaseCriterion],
++      criterion_type: type[_CriterionT],
+       expected_invocations_required: bool = False,
+   ):
+     self._eval_metric = eval_metric
+@@ -80,7 +92,7 @@ class LlmAsJudge(Evaluator):
+       if self._eval_metric.criterion is None:
+         raise expected_criterion_type_error
+ 
+-      self._criterion = criterion_type.model_validate(
++      self._criterion: _CriterionT = criterion_type.model_validate(
+           self._eval_metric.criterion.model_dump()
+       )
+     except ValidationError as e:
+@@ -129,7 +141,9 @@ class LlmAsJudge(Evaluator):
+ 
+     # If expected_invocation are not required by the metric and if they are not
+     # supplied, we provide a list of None.
+-    expected_invocations = (
++    # Sequence rather than list: it is covariant, so the supplied
++    # list[Invocation] is accepted without copying it.
++    resolved_expected: Sequence[Optional[Invocation]] = (
+         [None] * len(actual_invocations)
+         if expected_invocations is None
+         else expected_invocations
+@@ -137,7 +151,7 @@ class LlmAsJudge(Evaluator):
+ 
+     per_invocation_results = []
+     for actual, expected in zip(
+-        actual_invocations, expected_invocations, strict=True
++        actual_invocations, resolved_expected, strict=True
+     ):
+       auto_rater_prompt = self.format_auto_rater_prompt(actual, expected)
+       llm_request = LlmRequest(
+diff --git a/src/google/adk/evaluation/local_eval_service.py b/src/google/adk/evaluation/local_eval_service.py
+index 6950184d..6f118617 100644
+--- a/src/google/adk/evaluation/local_eval_service.py
++++ b/src/google/adk/evaluation/local_eval_service.py
+@@ -25,6 +25,7 @@ import uuid
+ from typing_extensions import override
+ 
+ from ..agents.base_agent import BaseAgent
++from ..agents.llm_agent import LlmAgent
+ from ..apps.app import App
+ from ..artifacts.base_artifact_service import BaseArtifactService
+ from ..artifacts.in_memory_artifact_service import InMemoryArtifactService
+@@ -291,7 +292,8 @@ class LocalEvalService(BaseEvalService):
+         else "test_user_id"
+     )
+ 
+-    if inference_result.inferences is None:
++    actual_invocations = inference_result.inferences
++    if actual_invocations is None:
+       session_details = None
+       if inference_result.session_id is not None:
+         session_details = await self._session_service.get_session(
+@@ -314,31 +316,32 @@ class LocalEvalService(BaseEvalService):
+           ),
+       )
+ 
+-    if eval_case.conversation_scenario is None and len(
+-        inference_result.inferences
+-    ) != len(eval_case.conversation):
+-      raise ValueError(
+-          "Inferences should match conversations in eval case. Found"
+-          f"{len(inference_result.inferences)} inferences "
+-          f"{len(eval_case.conversation)} conversations in eval cases."
+-      )
++    expected_invocations = eval_case.conversation
++    if eval_case.conversation_scenario is None:
++      if expected_invocations is None:
++        raise ValueError(
++            "A static eval case must provide an expected conversation."
++        )
++      if len(actual_invocations) != len(expected_invocations):
++        raise ValueError(
++            "Inferences should match conversations in eval case. Found"
++            f" {len(actual_invocations)} inferences and"
++            f" {len(expected_invocations)} conversations in eval case."
++        )
+ 
+     # Pre-creating the EvalMetricResults entries for each invocation.
+-    for idx, actual in enumerate(inference_result.inferences):
++    for idx, actual in enumerate(actual_invocations):
+       eval_metric_result_per_invocation.append(
+           EvalMetricResultPerInvocation(
+               actual_invocation=actual,
+-              expected_invocation=eval_case.conversation[idx]
+-              if eval_case.conversation
++              expected_invocation=expected_invocations[idx]
++              if expected_invocations
+               else None,
+               # We will fill this as we evaluate each metric per invocation.
+               eval_metric_results=[],
+           )
+       )
+ 
+-    actual_invocations = inference_result.inferences
+-    expected_invocations = eval_case.conversation
+-
+     # 1. Copy EvalCase level rubrics to all actual invocations.
+     _copy_eval_case_rubrics_to_actual_invocations(eval_case, actual_invocations)
+ 
+@@ -362,6 +365,15 @@ class LocalEvalService(BaseEvalService):
+         overall_eval_metric_results
+     )
+ 
++    session_id = inference_result.session_id
++    session_details = None
++    if session_id is not None:
++      session_details = await self._session_service.get_session(
++          app_name=inference_result.app_name,
++          user_id=user_id,
++          session_id=session_id,
++      )
++
+     eval_case_result = EvalCaseResult(
+         eval_set_file=inference_result.eval_set_id,
+         eval_set_id=inference_result.eval_set_id,
+@@ -369,12 +381,8 @@ class LocalEvalService(BaseEvalService):
+         final_eval_status=final_eval_status,
+         overall_eval_metric_results=overall_eval_metric_results,
+         eval_metric_result_per_invocation=eval_metric_result_per_invocation,
+-        session_id=inference_result.session_id,
+-        session_details=await self._session_service.get_session(
+-            app_name=inference_result.app_name,
+-            user_id=user_id,
+-            session_id=inference_result.session_id,
+-        ),
++        session_id=session_id or "",
++        session_details=session_details,
+         user_id=user_id,
+     )
+ 
+@@ -389,11 +397,14 @@ class LocalEvalService(BaseEvalService):
+       overall_eval_metric_results: list[EvalMetricResult],
+   ) -> None:
+     """Performs evaluation of a metric for a given eval case and inference result."""
++    actual_invocations = inference_result.inferences
++    if actual_invocations is None:
++      raise ValueError("Cannot evaluate a metric without inferences.")
+     try:
+       with client_label_context(EVAL_CLIENT_LABEL):
+         evaluation_result = await self._evaluate_metric(
+             eval_metric=eval_metric,
+-            actual_invocations=inference_result.inferences,
++            actual_invocations=actual_invocations,
+             expected_invocations=eval_case.conversation,
+             conversation_scenario=eval_case.conversation_scenario,
+         )
+@@ -472,22 +483,14 @@ class LocalEvalService(BaseEvalService):
+         eval_metric=eval_metric
+     )
+ 
+-    if inspect.iscoroutinefunction(metric_evaluator.evaluate_invocations):
+-      # Some evaluators could be async, for example those that use llm as a
+-      # judge, so we need to make sure that we wait on them.
+-      return await metric_evaluator.evaluate_invocations(
+-          actual_invocations=actual_invocations,
+-          expected_invocations=expected_invocations,
+-          conversation_scenario=conversation_scenario,
+-      )
+-    else:
+-      # Metrics that perform computation synchronously, mostly these don't
+-      # perform any i/o. An example of this would calculation of rouge_1 score.
+-      return metric_evaluator.evaluate_invocations(
+-          actual_invocations=actual_invocations,
+-          expected_invocations=expected_invocations,
+-          conversation_scenario=conversation_scenario,
+-      )
++    result = metric_evaluator.evaluate_invocations(
++        actual_invocations=actual_invocations,
++        expected_invocations=expected_invocations,
++        conversation_scenario=conversation_scenario,
++    )
++    if inspect.isawaitable(result):
++      return await result
++    return result
+ 
+   def _generate_final_eval_status(
+       self, overall_eval_metric_results: list[EvalMetricResult]
+@@ -536,6 +539,11 @@ class LocalEvalService(BaseEvalService):
+     try:
+       with client_label_context(EVAL_CLIENT_LABEL):
+         if use_live:
++          if not isinstance(root_agent, LlmAgent):
++            raise ValueError(
++                "Live evaluation requires an LlmAgent root agent; got"
++                f" {type(root_agent).__name__}."
++            )
+           inferences = await EvaluationGenerator._generate_inferences_from_root_agent_live(
+               root_agent=root_agent,
+               user_simulator=self._user_simulator_provider.provide(eval_case),
+diff --git a/src/google/adk/evaluation/local_eval_set_results_manager.py b/src/google/adk/evaluation/local_eval_set_results_manager.py
+index dabc0b38..124d7acb 100644
+--- a/src/google/adk/evaluation/local_eval_set_results_manager.py
++++ b/src/google/adk/evaluation/local_eval_set_results_manager.py
+@@ -56,10 +56,13 @@ class LocalEvalSetResultsManager(EvalSetResultsManager):
+     app_eval_history_dir = self._get_eval_history_dir(app_name)
+     if not os.path.exists(app_eval_history_dir):
+       os.makedirs(app_eval_history_dir)
++    eval_set_result_name = eval_set_result.eval_set_result_name
++    if eval_set_result_name is None:
++      raise RuntimeError("A newly created eval set result must have a name.")
+     # Convert to json and write to file.
+     eval_set_result_file_path = os.path.join(
+         app_eval_history_dir,
+-        eval_set_result.eval_set_result_name + _EVAL_SET_RESULT_FILE_EXTENSION,
++        eval_set_result_name + _EVAL_SET_RESULT_FILE_EXTENSION,
+     )
+     logger.info("Writing eval result to file: %s", eval_set_result_file_path)
+     with open(eval_set_result_file_path, "w", encoding="utf-8") as f:
+diff --git a/src/google/adk/evaluation/metric_evaluator_registry.py b/src/google/adk/evaluation/metric_evaluator_registry.py
+index 5d803e30..8d8d6a22 100644
+--- a/src/google/adk/evaluation/metric_evaluator_registry.py
++++ b/src/google/adk/evaluation/metric_evaluator_registry.py
+@@ -15,7 +15,9 @@
+ from __future__ import annotations
+ 
+ import logging
++from typing import cast
+ from typing import Optional
++from typing import Protocol
+ 
+ from ..errors.not_found_error import NotFoundError
+ from ..utils.feature_decorator import experimental
+@@ -55,6 +57,12 @@ from .trajectory_evaluator import TrajectoryEvaluator
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+ 
++class _EvalMetricEvaluatorFactory(Protocol):
++
++  def __call__(self, *, eval_metric: EvalMetric) -> Evaluator:
++    """Creates an evaluator for one metric configuration."""
++
++
+ @experimental
+ class MetricEvaluatorRegistry:
+   """A registry for metric Evaluators."""
+@@ -94,7 +102,8 @@ class MetricEvaluatorRegistry:
+           eval_metric=eval_metric,
+           custom_function_path=custom_function_path,
+       )
+-    return evaluator_type(eval_metric=eval_metric)
++    evaluator_factory = cast(_EvalMetricEvaluatorFactory, evaluator_type)
++    return evaluator_factory(eval_metric=eval_metric)
+ 
+   def _custom_function_path(self, eval_metric: EvalMetric) -> Optional[str]:
+     """Returns the module path to import for a custom metric, if known.
+diff --git a/src/google/adk/evaluation/multi_turn_task_success_evaluator.py b/src/google/adk/evaluation/multi_turn_task_success_evaluator.py
+index 015bff39..8e3e84ad 100644
+--- a/src/google/adk/evaluation/multi_turn_task_success_evaluator.py
++++ b/src/google/adk/evaluation/multi_turn_task_success_evaluator.py
+@@ -20,6 +20,7 @@ from typing_extensions import override
+ 
+ from .eval_case import ConversationScenario
+ from .eval_case import Invocation
++from .eval_metrics import _get_metric_threshold
+ from .eval_metrics import EvalMetric
+ from .evaluator import EvaluationResult
+ from .evaluator import Evaluator
+@@ -45,6 +46,7 @@ class MultiTurnTaskSuccessV1Evaluator(Evaluator):
+ 
+   def __init__(self, eval_metric: EvalMetric):
+     self._eval_metric = eval_metric
++    self._threshold = _get_metric_threshold(eval_metric)
+ 
+   @override
+   def evaluate_invocations(
+@@ -56,7 +58,7 @@ class MultiTurnTaskSuccessV1Evaluator(Evaluator):
+     from ..dependencies.vertexai import vertexai
+ 
+     return _MultiTurnVertexiAiEvalFacade(
+-        threshold=self._eval_metric.threshold,
++        threshold=self._threshold,
+         metric_name=vertexai.types.RubricMetric.MULTI_TURN_TASK_SUCCESS,
+     ).evaluate_invocations(
+         actual_invocations, expected_invocations, conversation_scenario
+diff --git a/src/google/adk/evaluation/multi_turn_tool_use_quality_evaluator.py b/src/google/adk/evaluation/multi_turn_tool_use_quality_evaluator.py
+index 5d2d8765..44a20b09 100644
+--- a/src/google/adk/evaluation/multi_turn_tool_use_quality_evaluator.py
++++ b/src/google/adk/evaluation/multi_turn_tool_use_quality_evaluator.py
+@@ -20,6 +20,7 @@ from typing_extensions import override
+ 
+ from .eval_case import ConversationScenario
+ from .eval_case import Invocation
++from .eval_metrics import _get_metric_threshold
+ from .eval_metrics import EvalMetric
+ from .evaluator import EvaluationResult
+ from .evaluator import Evaluator
+@@ -45,6 +46,7 @@ class MultiTurnToolUseQualityV1Evaluator(Evaluator):
+ 
+   def __init__(self, eval_metric: EvalMetric):
+     self._eval_metric = eval_metric
++    self._threshold = _get_metric_threshold(eval_metric)
+ 
+   @override
+   def evaluate_invocations(
+@@ -56,7 +58,7 @@ class MultiTurnToolUseQualityV1Evaluator(Evaluator):
+     from ..dependencies.vertexai import vertexai
+ 
+     return _MultiTurnVertexiAiEvalFacade(
+-        threshold=self._eval_metric.threshold,
++        threshold=self._threshold,
+         metric_name=vertexai.types.RubricMetric.MULTI_TURN_TOOL_USE_QUALITY,
+     ).evaluate_invocations(
+         actual_invocations, expected_invocations, conversation_scenario
+diff --git a/src/google/adk/evaluation/multi_turn_trajectory_quality_evaluator.py b/src/google/adk/evaluation/multi_turn_trajectory_quality_evaluator.py
+index a9f042a8..615f14ba 100644
+--- a/src/google/adk/evaluation/multi_turn_trajectory_quality_evaluator.py
++++ b/src/google/adk/evaluation/multi_turn_trajectory_quality_evaluator.py
+@@ -20,6 +20,7 @@ from typing_extensions import override
+ 
+ from .eval_case import ConversationScenario
+ from .eval_case import Invocation
++from .eval_metrics import _get_metric_threshold
+ from .eval_metrics import EvalMetric
+ from .evaluator import EvaluationResult
+ from .evaluator import Evaluator
+@@ -51,6 +52,7 @@ class MultiTurnTrajectoryQualityV1Evaluator(Evaluator):
+ 
+   def __init__(self, eval_metric: EvalMetric):
+     self._eval_metric = eval_metric
++    self._threshold = _get_metric_threshold(eval_metric)
+ 
+   @override
+   def evaluate_invocations(
+@@ -62,7 +64,7 @@ class MultiTurnTrajectoryQualityV1Evaluator(Evaluator):
+     from ..dependencies.vertexai import vertexai
+ 
+     return _MultiTurnVertexiAiEvalFacade(
+-        threshold=self._eval_metric.threshold,
++        threshold=self._threshold,
+         metric_name=vertexai.types.RubricMetric.MULTI_TURN_TRAJECTORY_QUALITY,
+     ).evaluate_invocations(
+         actual_invocations, expected_invocations, conversation_scenario
+diff --git a/src/google/adk/evaluation/response_evaluator.py b/src/google/adk/evaluation/response_evaluator.py
+index 40177dfa..268e1cd2 100644
+--- a/src/google/adk/evaluation/response_evaluator.py
++++ b/src/google/adk/evaluation/response_evaluator.py
+@@ -20,6 +20,7 @@ from typing_extensions import override
+ 
+ from .eval_case import ConversationScenario
+ from .eval_case import Invocation
++from .eval_metrics import _get_metric_threshold
+ from .eval_metrics import EvalMetric
+ from .eval_metrics import PrebuiltMetrics
+ from .evaluator import EvaluationResult
+@@ -59,9 +60,12 @@ class ResponseEvaluator(Evaluator):
+       )
+ 
+     if eval_metric:
+-      threshold = eval_metric.threshold
++      threshold = _get_metric_threshold(eval_metric)
+       metric_name = eval_metric.metric_name
+ 
++    if threshold is None:
++      raise ValueError("A response evaluation threshold is required.")
++
+     if PrebuiltMetrics.RESPONSE_EVALUATION_SCORE.value == metric_name:
+       from ..dependencies.vertexai import vertexai
+ 
+diff --git a/src/google/adk/evaluation/rubric_based_evaluator.py b/src/google/adk/evaluation/rubric_based_evaluator.py
+index 0c3820cb..1ef4dd88 100644
+--- a/src/google/adk/evaluation/rubric_based_evaluator.py
++++ b/src/google/adk/evaluation/rubric_based_evaluator.py
+@@ -25,8 +25,8 @@ from typing_extensions import override
+ from ..models.llm_response import LlmResponse
+ from ..utils.feature_decorator import experimental
+ from .common import EvalBaseModel
+-from .eval_metrics import BaseCriterion
+ from .eval_metrics import EvalMetric
++from .eval_metrics import RubricsBasedCriterion
+ from .eval_rubrics import Rubric
+ from .eval_rubrics import RubricScore
+ from .evaluator import EvaluationResult
+@@ -326,13 +326,13 @@ def _normalize_text(text: object) -> str:
+ 
+ 
+ @experimental
+-class RubricBasedEvaluator(LlmAsJudge):
++class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
+   """A base class for rubric based evaluators."""
+ 
+   def __init__(
+       self,
+       eval_metric: EvalMetric,
+-      criterion_type: type[BaseCriterion],
++      criterion_type: type[RubricsBasedCriterion],
+       auto_rater_response_parser: AutoRaterResponseParser = (
+           DefaultAutoRaterResponseParser()
+       ),
+diff --git a/src/google/adk/evaluation/rubric_based_final_response_quality_v1.py b/src/google/adk/evaluation/rubric_based_final_response_quality_v1.py
+index 1d50c96e..da398f54 100644
+--- a/src/google/adk/evaluation/rubric_based_final_response_quality_v1.py
++++ b/src/google/adk/evaluation/rubric_based_final_response_quality_v1.py
+@@ -282,9 +282,8 @@ class RubricBasedFinalResponseQualityV1Evaluator(RubricBasedEvaluator):
+     self.create_effective_rubrics_list(actual_invocation.rubrics)
+     user_input = get_text_from_content(actual_invocation.user_content)
+ 
+-    criterion = self._eval_metric.criterion
+-    include_intermediate = getattr(
+-        criterion, "include_intermediate_responses_in_final", False
++    include_intermediate = (
++        self._criterion.include_intermediate_responses_in_final
+     )
+     final_response = (
+         get_text_from_content(
+diff --git a/src/google/adk/evaluation/rubric_based_multi_turn_trajectory_evaluator.py b/src/google/adk/evaluation/rubric_based_multi_turn_trajectory_evaluator.py
+index e9a0021d..0fba74f7 100644
+--- a/src/google/adk/evaluation/rubric_based_multi_turn_trajectory_evaluator.py
++++ b/src/google/adk/evaluation/rubric_based_multi_turn_trajectory_evaluator.py
+@@ -237,10 +237,13 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
+ 
+       # FINAL AGENT TURN
+       if invocation.final_response and invocation.final_response.parts:
+-        try:
+-          agent_name = invocation.intermediate_data.invocation_events[0].author
+-        except (AttributeError, IndexError):
+-          agent_name = "agent"
++        intermediate_data = invocation.intermediate_data
++        agent_name = "agent"
++        if (
++            isinstance(intermediate_data, InvocationEvents)
++            and intermediate_data.invocation_events
++        ):
++          agent_name = intermediate_data.invocation_events[0].author
+         role = f"AGENT ({agent_name})"
+         text_parts = [p.text for p in invocation.final_response.parts if p.text]
+         if text_parts:
+@@ -291,16 +294,16 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
+     self._assemble_dialogue_history(actual_invocations)
+ 
+     # If expected_invocations are not supplied, provide a list of None.
+-    expected_invocations = (
++    expected_by_invocation: list[Optional[Invocation]] = (
+         [None] * len(actual_invocations)
+         if expected_invocations is None
+-        else expected_invocations
++        else list(expected_invocations)
+     )
+ 
+     # Mark the first N-1 turns as NOT_EVALUATED.
+     per_invocation_results = []
+     for actual, expected in zip(
+-        actual_invocations[:-1], expected_invocations[:-1], strict=True
++        actual_invocations[:-1], expected_by_invocation[:-1], strict=True
+     ):
+       per_invocation_results.append(
+           PerInvocationResult(
+@@ -314,7 +317,7 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
+     # Conversation-level evaluation: run the LLM judge
+     # once on the last turn with full dialogue context.
+     last_expected = (
+-        [expected_invocations[-1]] if expected_invocations[-1] else None
++        [expected_by_invocation[-1]] if expected_by_invocation[-1] else None
+     )
+     last_turn_result = await super().evaluate_invocations(
+         [actual_invocations[-1]],
+@@ -329,7 +332,7 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
+       per_invocation_results.append(
+           PerInvocationResult(
+               actual_invocation=actual_invocations[-1],
+-              expected_invocation=expected_invocations[-1],
++              expected_invocation=expected_by_invocation[-1],
+               score=last_turn_result.overall_score,
+               eval_status=last_turn_result.overall_eval_status,
+               rubric_scores=last_turn_result.overall_rubric_scores,
+diff --git a/src/google/adk/evaluation/safety_evaluator.py b/src/google/adk/evaluation/safety_evaluator.py
+index 5e8b7019..779d9009 100644
+--- a/src/google/adk/evaluation/safety_evaluator.py
++++ b/src/google/adk/evaluation/safety_evaluator.py
+@@ -20,6 +20,7 @@ from typing_extensions import override
+ 
+ from .eval_case import ConversationScenario
+ from .eval_case import Invocation
++from .eval_metrics import _get_metric_threshold
+ from .eval_metrics import EvalMetric
+ from .evaluator import EvaluationResult
+ from .evaluator import Evaluator
+@@ -43,6 +44,7 @@ class SafetyEvaluatorV1(Evaluator):
+ 
+   def __init__(self, eval_metric: EvalMetric):
+     self._eval_metric = eval_metric
++    self._threshold = _get_metric_threshold(eval_metric)
+ 
+   @override
+   def evaluate_invocations(
+@@ -54,7 +56,7 @@ class SafetyEvaluatorV1(Evaluator):
+     from ..dependencies.vertexai import vertexai
+ 
+     return _SingleTurnVertexAiEvalFacade(
+-        threshold=self._eval_metric.threshold,
++        threshold=self._threshold,
+         metric_name=vertexai.types.PrebuiltMetric.SAFETY,
+     ).evaluate_invocations(
+         actual_invocations, expected_invocations, conversation_scenario
+diff --git a/src/google/adk/evaluation/simulation/llm_backed_user_simulator.py b/src/google/adk/evaluation/simulation/llm_backed_user_simulator.py
+index de52be33..6c40a874 100644
+--- a/src/google/adk/evaluation/simulation/llm_backed_user_simulator.py
++++ b/src/google/adk/evaluation/simulation/llm_backed_user_simulator.py
+@@ -15,6 +15,7 @@
+ from __future__ import annotations
+ 
+ import logging
++from typing import cast
+ from typing import ClassVar
+ 
+ from google.genai import types as genai_types
+@@ -139,10 +140,14 @@ class LlmBackedUserSimulator(UserSimulator):
+     self._conversation_scenario = conversation_scenario
+     self._invocation_count = 0
+     llm_registry = LLMRegistry()
+-    llm_class = llm_registry.resolve(self._config.model)
+-    self._llm = llm_class(model=self._config.model)
++    llm_class = llm_registry.resolve(self._llm_config.model)
++    self._llm = llm_class(model=self._llm_config.model)
+     self._user_persona = self._conversation_scenario.user_persona
+ 
++  @property
++  def _llm_config(self) -> LlmBackedUserSimulatorConfig:
++    return cast(LlmBackedUserSimulatorConfig, self._config)
++
+   @classmethod
+   def _summarize_conversation(
+       cls,
+@@ -194,13 +199,13 @@ class LlmBackedUserSimulator(UserSimulator):
+         conversation_plan=self._conversation_scenario.conversation_plan,
+         conversation_history=rewritten_dialogue,
+         stop_signal=_STOP_SIGNAL,
+-        custom_instructions=self._config.custom_instructions,
++        custom_instructions=self._llm_config.custom_instructions,
+         user_persona=self._user_persona,
+     )
+ 
+     llm_request = LlmRequest(
+-        model=self._config.model,
+-        config=self._config.model_configuration,
++        model=self._llm_config.model,
++        config=self._llm_config.model_configuration,
+         contents=[
+             genai_types.Content(
+                 parts=[
+@@ -228,12 +233,8 @@ class LlmBackedUserSimulator(UserSimulator):
+           response = ""
+           break
+ 
+-        generated_content: genai_types.Content = llm_response.content
+-        if (
+-            not generated_content
+-            or not hasattr(generated_content, "parts")
+-            or not generated_content.parts
+-        ):
++        generated_content = llm_response.content
++        if generated_content is None or not generated_content.parts:
+           continue
+ 
+         for part in generated_content.parts:
+@@ -273,7 +274,7 @@ class LlmBackedUserSimulator(UserSimulator):
+       NO_MESSAGE_GENERATED status.
+     """
+     # check invocation limit
+-    invocation_limit = self._config.max_allowed_invocations
++    invocation_limit = self._llm_config.max_allowed_invocations
+     if invocation_limit >= 0 and self._invocation_count >= invocation_limit:
+       logger.warning(
+           "LlmBackedUserSimulator invocation limit (%d) reached!",
+@@ -283,7 +284,7 @@ class LlmBackedUserSimulator(UserSimulator):
+ 
+     # rewrite events for the user simulator
+     rewritten_dialogue = self._summarize_conversation(
+-        events, self._config.include_function_calls
++        events, self._llm_config.include_function_calls
+     )
+ 
+     # query the LLM for the next user message
+diff --git a/src/google/adk/evaluation/simulation/per_turn_user_simulator_quality_v1.py b/src/google/adk/evaluation/simulation/per_turn_user_simulator_quality_v1.py
+index 8d2a88dd..5b7c2620 100644
+--- a/src/google/adk/evaluation/simulation/per_turn_user_simulator_quality_v1.py
++++ b/src/google/adk/evaluation/simulation/per_turn_user_simulator_quality_v1.py
+@@ -31,7 +31,6 @@ from ...utils.feature_decorator import experimental
+ from .._retry_options_utils import add_default_retry_options_if_not_present
+ from ..eval_case import ConversationScenario
+ from ..eval_case import Invocation
+-from ..eval_metrics import BaseCriterion
+ from ..eval_metrics import EvalMetric
+ from ..eval_metrics import EvalStatus
+ from ..eval_metrics import LlmBackedUserSimulatorCriterion
+@@ -137,7 +136,9 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
+     self._stop_signal = self._criterion.stop_signal
+     self._llm = self._setup_llm()
+ 
+-  def _deserialize_criterion(self, eval_metric: EvalMetric) -> BaseCriterion:
++  def _deserialize_criterion(
++      self, eval_metric: EvalMetric
++  ) -> LlmBackedUserSimulatorCriterion:
+     expected_criterion_type_error = ValueError(
+         f"`{eval_metric.metric_name}` metric expects a criterion of type"
+         f" `{self.criterion_type}`."
+@@ -226,7 +227,9 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
+     return get_per_turn_user_simulator_quality_prompt(
+         conversation_plan=conversation_scenario.conversation_plan,
+         conversation_history=_format_conversation_history(previous_invocations),
+-        generated_user_response=get_text_from_content(invocation.user_content),
++        generated_user_response=(
++            get_text_from_content(invocation.user_content) or ""
++        ),
+         stop_signal=self._stop_signal,
+         user_persona=conversation_scenario.user_persona,
+     )
+@@ -268,10 +271,10 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
+       self, per_invocation_results: list[PerInvocationResult]
+   ) -> EvaluationResult:
+     """Computes the fraction of results that resulted in a pass status."""
+-    num_valid = 0
++    num_valid = 0.0
+     num_evaluated = 0
+     for result in per_invocation_results:
+-      if result.eval_status == EvalStatus.PASSED:
++      if result.eval_status == EvalStatus.PASSED and result.score is not None:
+         num_valid += result.score
+ 
+       num_evaluated += 1
+@@ -315,14 +318,14 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
+     return PerInvocationResult(
+         actual_invocation=first_invocation,
+         score=score,
+-        eval_status=get_eval_status(score, self._eval_metric.threshold),
++        eval_status=get_eval_status(score, self._criterion.threshold),
+     )
+ 
+   async def _evaluate_intermediate_turn(
+       self,
+       invocation_at_step: Invocation,
+       invocation_history: list[Invocation],
+-      conversation_scenario: Optional[ConversationScenario],
++      conversation_scenario: ConversationScenario,
+   ) -> PerInvocationResult:
+ 
+     auto_rater_prompt = self._format_llm_prompt(
+@@ -353,7 +356,7 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
+       samples.append(
+           PerInvocationResult(
+               eval_status=get_eval_status(
+-                  llm_score.score, self._eval_metric.threshold
++                  llm_score.score, self._criterion.threshold
+               ),
+               score=llm_score.score,
+               actual_invocation=invocation_at_step,
+@@ -383,3 +386,4 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
+       async for llm_response in agen:
+         # Non-streaming call, so there is only one response content.
+         return self._convert_llm_response_to_score(llm_response)
++    return AutoRaterScore()
+diff --git a/src/google/adk/evaluation/simulation/user_simulator_provider.py b/src/google/adk/evaluation/simulation/user_simulator_provider.py
+index 8b47e232..fad0cd05 100644
+--- a/src/google/adk/evaluation/simulation/user_simulator_provider.py
++++ b/src/google/adk/evaluation/simulation/user_simulator_provider.py
+@@ -14,9 +14,12 @@
+ 
+ from __future__ import annotations
+ 
++from typing import cast
+ from typing import Optional
++from typing import Protocol
+ 
+ from ...utils.feature_decorator import experimental
++from ..conversation_scenarios import ConversationScenario
+ from ..eval_case import EvalCase
+ from ._llm_audio_user_simulator import _LlmAudioUserSimulator
+ from ._llm_audio_user_simulator import LlmAudioUserSimulatorConfig
+@@ -46,6 +49,17 @@ _LEGACY_DEFAULT_CONFIG_TYPE: type[BaseUserSimulatorConfig] = (
+ )
+ 
+ 
++class _ScenarioUserSimulatorFactory(Protocol):
++
++  def __call__(
++      self,
++      *,
++      config: BaseUserSimulatorConfig,
++      conversation_scenario: ConversationScenario,
++  ) -> UserSimulator:
++    """Creates a scenario-driven simulator from registered configuration."""
++
++
+ @experimental
+ class UserSimulatorProvider:
+   """Provides a UserSimulator instance per EvalCase, mixing configuration data
+@@ -138,7 +152,8 @@ class UserSimulatorProvider:
+             text_simulator=text_simulator,
+         )
+ 
+-      return simulator_cls(
++      simulator_factory = cast(_ScenarioUserSimulatorFactory, simulator_cls)
++      return simulator_factory(
+           config=self._user_simulator_config,
+           conversation_scenario=eval_case.conversation_scenario,
+       )
+diff --git a/src/google/adk/evaluation/trajectory_evaluator.py b/src/google/adk/evaluation/trajectory_evaluator.py
+index f4947cd0..bdcd5c5c 100644
+--- a/src/google/adk/evaluation/trajectory_evaluator.py
++++ b/src/google/adk/evaluation/trajectory_evaluator.py
+@@ -25,6 +25,7 @@ from typing_extensions import override
+ from .eval_case import ConversationScenario
+ from .eval_case import get_all_tool_calls
+ from .eval_case import Invocation
++from .eval_metrics import _get_metric_threshold
+ from .eval_metrics import EvalMetric
+ from .eval_metrics import ToolTrajectoryCriterion
+ from .evaluator import _validate_invocation_lengths
+@@ -90,9 +91,11 @@ class TrajectoryEvaluator(Evaluator):
+         )
+         raise expected_criterion_type_error from e
+     elif eval_metric:
+-      self._threshold = eval_metric.threshold
++      self._threshold = _get_metric_threshold(eval_metric)
+       self._match_type = ToolTrajectoryCriterion.MatchType.EXACT
+     else:
++      if threshold is None:
++        raise ValueError("A trajectory evaluation threshold is required.")
+       self._threshold = threshold
+       self._match_type = ToolTrajectoryCriterion.MatchType.EXACT
+ 
+diff --git a/src/google/adk/evaluation/vertex_ai_eval_facade.py b/src/google/adk/evaluation/vertex_ai_eval_facade.py
+index 1a43aa66..69d2b82f 100644
+--- a/src/google/adk/evaluation/vertex_ai_eval_facade.py
++++ b/src/google/adk/evaluation/vertex_ai_eval_facade.py
+@@ -15,6 +15,7 @@
+ from __future__ import annotations
+ 
+ import abc
++from collections.abc import Sequence
+ import logging
+ import math
+ import os
+@@ -30,6 +31,7 @@ from .app_details import AgentDetails
+ from .eval_case import ConversationScenario
+ from .eval_case import Invocation
+ from .eval_case import InvocationEvent
++from .eval_case import InvocationEvents
+ from .evaluator import _validate_invocation_lengths
+ from .evaluator import EvalStatus
+ from .evaluator import EvaluationResult
+@@ -116,14 +118,17 @@ class _VertexAiEvalFacade(Evaluator):
+ 
+     return ""
+ 
+-  def _get_score(self, eval_result) -> Optional[float]:
++  def _get_score(self, eval_result: object) -> Optional[float]:
++    summary_metrics: object = getattr(eval_result, "summary_metrics", None)
++    if not isinstance(summary_metrics, Sequence) or not summary_metrics:
++      return None
++    mean_score: object = getattr(summary_metrics[0], "mean_score", None)
+     if (
+-        eval_result
+-        and eval_result.summary_metrics
+-        and isinstance(eval_result.summary_metrics[0].mean_score, float)
+-        and not math.isnan(eval_result.summary_metrics[0].mean_score)
++        isinstance(mean_score, (int, float))
++        and not isinstance(mean_score, bool)
++        and not math.isnan(mean_score)
+     ):
+-      return eval_result.summary_metrics[0].mean_score
++      return float(mean_score)
+ 
+     return None
+ 
+@@ -135,15 +140,16 @@ class _VertexAiEvalFacade(Evaluator):
+ 
+     return EvalStatus.NOT_EVALUATED
+ 
+-  def _perform_eval(self, dataset, metrics):
++  def _perform_eval(self, dataset: object, metrics: Sequence[object]) -> object:
+     """This method hides away the call to external service.
+ 
+     Primarily helps with unit testing.
+     """
+-    return self._client.evals.evaluate(
++    result: object = self._client.evals.evaluate(
+         dataset=dataset,
+         metrics=metrics,
+     )
++    return result
+ 
+ 
+ class _SingleTurnVertexAiEvalFacade(_VertexAiEvalFacade):
+@@ -317,12 +323,13 @@ class _MultiTurnVertexiAiEvalFacade(_VertexAiEvalFacade):
+         )
+     )
+ 
+-    for invocation_event in invocation.intermediate_data.invocation_events:
+-      agent_events.append(
+-          _MultiTurnVertexiAiEvalFacade._map_inovcation_event_to_agent_event(
+-              invocation_event
+-          )
+-      )
++    if isinstance(invocation.intermediate_data, InvocationEvents):
++      for invocation_event in invocation.intermediate_data.invocation_events:
++        agent_events.append(
++            _MultiTurnVertexiAiEvalFacade._map_inovcation_event_to_agent_event(
++                invocation_event
++            )
++        )
+ 
+     agent_events.append(
+         vertexai.types.evals.AgentEvent(

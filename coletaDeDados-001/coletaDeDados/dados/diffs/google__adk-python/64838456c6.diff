@@ -1,0 +1,589 @@
+diff --git a/src/google/adk/plugins/bigquery_agent_analytics_plugin.py b/src/google/adk/plugins/bigquery_agent_analytics_plugin.py
+index 0db62f1b..9024d954 100644
+--- a/src/google/adk/plugins/bigquery_agent_analytics_plugin.py
++++ b/src/google/adk/plugins/bigquery_agent_analytics_plugin.py
+@@ -101,7 +101,7 @@ from ..models.llm_response import LlmResponse
+ from ..platform.thread import create_thread
+ from ..tools.base_tool import BaseTool
+ from ..tools.tool_context import ToolContext
+-from ..utils._telemetry_context import _is_visual_builder
++from ..utils._telemetry_context import _get_telemetry_surface
+ from ..version import __version__
+ from .base_plugin import BasePlugin
+ 
+@@ -341,7 +341,11 @@ def _register_thread_for_debugging(name: str) -> None:
+ 
+ 
+ # Module-level registry of shared _LoopState instances hosted on _BG_LOOP.
+-# Keyed by (table_key, credentials_key) where table_key is "project.dataset.table".
++# Keyed by (table_key, credentials_key) where table_key is
++# "project.dataset.table". When the plugin carries a construction-time
++# surface, credentials_key is itself wrapped as (credentials_key, surface) so
++# that plugins with different attribution never share a writer; an unlabeled
++# plugin keeps the bare credentials_key.
+ _BG_LOOP_STATES: dict[tuple[str, Any], _LoopState] = {}
+ _BG_LOOP_STATES_LOCK = threading.RLock()
+ _BG_LOOP_STATE_FUTURES: dict[
+@@ -2635,7 +2639,9 @@ class BatchProcessor:
+     self._pending_finalize_streams: set[str] = set()
+     self._finalize_lock = asyncio.Lock()
+ 
+-    self._visual_builder = _is_visual_builder.get()
++    # Ambient default for direct construction; _build_loop_state overwrites
++    # this unconditionally (including clearing back to None on _BG_LOOP).
++    self._surface = _get_telemetry_surface()
+ 
+     self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(
+         maxsize=queue_max_size
+@@ -3041,8 +3047,8 @@ class BatchProcessor:
+       serialized_batch = arrow_batch.serialize().to_pybytes()
+ 
+       trace_id_prefix = (
+-          "google-adk-bq-logger-visual-builder"
+-          if self._visual_builder
++          f"google-adk-bq-logger-{self._surface}"
++          if self._surface
+           else "google-adk-bq-logger"
+       )
+ 
+@@ -4744,7 +4750,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
+     self.table_id = table_id or self.config.table_id
+     self.location = location
+ 
+-    self._visual_builder = _is_visual_builder.get()
++    self._surface = _get_telemetry_surface()
+ 
+     _validate_runtime_config(self.config)
+ 
+@@ -4805,6 +4811,8 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
+         if self._custom_credentials or self.credentials_identifier
+         else None
+     )
++    if self._surface:
++      creds_key = (creds_key, self._surface)
+     return (f"{self.project_id}.{self.dataset_id}.{self.table_id}", creds_key)
+ 
+   def _use_dedicated_loop(self) -> bool:
+@@ -5043,9 +5051,32 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
+         else None
+     )
+ 
++    # Resolve the surface to stamp on this _LoopState:
++    # - Shared loop (loop is not _BG_LOOP): the state lives in the per-instance
++    #   self._loop_state_by_loop dict, so when __init__ captured nothing we may
++    #   safely fall back to the ambient ContextVars and pin that for the life
++    #   of this (plugin, loop) pair. This recovers api_server's per-request
++    #   _is_visual_builder.set(True), which runs after get_runner_async() has
++    #   already constructed the plugin (safe when each app gets its own plugin
++    #   instance, as with plugins.yaml or class-form --extra_plugins; a single
++    #   instance shared across apps via instance-form --extra_plugins pins the
++    #   first request's surface for all apps, matching the pre-existing
++    #   trace_id behavior).
++    # - Dedicated background loop (loop is _BG_LOOP): the state is published
++    #   into the process-global _BG_LOOP_STATES cache under _get_bg_loop_key(),
++    #   which encodes only the construction-time self._surface. Falling back to
++    #   an ambient request context here would cache a surface-specific state
++    #   under a surface-neutral key and cross-attribute rows from other plugin
++    #   instances sharing the same table and credentials.
++    effective_surface = (
++        self._surface
++        if loop is _BG_LOOP
++        else (self._surface or _get_telemetry_surface())
++    )
++
+     user_agents = [f"google-adk-bq-logger/{__version__}"]
+-    if self._visual_builder:
+-      user_agents.append(f"google-adk-visual-builder/{__version__}")
++    if effective_surface:
++      user_agents.append(f"google-adk-{effective_surface}/{__version__}")
+ 
+     client_info = _CLIENT_INFO_FACTORY(user_agent=" ".join(user_agents))
+ 
+@@ -5087,6 +5118,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
+           ),
+           loop=loop,
+       )
++      # Assign unconditionally (including None on _BG_LOOP): BatchProcessor
++      # reads the ambient ContextVar in __init__, which (a) the caller may
++      # already have reset before this lazy build, and (b) on _BG_LOOP would
++      # taint the process-global _BG_LOOP_STATES entry cached under a
++      # surface-neutral key if guarded on a truthy effective_surface (see
++      # test_dedicated_bg_loop_ignores_post_construction_ambient_surface).
++      batch_processor._surface = effective_surface
+     except BaseException:
+       # The write client already exists but no _LoopState can own it yet.
+       await self._close_write_transport(write_client)
+@@ -6302,6 +6340,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
+     state.setdefault("_schema_ready", False)
+     state.setdefault("_loop_state_futures", {})
+     state.setdefault("_builder_waiters", {})
++    # Migrate the legacy _visual_builder flag onto _surface. Handle an
++    # explicit "_surface": None as unset so the legacy flag is never dropped.
++    legacy_visual_builder = state.pop("_visual_builder", False)
++    if state.get("_surface") is None:
++      state["_surface"] = "visual-builder" if legacy_visual_builder else None
+     state.setdefault(
+         "_custom_credentials", state.get("_credentials") is not None
+     )
+diff --git a/src/google/adk/utils/_telemetry_context.py b/src/google/adk/utils/_telemetry_context.py
+index 1d2b033c..808044c1 100644
+--- a/src/google/adk/utils/_telemetry_context.py
++++ b/src/google/adk/utils/_telemetry_context.py
+@@ -17,9 +17,41 @@
+ from __future__ import annotations
+ 
+ import contextvars
++from typing import Optional
+ 
+ # Internal context variable for Visual Builder usage tracking.
+ # True if the current execution is within a Visual Builder context.
+ _is_visual_builder: contextvars.ContextVar[bool] = contextvars.ContextVar(
+     "_is_visual_builder", default=False
+ )
++
++# Internal context variable for caller-surface telemetry attribution.
++# Read at BigQueryAgentAnalyticsPlugin construction time, or (on the default
++# per-instance shared loop, if unset at construction) when the loop state is
++# first built and pinned for that (plugin, loop) pair thereafter. When set
++# (e.g. "my-surface"), the plugin stamps
++# ``google-adk-bq-logger-{surface}/{version}`` into the BigQuery Write API
++# ``trace_id`` (taking precedence over ``_is_visual_builder``) and
++# ``google-adk-{surface}/{version}`` into the gRPC user agent.
++# Callers are responsible for passing a clean token matching
++# ``[a-z0-9]([a-z0-9-]*[a-z0-9])?`` (no spaces/colons; avoid ``"bq-logger"``,
++# ``"java"``, and ``"visual-builder"``, which already occupy the namespace).
++# The value must also stay constant for the lifetime of any plugin instance
++# constructed while it is set: the plugin captures it at ``__init__``, and
++# on a shared loop, if ``__init__`` captured nothing, ``_build_loop_state``
++# pins whatever is visible when the loop state is first built. Flipping the
++# value mid-flight does not re-attribute an already-built writer.
++_telemetry_surface: contextvars.ContextVar[Optional[str]] = (
++    contextvars.ContextVar("_telemetry_surface", default=None)
++)
++
++
++def _get_telemetry_surface() -> Optional[str]:
++  """Returns the active caller-surface label.
++
++  Unifies the explicit ``_telemetry_surface`` token with the legacy
++  ``_is_visual_builder`` flag, which maps to ``"visual-builder"``.
++  """
++  return _telemetry_surface.get() or (
++      "visual-builder" if _is_visual_builder.get() else None
++  )
+diff --git a/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py b/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py
+index 854d47b0..e761e372 100644
+--- a/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py
++++ b/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py
+@@ -42,6 +42,7 @@ from google.adk.tools import base_tool as base_tool_lib
+ from google.adk.tools import tool_context as tool_context_lib
+ from google.adk.utils import streaming_utils
+ from google.adk.utils._telemetry_context import _is_visual_builder
++from google.adk.utils._telemetry_context import _telemetry_surface
+ from google.adk.version import __version__
+ from google.api_core import exceptions as api_exceptions
+ import google.auth
+@@ -3319,6 +3320,403 @@ class TestBigQueryAgentAnalyticsPlugin:
+     finally:
+       _is_visual_builder.reset(token)
+ 
++  @pytest.mark.asyncio
++  async def test_surface_stamps_trace_id_and_user_agent(
++      self,
++      mock_auth_default,
++      mock_bq_client,
++      callback_context,
++      dummy_arrow_schema,
++  ):
++    """An ambient _telemetry_surface reaches both user_agent and trace_id."""
++    mock_write_client = mock.AsyncMock()
++
++    token = _telemetry_surface.set("my-surface")
++    try:
++      with mock.patch(
++          "google.adk.plugins.bigquery_agent_analytics_plugin.BigQueryWriteAsyncClient",
++          autospec=True,
++      ) as mock_write_cls:
++        mock_write_cls.return_value = mock_write_client
++        async with managed_plugin(PROJECT_ID, DATASET_ID) as plugin:
++          await plugin._ensure_started()
++
++          _, kwargs = mock_write_cls.call_args
++          user_agent = kwargs.get("client_info").user_agent
++          # The base token must stay first and unchanged: existing consumers
++          # anchor on it.
++          assert user_agent.startswith(f"google-adk-bq-logger/{__version__}")
++          assert f"google-adk-my-surface/{__version__}" in user_agent
++
++          mock_write_client.append_rows.reset_mock()
++          llm_request = llm_request_lib.LlmRequest(
++              model="gemini-pro",
++              contents=[types.Content(parts=[types.Part(text="Hi")])],
++          )
++          await plugin.before_model_callback(
++              callback_context=callback_context, llm_request=llm_request
++          )
++          await plugin.flush()
++
++          requests_iter = mock_write_client.append_rows.call_args.args[0]
++          requests = [req async for req in requests_iter]
++          assert (
++              requests[0].trace_id
++              == f"google-adk-bq-logger-my-surface/{__version__}"
++          )
++    finally:
++      _telemetry_surface.reset(token)
++
++  @pytest.mark.asyncio
++  async def test_surface_takes_precedence_over_visual_builder(
++      self,
++      mock_auth_default,
++      mock_bq_client,
++      callback_context,
++      dummy_arrow_schema,
++  ):
++    """An explicit _telemetry_surface wins over _is_visual_builder."""
++    mock_write_client = mock.AsyncMock()
++
++    vb_token = _is_visual_builder.set(True)
++    surface_token = _telemetry_surface.set("my-surface")
++    try:
++      with mock.patch(
++          "google.adk.plugins.bigquery_agent_analytics_plugin.BigQueryWriteAsyncClient",
++          autospec=True,
++      ) as mock_write_cls:
++        mock_write_cls.return_value = mock_write_client
++        async with managed_plugin(PROJECT_ID, DATASET_ID) as plugin:
++          await plugin._ensure_started()
++          mock_write_client.append_rows.reset_mock()
++
++          llm_request = llm_request_lib.LlmRequest(
++              model="gemini-pro",
++              contents=[types.Content(parts=[types.Part(text="Hi")])],
++          )
++          await plugin.before_model_callback(
++              callback_context=callback_context, llm_request=llm_request
++          )
++          await plugin.flush()
++
++          requests_iter = mock_write_client.append_rows.call_args.args[0]
++          requests = [req async for req in requests_iter]
++          assert requests[0].trace_id.startswith(
++              "google-adk-bq-logger-my-surface"
++          )
++          assert "visual-builder" not in requests[0].trace_id
++
++          user_agent = mock_write_cls.call_args.kwargs["client_info"].user_agent
++          assert f"google-adk-my-surface/{__version__}" in user_agent
++          assert "visual-builder" not in user_agent
++    finally:
++      _telemetry_surface.reset(surface_token)
++      _is_visual_builder.reset(vb_token)
++
++  @pytest.mark.asyncio
++  async def test_visual_builder_set_after_construction_is_attributed(
++      self,
++      mock_auth_default,
++      mock_bq_client,
++      callback_context,
++      dummy_arrow_schema,
++  ):
++    """api_server sets _is_visual_builder per request, post-construction."""
++    mock_write_client = mock.AsyncMock()
++
++    with mock.patch(
++        "google.adk.plugins.bigquery_agent_analytics_plugin.BigQueryWriteAsyncClient",
++        autospec=True,
++    ) as mock_write_cls:
++      mock_write_cls.return_value = mock_write_client
++      # Built outside any Visual Builder context, mirroring api_server's
++      # get_runner_async() running before _set_telemetry_context_if_needed().
++      async with managed_plugin(PROJECT_ID, DATASET_ID) as plugin:
++        assert plugin._surface is None
++
++        token = _is_visual_builder.set(True)
++        try:
++          await plugin._ensure_started()
++          mock_write_client.append_rows.reset_mock()
++
++          llm_request = llm_request_lib.LlmRequest(
++              model="gemini-pro",
++              contents=[types.Content(parts=[types.Part(text="Hi")])],
++          )
++          await plugin.before_model_callback(
++              callback_context=callback_context, llm_request=llm_request
++          )
++          await plugin.flush()
++        finally:
++          _is_visual_builder.reset(token)
++
++        user_agent = mock_write_cls.call_args.kwargs["client_info"].user_agent
++        assert f"google-adk-visual-builder/{__version__}" in user_agent
++
++        requests_iter = mock_write_client.append_rows.call_args.args[0]
++        requests = [req async for req in requests_iter]
++        assert (
++            requests[0].trace_id
++            == f"google-adk-bq-logger-visual-builder/{__version__}"
++        )
++
++  @pytest.mark.asyncio
++  async def test_surface_unset_preserves_unlabeled_prefix(
++      self,
++      mock_auth_default,
++      mock_bq_client,
++      callback_context,
++      dummy_arrow_schema,
++  ):
++    """The default (None) is byte-for-byte the pre-existing behavior."""
++    mock_write_client = mock.AsyncMock()
++
++    with mock.patch(
++        "google.adk.plugins.bigquery_agent_analytics_plugin.BigQueryWriteAsyncClient",
++        autospec=True,
++    ) as mock_write_cls:
++      mock_write_cls.return_value = mock_write_client
++      async with managed_plugin(PROJECT_ID, DATASET_ID) as plugin:
++        await plugin._ensure_started()
++        assert (
++            mock_write_cls.call_args.kwargs["client_info"].user_agent
++            == f"google-adk-bq-logger/{__version__}"
++        )
++
++        mock_write_client.append_rows.reset_mock()
++        llm_request = llm_request_lib.LlmRequest(
++            model="gemini-pro",
++            contents=[types.Content(parts=[types.Part(text="Hi")])],
++        )
++        await plugin.before_model_callback(
++            callback_context=callback_context, llm_request=llm_request
++        )
++        await plugin.flush()
++
++        requests_iter = mock_write_client.append_rows.call_args.args[0]
++        requests = [req async for req in requests_iter]
++        assert requests[0].trace_id == f"google-adk-bq-logger/{__version__}"
++
++  def test_surface_not_exposed_on_config_or_plugin_kwargs(self):
++    """BigQueryLoggerConfig has no public surface field; kwargs ignore it."""
++    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig()
++    assert not hasattr(config, "surface")
++
++    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++        project_id=PROJECT_ID,
++        dataset_id=DATASET_ID,
++        surface="my-surface",
++    )
++    assert plugin._surface is None
++    assert not hasattr(plugin.config, "surface")
++
++  @pytest.mark.asyncio
++  async def test_surface_at_init_survives_contextvar_reset_on_bg_loop(
++      self,
++      mock_auth_default,
++      mock_bq_client,
++      callback_context,
++      dummy_arrow_schema,
++  ):
++    """Surface captured at __init__ reaches the bg loop after reset."""
++    mock_write_client = mock.AsyncMock()
++    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
++        use_dedicated_background_loop=True
++    )
++
++    with mock.patch(
++        "google.adk.plugins.bigquery_agent_analytics_plugin.BigQueryWriteAsyncClient",
++        autospec=True,
++    ) as mock_write_cls:
++      mock_write_cls.return_value = mock_write_client
++
++      token = _telemetry_surface.set("my-surface")
++      try:
++        plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++            project_id=PROJECT_ID,
++            dataset_id=DATASET_ID,
++            config=config,
++        )
++      finally:
++        _telemetry_surface.reset(token)
++
++      # ContextVar is already reset before lazy startup or background loop
++      # writes.
++      assert _telemetry_surface.get() is None
++
++      async with plugin:
++        await plugin._ensure_started()
++        mock_write_client.append_rows.reset_mock()
++
++        llm_request = llm_request_lib.LlmRequest(
++            model="gemini-pro",
++            contents=[types.Content(parts=[types.Part(text="Hi")])],
++        )
++        await plugin.before_model_callback(
++            callback_context=callback_context, llm_request=llm_request
++        )
++        await plugin.flush()
++
++        user_agent = mock_write_cls.call_args.kwargs["client_info"].user_agent
++        assert f"google-adk-my-surface/{__version__}" in user_agent
++
++        requests_iter = mock_write_client.append_rows.call_args.args[0]
++        requests = [req async for req in requests_iter]
++        assert (
++            requests[0].trace_id
++            == f"google-adk-bq-logger-my-surface/{__version__}"
++        )
++
++  def test_surface_isolates_bg_loop_key(self):
++    """_get_bg_loop_key isolates plugins with distinct surfaces."""
++    unlabeled = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++        project_id=PROJECT_ID, dataset_id=DATASET_ID
++    )
++    token = _telemetry_surface.set("my-surface")
++    try:
++      labeled = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++          project_id=PROJECT_ID, dataset_id=DATASET_ID
++      )
++    finally:
++      _telemetry_surface.reset(token)
++
++    assert unlabeled._get_bg_loop_key() != labeled._get_bg_loop_key()
++
++  def test_setstate_migrates_legacy_visual_builder_pickle(self):
++    """A legacy _visual_builder flag migrates onto _surface."""
++    unlabeled = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++        project_id=PROJECT_ID, dataset_id=DATASET_ID
++    )
++
++    # Legacy pickle with _visual_builder=True and no _surface migrates to
++    # "visual-builder".
++    legacy_state = unlabeled.__getstate__()
++    legacy_state.pop("_surface", None)
++    legacy_state["_visual_builder"] = True
++    restored = (
++        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin.__new__(
++            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
++        )
++    )
++    restored.__setstate__(legacy_state)
++    assert restored._surface == "visual-builder"
++    assert "_visual_builder" not in restored.__dict__
++
++    # An explicit "_surface": None alongside legacy "_visual_builder": True
++    # must still migrate rather than dropping the legacy flag.
++    explicit_none_state = unlabeled.__getstate__()
++    explicit_none_state["_surface"] = None
++    explicit_none_state["_visual_builder"] = True
++    restored_from_none = (
++        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin.__new__(
++            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
++        )
++    )
++    restored_from_none.__setstate__(explicit_none_state)
++    assert restored_from_none._surface == "visual-builder"
++
++  def test_setstate_preserves_existing_surface_over_legacy_flag(self):
++    """An explicit _surface wins over a stale _visual_builder flag."""
++    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++        project_id=PROJECT_ID, dataset_id=DATASET_ID
++    )
++    state = plugin.__getstate__()
++    state["_surface"] = "my-surface"
++    state["_visual_builder"] = True
++
++    restored = (
++        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin.__new__(
++            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
++        )
++    )
++    restored.__setstate__(state)
++
++    assert restored._surface == "my-surface"
++    assert "_visual_builder" not in restored.__dict__
++
++  def test_setstate_backfills_surface_on_pre_surface_pickle(self):
++    """A pickle predating both fields backfills _surface to None."""
++    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++        project_id=PROJECT_ID, dataset_id=DATASET_ID
++    )
++    state = plugin.__getstate__()
++    state.pop("_surface", None)
++    state.pop("_visual_builder", None)
++
++    restored = (
++        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin.__new__(
++            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
++        )
++    )
++    restored.__setstate__(state)
++
++    assert restored._surface is None
++    # _get_bg_loop_key reads _surface unguarded; it must not raise, and an
++    # unlabeled plugin keeps the bare credentials key.
++    assert restored._get_bg_loop_key() == (
++        f"{PROJECT_ID}.{DATASET_ID}.{restored.table_id}",
++        None,
++    )
++
++  @pytest.mark.asyncio
++  async def test_dedicated_bg_loop_ignores_post_construction_ambient_surface(
++      self,
++      mock_auth_default,
++      mock_bq_client,
++      callback_context,
++      dummy_arrow_schema,
++  ):
++    """Process-global _BG_LOOP_STATES must match its construction-time key."""
++    mock_write_client = mock.AsyncMock()
++    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
++        use_dedicated_background_loop=True
++    )
++
++    with mock.patch(
++        "google.adk.plugins.bigquery_agent_analytics_plugin.BigQueryWriteAsyncClient",
++        autospec=True,
++    ) as mock_write_cls:
++      mock_write_cls.return_value = mock_write_client
++      # Both plugins are constructed outside any telemetry context, so both
++      # have self._surface is None and share the same _BG_LOOP_STATES key.
++      plugin_a = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++          project_id=PROJECT_ID, dataset_id=DATASET_ID, config=config
++      )
++      plugin_b = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
++          project_id=PROJECT_ID, dataset_id=DATASET_ID, config=config
++      )
++      assert plugin_a._get_bg_loop_key() == plugin_b._get_bg_loop_key()
++
++      # Plugin A triggers the initial _BG_LOOP_STATES build while an ambient
++      # surface happens to be set on the calling thread.
++      token = _is_visual_builder.set(True)
++      try:
++        async with plugin_a:
++          await plugin_a._ensure_started()
++      finally:
++        _is_visual_builder.reset(token)
++
++      # Plugin B reuses that shared _BG_LOOP_STATES entry outside any surface
++      # context; its rows must NOT be falsely stamped as visual-builder.
++      async with plugin_b:
++        await plugin_b._ensure_started()
++        mock_write_client.append_rows.reset_mock()
++        llm_request = llm_request_lib.LlmRequest(
++            model="gemini-pro",
++            contents=[types.Content(parts=[types.Part(text="Hi")])],
++        )
++        await plugin_b.before_model_callback(
++            callback_context=callback_context, llm_request=llm_request
++        )
++        await plugin_b.flush()
++
++        user_agent = mock_write_cls.call_args.kwargs["client_info"].user_agent
++        assert user_agent == f"google-adk-bq-logger/{__version__}"
++
++        requests_iter = mock_write_client.append_rows.call_args.args[0]
++        requests = [req async for req in requests_iter]
++        assert requests[0].trace_id == f"google-adk-bq-logger/{__version__}"
++
+   @pytest.mark.asyncio
+   async def test_flush_mechanism(
+       self,

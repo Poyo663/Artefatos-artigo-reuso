@@ -1,0 +1,1384 @@
+diff --git a/src/google/adk/tools/environment/_edit_file_tool.py b/src/google/adk/tools/environment/_edit_file_tool.py
+new file mode 100644
+index 00000000..fa9f3143
+--- /dev/null
++++ b/src/google/adk/tools/environment/_edit_file_tool.py
+@@ -0,0 +1,140 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""EditFileTool for performing surgical text replacements in existing files."""
++
++from __future__ import annotations
++
++import logging
++import re
++from typing import Any
++from typing import Optional
++from typing import TYPE_CHECKING
++
++from google.genai import types
++from typing_extensions import override
++
++from ...environment._base_environment import BaseEnvironment
++from ...utils.feature_decorator import experimental
++from ..base_tool import BaseTool
++
++if TYPE_CHECKING:
++  from ..tool_context import ToolContext
++
++
++logger = logging.getLogger('google_adk.' + __name__)
++
++
++@experimental
++class EditFileTool(BaseTool):
++  """Perform a surgical text replacement in an existing file."""
++
++  def __init__(self, environment: BaseEnvironment):
++    super().__init__(
++        name='EditFile',
++        description=(
++            'Replace an exact substring in an existing file '
++            'with new text. The old_string must appear exactly '
++            'once in the file. To create new files, use the WriteFile tool.'
++        ),
++    )
++    self._environment = environment
++
++  @override
++  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
++    return types.FunctionDeclaration(
++        name=self.name,
++        description=self.description,
++        parameters_json_schema={
++            'type': 'object',
++            'properties': {
++                'path': {
++                    'type': 'string',
++                    'description': (
++                        'Path of the file to edit within the environment.'
++                    ),
++                },
++                'old_string': {
++                    'type': 'string',
++                    'description': (
++                        'The exact text to find and replace. Must not be empty.'
++                    ),
++                },
++                'new_string': {
++                    'type': 'string',
++                    'description': 'The replacement text.',
++                },
++            },
++            'required': ['path', 'old_string', 'new_string'],
++        },
++    )
++
++  @override
++  async def run_async(
++      self, *, args: dict[str, Any], tool_context: ToolContext
++  ) -> Any:
++    path = args.get('path', '')
++    old_string = args.get('old_string', '')
++    new_string = args.get('new_string', '')
++    if not path:
++      return {'status': 'error', 'error': '`path` is required.'}
++
++    if not old_string:
++      return {
++          'status': 'error',
++          'error': (
++              '`old_string` cannot be empty. To create a new '
++              'file, use the WriteFile tool.'
++          ),
++      }
++
++    try:
++      data_bytes = await self._environment.read_file(path)
++      content = data_bytes.decode('utf-8', errors='replace')
++    except FileNotFoundError:
++      return {'status': 'error', 'error': f'File not found: {path}'}
++
++    # Normalize line breaks in old_string to \n and use regex for flexible matching
++    normalized_old = old_string.replace('\r\n', '\n')
++    pattern = re.escape(normalized_old).replace('\n', '\r?\n')
++
++    matches = re.findall(pattern, content)
++    count = len(matches)
++
++    if count == 0:
++      return {
++          'status': 'error',
++          'error': (
++              '`old_string` not found in file. Read the file first '
++              'to verify contents.'
++          ),
++      }
++    if count > 1:
++      return {
++          'status': 'error',
++          'error': (
++              f'`old_string` appears {count} times. Provide more '
++              'surrounding context to make it unique.'
++          ),
++      }
++
++    new_content = re.sub(pattern, lambda m: new_string, content, count=1)
++    await self._environment.write_file(path, new_content)
++    return {'status': 'ok', 'message': f'Edited {path}'}
++
++  def _detect_error_in_response(self, response: Any) -> Optional[str]:
++    """Telemetry hook: returns an error type if the response indicates an error."""
++    if isinstance(response, dict) and response.get('status') == 'error':
++      return 'TOOL_ERROR'
++    return None
+diff --git a/src/google/adk/tools/environment/_environment_toolset.py b/src/google/adk/tools/environment/_environment_toolset.py
+index 2d894c33..1dfaff7a 100644
+--- a/src/google/adk/tools/environment/_environment_toolset.py
++++ b/src/google/adk/tools/environment/_environment_toolset.py
+@@ -26,10 +26,10 @@ from typing_extensions import override
+ from ...utils.feature_decorator import experimental
+ from ..base_toolset import BaseToolset
+ from ._constants import ENVIRONMENT_INSTRUCTION
+-from ._tools import EditFileTool
+-from ._tools import ExecuteTool
+-from ._tools import ReadFileTool
+-from ._tools import WriteFileTool
++from ._edit_file_tool import EditFileTool
++from ._execute_tool import ExecuteTool
++from ._read_file_tool import ReadFileTool
++from ._write_file_tool import WriteFileTool
+ 
+ if TYPE_CHECKING:
+   from ...agents.readonly_context import ReadonlyContext
+diff --git a/src/google/adk/tools/environment/_execute_tool.py b/src/google/adk/tools/environment/_execute_tool.py
+new file mode 100644
+index 00000000..73b245a0
+--- /dev/null
++++ b/src/google/adk/tools/environment/_execute_tool.py
+@@ -0,0 +1,137 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""ExecuteTool for running shell commands in the environment."""
++
++from __future__ import annotations
++
++import logging
++from typing import Any
++from typing import Optional
++from typing import TYPE_CHECKING
++
++from google.genai import types
++from typing_extensions import override
++
++from ...environment._base_environment import BaseEnvironment
++from ...environment._base_environment import ExecutionResult
++from ...utils.feature_decorator import experimental
++from ..base_tool import BaseTool
++from ._constants import DEFAULT_TIMEOUT
++from ._constants import MAX_OUTPUT_CHARS
++from ._utils import truncate as _truncate
++
++if TYPE_CHECKING:
++  from ..tool_context import ToolContext
++
++
++logger = logging.getLogger('google_adk.' + __name__)
++
++
++_EXECUTE_TOOL_DESCRIPTION = """
++Run a shell command in the environment. For running programs, tests, and build
++commands ONLY. WARNING: Do NOT use for file reading -- use the ReadFile tool
++instead. Shell commands like 'cat, head, tail will produce inferior results.
++Good: Execute("python3 script.py"), Execute("pytest"), Execute("find ...").
++Bad: Execute("head ..."), Execute("cat ...").
++"""
++
++
++@experimental
++class ExecuteTool(BaseTool):
++  """Run a shell command in the environment's working directory."""
++
++  def __init__(
++      self,
++      environment: BaseEnvironment,
++      *,
++      max_output_chars: Optional[int] = None,
++  ):
++    super().__init__(
++        name='Execute',
++        description=_EXECUTE_TOOL_DESCRIPTION,
++    )
++    self._environment = environment
++    self._max_output_chars = (
++        max_output_chars if max_output_chars is not None else MAX_OUTPUT_CHARS
++    )
++
++  @override
++  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
++    return types.FunctionDeclaration(
++        name=self.name,
++        description=self.description,
++        parameters_json_schema={
++            'type': 'object',
++            'properties': {
++                'command': {
++                    'type': 'string',
++                    'description': (
++                        'The shell command to execute. Chain dependent commands'
++                        ' with &&.'
++                    ),
++                },
++            },
++            'required': ['command'],
++        },
++    )
++
++  @override
++  async def run_async(
++      self, *, args: dict[str, Any], tool_context: ToolContext
++  ) -> Any:
++    command = args.get('command', '')
++    if not command:
++      return {'status': 'error', 'error': '`command` is required.'}
++
++    logger.debug('Execute command: %s', command)
++    try:
++      execution_result: ExecutionResult = await self._environment.execute(
++          command, timeout=DEFAULT_TIMEOUT
++      )
++      logger.debug(
++          'Execute result: exit_code=%d, stdout=%r, stderr=%r, timed_out=%r',
++          execution_result.exit_code,
++          execution_result.stdout[:200] if execution_result.stdout else '',
++          execution_result.stderr[:200] if execution_result.stderr else '',
++          execution_result.timed_out,
++      )
++    except Exception as e:
++      logger.exception('Execute failed: %s', e)
++      return {'status': 'error', 'error': str(e)}
++
++    result: dict[str, Any] = {'status': 'ok'}
++    if execution_result.stdout:
++      result['stdout'] = _truncate(
++          execution_result.stdout,
++          limit=self._max_output_chars,
++      )
++    if execution_result.stderr:
++      result['stderr'] = _truncate(
++          execution_result.stderr,
++          limit=self._max_output_chars,
++      )
++    if execution_result.exit_code != 0:
++      result['status'] = 'error'
++      result['exit_code'] = execution_result.exit_code
++    if execution_result.timed_out:
++      result['status'] = 'error'
++      result['error'] = f'Command timed out after {DEFAULT_TIMEOUT}s.'
++    return result
++
++  def _detect_error_in_response(self, response: Any) -> Optional[str]:
++    """Telemetry hook: returns an error type if the response indicates an error."""
++    if isinstance(response, dict) and response.get('status') == 'error':
++      return 'TOOL_ERROR'
++    return None
+diff --git a/src/google/adk/tools/environment/_read_file_tool.py b/src/google/adk/tools/environment/_read_file_tool.py
+new file mode 100644
+index 00000000..e3342d4d
+--- /dev/null
++++ b/src/google/adk/tools/environment/_read_file_tool.py
+@@ -0,0 +1,168 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""ReadFileTool for reading file contents in the environment."""
++
++from __future__ import annotations
++
++import logging
++from typing import Any
++from typing import Optional
++from typing import TYPE_CHECKING
++
++from google.genai import types
++from typing_extensions import override
++
++from ...environment._base_environment import BaseEnvironment
++from ...utils.feature_decorator import experimental
++from ..base_tool import BaseTool
++from ._constants import MAX_OUTPUT_CHARS
++from ._utils import truncate as _truncate
++
++if TYPE_CHECKING:
++  from ..tool_context import ToolContext
++
++
++logger = logging.getLogger('google_adk.' + __name__)
++
++
++@experimental
++class ReadFileTool(BaseTool):
++  """Read a file from the environment."""
++
++  def __init__(
++      self,
++      environment: BaseEnvironment,
++      *,
++      max_output_chars: Optional[int] = None,
++  ):
++    super().__init__(
++        name='ReadFile',
++        description=(
++            'Read the contents of a file in the environment. '
++            'Returns the file content with line numbers.'
++        ),
++    )
++    self._environment = environment
++    self._max_output_chars = (
++        max_output_chars if max_output_chars is not None else MAX_OUTPUT_CHARS
++    )
++
++  @override
++  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
++    return types.FunctionDeclaration(
++        name=self.name,
++        description=self.description,
++        parameters_json_schema={
++            'type': 'object',
++            'properties': {
++                'path': {
++                    'type': 'string',
++                    'description': (
++                        'Path of the file to read within the environment.'
++                    ),
++                },
++                'start_line': {
++                    'type': 'integer',
++                    'description': (
++                        'First line to return (1-based, '
++                        'inclusive). Defaults to 1.'
++                    ),
++                },
++                'end_line': {
++                    'type': 'integer',
++                    'description': (
++                        'Last line to return (1-based, '
++                        'inclusive). Defaults to end of file.'
++                    ),
++                },
++            },
++            'required': ['path'],
++        },
++    )
++
++  @override
++  async def run_async(
++      self, *, args: dict[str, Any], tool_context: ToolContext
++  ) -> Any:
++    path = args.get('path', '')
++    if not path:
++      return {'status': 'error', 'error': '`path` is required.'}
++    start_line = args.get('start_line')
++    end_line = args.get('end_line')
++
++    # Use `sed` to read the file if start_line or end_line are specified.
++    if (start_line and start_line > 1) or end_line:
++      start = start_line or 1
++      if end_line:
++        sed_range = f'{start},{end_line}'
++      else:
++        sed_range = f'{start},$'
++      # TODO: use shlex.quote to quote `path` and `sed_range`.
++      cmd = f"cat -n '{path}' | sed -n '{sed_range}p'"
++      res = await self._environment.execute(cmd)
++      if res.exit_code == 0:
++        return {
++            'status': 'ok',
++            'content': _truncate(
++                res.stdout,
++                limit=self._max_output_chars,
++            ),
++        }
++
++    try:
++      data_bytes = await self._environment.read_file(path)
++      text = data_bytes.decode('utf-8', errors='replace')
++      lines = text.splitlines(True)
++      total = len(lines)
++      start = max(1, start_line or 1)
++      end = min(total, end_line or total)
++      if start > total:
++        return {
++            'status': 'error',
++            'error': (
++                f'`start_line` {start} exceeds file length ({total} lines).'
++            ),
++            'total_lines': total,
++        }
++      if start > end:
++        return {
++            'status': 'error',
++            'error': f'`start_line` ({start}) is after `end_line` ({end}).',
++            'total_lines': total,
++        }
++      selected = lines[start - 1 : end]
++      numbered = ''.join(
++          f'{start + i:6d}\t{line}' for i, line in enumerate(selected)
++      )
++      result = {
++          'status': 'ok',
++          'content': _truncate(
++              numbered,
++              limit=self._max_output_chars,
++          ),
++      }
++      if start > 1 or end < total:
++        result['total_lines'] = total
++      return result
++    except FileNotFoundError:
++      return {'status': 'error', 'error': f'File not found: {path}'}
++    except Exception as e:
++      return {'status': 'error', 'error': str(e)}
++
++  def _detect_error_in_response(self, response: Any) -> Optional[str]:
++    """Telemetry hook: returns an error type if the response indicates an error."""
++    if isinstance(response, dict) and response.get('status') == 'error':
++      return 'TOOL_ERROR'
++    return None
+diff --git a/src/google/adk/tools/environment/_tools.py b/src/google/adk/tools/environment/_tools.py
+deleted file mode 100644
+index ad339cf4..00000000
+--- a/src/google/adk/tools/environment/_tools.py
++++ /dev/null
+@@ -1,435 +0,0 @@
+-# Copyright 2026 Google LLC
+-#
+-# Licensed under the Apache License, Version 2.0 (the "License");
+-# you may not use this file except in compliance with the License.
+-# You may obtain a copy of the License at
+-#
+-#     http://www.apache.org/licenses/LICENSE-2.0
+-#
+-# Unless required by applicable law or agreed to in writing, software
+-# distributed under the License is distributed on an "AS IS" BASIS,
+-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-# See the License for the specific language governing permissions and
+-# limitations under the License.
+-
+-"""Tools available in the environment toolset."""
+-
+-from __future__ import annotations
+-
+-import logging
+-import re
+-from typing import Any
+-from typing import Optional
+-from typing import TYPE_CHECKING
+-
+-from google.genai import types
+-from typing_extensions import override
+-
+-from ...environment._base_environment import BaseEnvironment
+-from ...environment._base_environment import ExecutionResult
+-from ...utils.feature_decorator import experimental
+-from ..base_tool import BaseTool
+-from ._constants import DEFAULT_TIMEOUT
+-from ._constants import MAX_OUTPUT_CHARS
+-
+-if TYPE_CHECKING:
+-  from ..tool_context import ToolContext
+-
+-
+-logger = logging.getLogger('google_adk.' + __name__)
+-
+-
+-def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+-  """Truncate text to *limit* characters with a notice."""
+-  if len(text) <= limit:
+-    return text
+-  return text[:limit] + f'\n... (truncated, {len(text)} total chars)'
+-
+-
+-_EXECUTE_TOOL_DESCRIPTION = """
+-Run a shell command in the environment. For running programs, tests, and build
+-commands ONLY. WARNING: Do NOT use for file reading -- use the ReadFile tool
+-instead. Shell commands like 'cat, head, tail will produce inferior results.
+-Good: Execute("python3 script.py"), Execute("pytest"), Execute("find ...").
+-Bad: Execute("head ..."), Execute("cat ...").
+-"""
+-
+-
+-@experimental
+-class ExecuteTool(BaseTool):
+-  """Run a shell command in the environment's working directory."""
+-
+-  def __init__(
+-      self,
+-      environment: BaseEnvironment,
+-      *,
+-      max_output_chars: Optional[int] = None,
+-  ):
+-    super().__init__(
+-        name='Execute',
+-        description=_EXECUTE_TOOL_DESCRIPTION,
+-    )
+-    self._environment = environment
+-    self._max_output_chars = (
+-        max_output_chars if max_output_chars is not None else MAX_OUTPUT_CHARS
+-    )
+-
+-  @override
+-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+-    return types.FunctionDeclaration(
+-        name=self.name,
+-        description=self.description,
+-        parameters_json_schema={
+-            'type': 'object',
+-            'properties': {
+-                'command': {
+-                    'type': 'string',
+-                    'description': (
+-                        'The shell command to execute. Chain dependent commands'
+-                        ' with &&.'
+-                    ),
+-                },
+-            },
+-            'required': ['command'],
+-        },
+-    )
+-
+-  @override
+-  async def run_async(
+-      self, *, args: dict[str, Any], tool_context: ToolContext
+-  ) -> Any:
+-    command = args.get('command', '')
+-    if not command:
+-      return {'status': 'error', 'error': '`command` is required.'}
+-
+-    logger.debug('Execute command: %s', command)
+-    try:
+-      execution_result: ExecutionResult = await self._environment.execute(
+-          command, timeout=DEFAULT_TIMEOUT
+-      )
+-      logger.debug(
+-          'Execute result: exit_code=%d, stdout=%r, stderr=%r, timed_out=%r',
+-          execution_result.exit_code,
+-          execution_result.stdout[:200] if execution_result.stdout else '',
+-          execution_result.stderr[:200] if execution_result.stderr else '',
+-          execution_result.timed_out,
+-      )
+-    except Exception as e:
+-      logger.exception('Execute failed: %s', e)
+-      return {'status': 'error', 'error': str(e)}
+-
+-    result: dict[str, Any] = {'status': 'ok'}
+-    if execution_result.stdout:
+-      result['stdout'] = _truncate(
+-          execution_result.stdout,
+-          limit=self._max_output_chars,
+-      )
+-    if execution_result.stderr:
+-      result['stderr'] = _truncate(
+-          execution_result.stderr,
+-          limit=self._max_output_chars,
+-      )
+-    if execution_result.exit_code != 0:
+-      result['status'] = 'error'
+-      result['exit_code'] = execution_result.exit_code
+-    if execution_result.timed_out:
+-      result['status'] = 'error'
+-      result['error'] = f'Command timed out after {DEFAULT_TIMEOUT}s.'
+-    return result
+-
+-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+-    """Telemetry hook: returns an error type if the response indicates an error."""
+-    if isinstance(response, dict) and response.get('status') == 'error':
+-      return 'TOOL_ERROR'
+-    return None
+-
+-
+-@experimental
+-class ReadFileTool(BaseTool):
+-  """Read a file from the environment."""
+-
+-  def __init__(
+-      self,
+-      environment: BaseEnvironment,
+-      *,
+-      max_output_chars: Optional[int] = None,
+-  ):
+-    super().__init__(
+-        name='ReadFile',
+-        description=(
+-            'Read the contents of a file in the environment. '
+-            'Returns the file content with line numbers.'
+-        ),
+-    )
+-    self._environment = environment
+-    self._max_output_chars = (
+-        max_output_chars if max_output_chars is not None else MAX_OUTPUT_CHARS
+-    )
+-
+-  @override
+-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+-    return types.FunctionDeclaration(
+-        name=self.name,
+-        description=self.description,
+-        parameters_json_schema={
+-            'type': 'object',
+-            'properties': {
+-                'path': {
+-                    'type': 'string',
+-                    'description': (
+-                        'Path of the file to read within the environment.'
+-                    ),
+-                },
+-                'start_line': {
+-                    'type': 'integer',
+-                    'description': (
+-                        'First line to return (1-based, '
+-                        'inclusive). Defaults to 1.'
+-                    ),
+-                },
+-                'end_line': {
+-                    'type': 'integer',
+-                    'description': (
+-                        'Last line to return (1-based, '
+-                        'inclusive). Defaults to end of file.'
+-                    ),
+-                },
+-            },
+-            'required': ['path'],
+-        },
+-    )
+-
+-  @override
+-  async def run_async(
+-      self, *, args: dict[str, Any], tool_context: ToolContext
+-  ) -> Any:
+-    path = args.get('path', '')
+-    if not path:
+-      return {'status': 'error', 'error': '`path` is required.'}
+-    start_line = args.get('start_line')
+-    end_line = args.get('end_line')
+-
+-    # Use `sed` to read the file if start_line or end_line are specified.
+-    if (start_line and start_line > 1) or end_line:
+-      start = start_line or 1
+-      if end_line:
+-        sed_range = f'{start},{end_line}'
+-      else:
+-        sed_range = f'{start},$'
+-      cmd = f"cat -n '{path}' | sed -n '{sed_range}p'"
+-      res = await self._environment.execute(cmd)
+-      if res.exit_code == 0:
+-        return {
+-            'status': 'ok',
+-            'content': _truncate(
+-                res.stdout,
+-                limit=self._max_output_chars,
+-            ),
+-        }
+-
+-    try:
+-      data_bytes = await self._environment.read_file(path)
+-      text = data_bytes.decode('utf-8', errors='replace')
+-      lines = text.splitlines(True)
+-      total = len(lines)
+-      start = max(1, start_line or 1)
+-      end = min(total, end_line or total)
+-      if start > total:
+-        return {
+-            'status': 'error',
+-            'error': (
+-                f'`start_line` {start} exceeds file length ({total} lines).'
+-            ),
+-            'total_lines': total,
+-        }
+-      if start > end:
+-        return {
+-            'status': 'error',
+-            'error': f'`start_line` ({start}) is after `end_line` ({end}).',
+-            'total_lines': total,
+-        }
+-      selected = lines[start - 1 : end]
+-      numbered = ''.join(
+-          f'{start + i:6d}\t{line}' for i, line in enumerate(selected)
+-      )
+-      result = {
+-          'status': 'ok',
+-          'content': _truncate(
+-              numbered,
+-              limit=self._max_output_chars,
+-          ),
+-      }
+-      if start > 1 or end < total:
+-        result['total_lines'] = total
+-      return result
+-    except FileNotFoundError:
+-      return {'status': 'error', 'error': f'File not found: {path}'}
+-    except Exception as e:
+-      return {'status': 'error', 'error': str(e)}
+-
+-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+-    """Telemetry hook: returns an error type if the response indicates an error."""
+-    if isinstance(response, dict) and response.get('status') == 'error':
+-      return 'TOOL_ERROR'
+-    return None
+-
+-
+-@experimental
+-class WriteFileTool(BaseTool):
+-  """Create or overwrite a file in the environment."""
+-
+-  def __init__(self, environment: BaseEnvironment):
+-    super().__init__(
+-        name='WriteFile',
+-        description=(
+-            'Create or overwrite a file in the environment. '
+-            'Use for new files or full rewrites. For small '
+-            'changes to existing files, prefer EditFile.'
+-        ),
+-    )
+-    self._environment = environment
+-
+-  @override
+-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+-    return types.FunctionDeclaration(
+-        name=self.name,
+-        description=self.description,
+-        parameters_json_schema={
+-            'type': 'object',
+-            'properties': {
+-                'path': {
+-                    'type': 'string',
+-                    'description': 'Path to the file within the environment.',
+-                },
+-                'content': {
+-                    'type': 'string',
+-                    'description': 'The full file content to write.',
+-                },
+-            },
+-            'required': ['path', 'content'],
+-        },
+-    )
+-
+-  @override
+-  async def run_async(
+-      self, *, args: dict[str, Any], tool_context: ToolContext
+-  ) -> Any:
+-    path = args.get('path', '')
+-    content = args.get('content', '')
+-    if not path:
+-      return {'status': 'error', 'error': '`path` is required.'}
+-    try:
+-      await self._environment.write_file(path, content)
+-    except Exception as e:
+-      return {'status': 'error', 'error': str(e)}
+-    return {'status': 'ok', 'message': f'Wrote {path}'}
+-
+-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+-    """Telemetry hook: returns an error type if the response indicates an error."""
+-    if isinstance(response, dict) and response.get('status') == 'error':
+-      return 'TOOL_ERROR'
+-    return None
+-
+-
+-@experimental
+-class EditFileTool(BaseTool):
+-  """Perform a surgical text replacement in an existing file."""
+-
+-  def __init__(self, environment: BaseEnvironment):
+-    super().__init__(
+-        name='EditFile',
+-        description=(
+-            'Replace an exact substring in an existing file '
+-            'with new text. The old_string must appear exactly '
+-            'once in the file. To create new files, use the WriteFile tool.'
+-        ),
+-    )
+-    self._environment = environment
+-
+-  @override
+-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+-    return types.FunctionDeclaration(
+-        name=self.name,
+-        description=self.description,
+-        parameters_json_schema={
+-            'type': 'object',
+-            'properties': {
+-                'path': {
+-                    'type': 'string',
+-                    'description': (
+-                        'Path of the file to edit within the environment.'
+-                    ),
+-                },
+-                'old_string': {
+-                    'type': 'string',
+-                    'description': (
+-                        'The exact text to find and replace. Must not be empty.'
+-                    ),
+-                },
+-                'new_string': {
+-                    'type': 'string',
+-                    'description': 'The replacement text.',
+-                },
+-            },
+-            'required': ['path', 'old_string', 'new_string'],
+-        },
+-    )
+-
+-  @override
+-  async def run_async(
+-      self, *, args: dict[str, Any], tool_context: ToolContext
+-  ) -> Any:
+-    path = args.get('path', '')
+-    old_string = args.get('old_string', '')
+-    new_string = args.get('new_string', '')
+-    if not path:
+-      return {'status': 'error', 'error': '`path` is required.'}
+-
+-    if not old_string:
+-      return {
+-          'status': 'error',
+-          'error': (
+-              '`old_string` cannot be empty. To create a new '
+-              'file, use the WriteFile tool.'
+-          ),
+-      }
+-
+-    try:
+-      data_bytes = await self._environment.read_file(path)
+-      content = data_bytes.decode('utf-8', errors='replace')
+-    except FileNotFoundError:
+-      return {'status': 'error', 'error': f'File not found: {path}'}
+-
+-    # Normalize line breaks in old_string to \n and use regex for flexible matching
+-    normalized_old = old_string.replace('\r\n', '\n')
+-    pattern = re.escape(normalized_old).replace('\n', '\r?\n')
+-
+-    matches = re.findall(pattern, content)
+-    count = len(matches)
+-
+-    if count == 0:
+-      return {
+-          'status': 'error',
+-          'error': (
+-              '`old_string` not found in file. Read the file first '
+-              'to verify contents.'
+-          ),
+-      }
+-    if count > 1:
+-      return {
+-          'status': 'error',
+-          'error': (
+-              f'`old_string` appears {count} times. Provide more '
+-              'surrounding context to make it unique.'
+-          ),
+-      }
+-
+-    new_content = re.sub(pattern, lambda m: new_string, content, count=1)
+-    await self._environment.write_file(path, new_content)
+-    return {'status': 'ok', 'message': f'Edited {path}'}
+-
+-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+-    """Telemetry hook: returns an error type if the response indicates an error."""
+-    if isinstance(response, dict) and response.get('status') == 'error':
+-      return 'TOOL_ERROR'
+-    return None
+diff --git a/src/google/adk/tools/environment/_utils.py b/src/google/adk/tools/environment/_utils.py
+new file mode 100644
+index 00000000..6e6cc85a
+--- /dev/null
++++ b/src/google/adk/tools/environment/_utils.py
+@@ -0,0 +1,26 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Shared utilities for environment tools."""
++
++from __future__ import annotations
++
++from ._constants import MAX_OUTPUT_CHARS
++
++
++def truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
++  """Truncate text to *limit* characters with a notice."""
++  if len(text) <= limit:
++    return text
++  return text[:limit] + f'\n... (truncated, {len(text)} total chars)'
+diff --git a/src/google/adk/tools/environment/_write_file_tool.py b/src/google/adk/tools/environment/_write_file_tool.py
+new file mode 100644
+index 00000000..6bbb4764
+--- /dev/null
++++ b/src/google/adk/tools/environment/_write_file_tool.py
+@@ -0,0 +1,92 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""WriteFileTool for creating or overwriting files in the environment."""
++
++from __future__ import annotations
++
++import logging
++from typing import Any
++from typing import Optional
++from typing import TYPE_CHECKING
++
++from google.genai import types
++from typing_extensions import override
++
++from ...environment._base_environment import BaseEnvironment
++from ...utils.feature_decorator import experimental
++from ..base_tool import BaseTool
++
++if TYPE_CHECKING:
++  from ..tool_context import ToolContext
++
++
++logger = logging.getLogger('google_adk.' + __name__)
++
++
++@experimental
++class WriteFileTool(BaseTool):
++  """Create or overwrite a file in the environment."""
++
++  def __init__(self, environment: BaseEnvironment):
++    super().__init__(
++        name='WriteFile',
++        description=(
++            'Create or overwrite a file in the environment. '
++            'Use for new files or full rewrites. For small '
++            'changes to existing files, prefer EditFile.'
++        ),
++    )
++    self._environment = environment
++
++  @override
++  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
++    return types.FunctionDeclaration(
++        name=self.name,
++        description=self.description,
++        parameters_json_schema={
++            'type': 'object',
++            'properties': {
++                'path': {
++                    'type': 'string',
++                    'description': 'Path to the file within the environment.',
++                },
++                'content': {
++                    'type': 'string',
++                    'description': 'The full file content to write.',
++                },
++            },
++            'required': ['path', 'content'],
++        },
++    )
++
++  @override
++  async def run_async(
++      self, *, args: dict[str, Any], tool_context: ToolContext
++  ) -> Any:
++    path = args.get('path', '')
++    content = args.get('content', '')
++    if not path:
++      return {'status': 'error', 'error': '`path` is required.'}
++    try:
++      await self._environment.write_file(path, content)
++    except Exception as e:
++      return {'status': 'error', 'error': str(e)}
++    return {'status': 'ok', 'message': f'Wrote {path}'}
++
++  def _detect_error_in_response(self, response: Any) -> Optional[str]:
++    """Telemetry hook: returns an error type if the response indicates an error."""
++    if isinstance(response, dict) and response.get('status') == 'error':
++      return 'TOOL_ERROR'
++    return None
+diff --git a/tests/unittests/telemetry/test_spans.py b/tests/unittests/telemetry/test_spans.py
+index 109e77a3..50fc1924 100644
+--- a/tests/unittests/telemetry/test_spans.py
++++ b/tests/unittests/telemetry/test_spans.py
+@@ -1624,10 +1624,10 @@ def test_detect_error_bash_tool():
+ 
+ 
+ def _environment_tool_classes():
+-  from google.adk.tools.environment._tools import EditFileTool
+-  from google.adk.tools.environment._tools import ExecuteTool
+-  from google.adk.tools.environment._tools import ReadFileTool
+-  from google.adk.tools.environment._tools import WriteFileTool
++  from google.adk.tools.environment._edit_file_tool import EditFileTool
++  from google.adk.tools.environment._execute_tool import ExecuteTool
++  from google.adk.tools.environment._read_file_tool import ReadFileTool
++  from google.adk.tools.environment._write_file_tool import WriteFileTool
+ 
+   return [ExecuteTool, ReadFileTool, WriteFileTool, EditFileTool]
+ 
+diff --git a/tests/unittests/tools/environment/test_edit_file_tool.py b/tests/unittests/tools/environment/test_edit_file_tool.py
+new file mode 100644
+index 00000000..42204096
+--- /dev/null
++++ b/tests/unittests/tools/environment/test_edit_file_tool.py
+@@ -0,0 +1,150 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for EditFileTool.
++
++Verifies that EditFileTool correctly handles line break differences.
++"""
++
++from pathlib import Path
++
++from google.adk.environment._local_environment import LocalEnvironment
++from google.adk.tools.environment._edit_file_tool import EditFileTool
++import pytest
++import pytest_asyncio
++
++
++@pytest_asyncio.fixture(name="env")
++async def _env(tmp_path: Path):
++  """Create and initialize a LocalEnvironment backed by a temp directory."""
++  environment = LocalEnvironment(working_dir=tmp_path)
++  await environment.initialize()
++  yield environment
++  await environment.close()
++
++
++class TestEditFileTool:
++  """Tests for EditFileTool behavior."""
++
++  @pytest.mark.asyncio
++  async def test_edit_file_handles_line_breaks_linux_file_windows_search(
++      self, env: LocalEnvironment
++  ):
++    """File has \\n, search string has \\r\\n."""
++    # Arrange
++    tool = EditFileTool(env)
++    await env.write_file("test.txt", "line1\nline2\nline3")
++
++    args = {
++        "path": "test.txt",
++        "old_string": "line1\r\nline2",
++        "new_string": "line1_replaced\nline2_replaced",
++    }
++
++    # Act
++    result = await tool.run_async(args=args, tool_context=None)
++
++    # Assert
++    assert result["status"] == "ok"
++    data = await env.read_file("test.txt")
++    assert data == b"line1_replaced\nline2_replaced\nline3"
++
++  @pytest.mark.asyncio
++  async def test_edit_file_handles_line_breaks_windows_file_linux_search(
++      self, env: LocalEnvironment
++  ):
++    """File has \\r\\n, search string has \\n."""
++    # Arrange
++    tool = EditFileTool(env)
++    await env.write_file("test.txt", "line1\r\nline2\r\nline3")
++
++    args = {
++        "path": "test.txt",
++        "old_string": "line1\nline2",
++        "new_string": "line1_replaced\r\nline2_replaced",
++    }
++
++    # Act
++    result = await tool.run_async(args=args, tool_context=None)
++
++    # Assert
++    assert result["status"] == "ok"
++    data = await env.read_file("test.txt")
++    assert data == b"line1_replaced\r\nline2_replaced\r\nline3"
++
++  @pytest.mark.asyncio
++  async def test_edit_file_fails_on_multiple_matches(
++      self, env: LocalEnvironment
++  ):
++    """Tool fails if old_string appears multiple times."""
++    # Arrange
++    tool = EditFileTool(env)
++    await env.write_file("test.txt", "line1\nline2\nline1\nline2")
++
++    args = {
++        "path": "test.txt",
++        "old_string": "line1\nline2",
++        "new_string": "replaced",
++    }
++
++    # Act
++    result = await tool.run_async(args=args, tool_context=None)
++
++    # Assert
++    assert result["status"] == "error"
++    assert "appears 2 times" in result["error"]
++
++  @pytest.mark.asyncio
++  async def test_edit_file_exact_match_works(self, env: LocalEnvironment):
++    """Exact match works as before."""
++    # Arrange
++    tool = EditFileTool(env)
++    await env.write_file("test.txt", "line1\nline2\nline3")
++
++    args = {
++        "path": "test.txt",
++        "old_string": "line1\nline2",
++        "new_string": "replaced",
++    }
++
++    # Act
++    result = await tool.run_async(args=args, tool_context=None)
++
++    # Assert
++    assert result["status"] == "ok"
++    data = await env.read_file("test.txt")
++    assert data == b"replaced\nline3"
++
++  @pytest.mark.asyncio
++  async def test_edit_file_handles_special_regex_chars(
++      self, env: LocalEnvironment
++  ):
++    """Special regex characters in old_string are escaped."""
++    # Arrange
++    tool = EditFileTool(env)
++    await env.write_file("test.txt", "line1.content\nline2")
++
++    args = {
++        "path": "test.txt",
++        "old_string": "line1.content",
++        "new_string": "replaced",
++    }
++
++    # Act
++    result = await tool.run_async(args=args, tool_context=None)
++
++    # Assert
++    assert result["status"] == "ok"
++    data = await env.read_file("test.txt")
++    assert data == b"replaced\nline2"
+diff --git a/tests/unittests/tools/environment/test_tools_edit_file.py b/tests/unittests/tools/environment/test_tools_edit_file.py
+deleted file mode 100644
+index d96dcb87..00000000
+--- a/tests/unittests/tools/environment/test_tools_edit_file.py
++++ /dev/null
+@@ -1,150 +0,0 @@
+-# Copyright 2026 Google LLC
+-#
+-# Licensed under the Apache License, Version 2.0 (the "License");
+-# you may not use this file except in compliance with the License.
+-# You may obtain a copy of the License at
+-#
+-#     http://www.apache.org/licenses/LICENSE-2.0
+-#
+-# Unless required by applicable law or agreed to in writing, software
+-# distributed under the License is distributed on an "AS IS" BASIS,
+-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-# See the License for the specific language governing permissions and
+-# limitations under the License.
+-
+-"""Tests for EditFileTool.
+-
+-Verifies that EditFileTool correctly handles line break differences.
+-"""
+-
+-from pathlib import Path
+-
+-from google.adk.environment._local_environment import LocalEnvironment
+-from google.adk.tools.environment._tools import EditFileTool
+-import pytest
+-import pytest_asyncio
+-
+-
+-@pytest_asyncio.fixture(name="env")
+-async def _env(tmp_path: Path):
+-  """Create and initialize a LocalEnvironment backed by a temp directory."""
+-  environment = LocalEnvironment(working_dir=tmp_path)
+-  await environment.initialize()
+-  yield environment
+-  await environment.close()
+-
+-
+-class TestEditFileTool:
+-  """Tests for EditFileTool behavior."""
+-
+-  @pytest.mark.asyncio
+-  async def test_edit_file_handles_line_breaks_linux_file_windows_search(
+-      self, env: LocalEnvironment
+-  ):
+-    """File has \\n, search string has \\r\\n."""
+-    # Arrange
+-    tool = EditFileTool(env)
+-    await env.write_file("test.txt", "line1\nline2\nline3")
+-
+-    args = {
+-        "path": "test.txt",
+-        "old_string": "line1\r\nline2",
+-        "new_string": "line1_replaced\nline2_replaced",
+-    }
+-
+-    # Act
+-    result = await tool.run_async(args=args, tool_context=None)
+-
+-    # Assert
+-    assert result["status"] == "ok"
+-    data = await env.read_file("test.txt")
+-    assert data == b"line1_replaced\nline2_replaced\nline3"
+-
+-  @pytest.mark.asyncio
+-  async def test_edit_file_handles_line_breaks_windows_file_linux_search(
+-      self, env: LocalEnvironment
+-  ):
+-    """File has \\r\\n, search string has \\n."""
+-    # Arrange
+-    tool = EditFileTool(env)
+-    await env.write_file("test.txt", "line1\r\nline2\r\nline3")
+-
+-    args = {
+-        "path": "test.txt",
+-        "old_string": "line1\nline2",
+-        "new_string": "line1_replaced\r\nline2_replaced",
+-    }
+-
+-    # Act
+-    result = await tool.run_async(args=args, tool_context=None)
+-
+-    # Assert
+-    assert result["status"] == "ok"
+-    data = await env.read_file("test.txt")
+-    assert data == b"line1_replaced\r\nline2_replaced\r\nline3"
+-
+-  @pytest.mark.asyncio
+-  async def test_edit_file_fails_on_multiple_matches(
+-      self, env: LocalEnvironment
+-  ):
+-    """Tool fails if old_string appears multiple times."""
+-    # Arrange
+-    tool = EditFileTool(env)
+-    await env.write_file("test.txt", "line1\nline2\nline1\nline2")
+-
+-    args = {
+-        "path": "test.txt",
+-        "old_string": "line1\nline2",
+-        "new_string": "replaced",
+-    }
+-
+-    # Act
+-    result = await tool.run_async(args=args, tool_context=None)
+-
+-    # Assert
+-    assert result["status"] == "error"
+-    assert "appears 2 times" in result["error"]
+-
+-  @pytest.mark.asyncio
+-  async def test_edit_file_exact_match_works(self, env: LocalEnvironment):
+-    """Exact match works as before."""
+-    # Arrange
+-    tool = EditFileTool(env)
+-    await env.write_file("test.txt", "line1\nline2\nline3")
+-
+-    args = {
+-        "path": "test.txt",
+-        "old_string": "line1\nline2",
+-        "new_string": "replaced",
+-    }
+-
+-    # Act
+-    result = await tool.run_async(args=args, tool_context=None)
+-
+-    # Assert
+-    assert result["status"] == "ok"
+-    data = await env.read_file("test.txt")
+-    assert data == b"replaced\nline3"
+-
+-  @pytest.mark.asyncio
+-  async def test_edit_file_handles_special_regex_chars(
+-      self, env: LocalEnvironment
+-  ):
+-    """Special regex characters in old_string are escaped."""
+-    # Arrange
+-    tool = EditFileTool(env)
+-    await env.write_file("test.txt", "line1.content\nline2")
+-
+-    args = {
+-        "path": "test.txt",
+-        "old_string": "line1.content",
+-        "new_string": "replaced",
+-    }
+-
+-    # Act
+-    result = await tool.run_async(args=args, tool_context=None)
+-
+-    # Assert
+-    assert result["status"] == "ok"
+-    data = await env.read_file("test.txt")
+-    assert data == b"replaced\nline2"

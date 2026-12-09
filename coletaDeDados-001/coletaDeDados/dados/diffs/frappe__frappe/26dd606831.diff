@@ -1,0 +1,828 @@
+diff --git a/frappe/email/doctype/email_account/email_account.json b/frappe/email/doctype/email_account/email_account.json
+index 65053bab3d..1e3e995669 100644
+--- a/frappe/email/doctype/email_account/email_account.json
++++ b/frappe/email/doctype/email_account/email_account.json
+@@ -603,5 +603,6 @@
+  ],
+  "sort_field": "modified",
+  "sort_order": "DESC",
++ "states": [],
+  "track_changes": 1
+-}
++}
+\ No newline at end of file
+diff --git a/frappe/integrations/doctype/google_calendar/google_calendar.py b/frappe/integrations/doctype/google_calendar/google_calendar.py
+index d8dc7fab1d..09ed012454 100644
+--- a/frappe/integrations/doctype/google_calendar/google_calendar.py
++++ b/frappe/integrations/doctype/google_calendar/google_calendar.py
+@@ -13,7 +13,7 @@ from googleapiclient.errors import HttpError
+ 
+ import frappe
+ from frappe import _
+-from frappe.integrations.doctype.google_settings.google_settings import get_auth_url
++from frappe.integrations.google_oauth import GoogleOAuth
+ from frappe.model.document import Document
+ from frappe.utils import (
+ 	add_days,
+@@ -90,7 +90,7 @@ class GoogleCalendar(Document):
+ 		}
+ 
+ 		try:
+-			r = requests.post(get_auth_url(), data=data).json()
++			r = requests.post(GoogleOAuth.OAUTH_URL, data=data).json()
+ 		except requests.exceptions.HTTPError:
+ 			button_label = frappe.bold(_("Allow Google Calendar Access"))
+ 			frappe.throw(
+@@ -130,7 +130,7 @@ def authorize_access(g_calendar, reauthorize=None):
+ 				"redirect_uri": redirect_uri,
+ 				"grant_type": "authorization_code",
+ 			}
+-			r = requests.post(get_auth_url(), data=data).json()
++			r = requests.post(GoogleOAuth.OAUTH_URL, data=data).json()
+ 
+ 			if "refresh_token" in r:
+ 				frappe.db.set_value(
+@@ -191,7 +191,7 @@ def get_google_calendar_object(g_calendar):
+ 	credentials_dict = {
+ 		"token": account.get_access_token(),
+ 		"refresh_token": account.get_password(fieldname="refresh_token", raise_exception=False),
+-		"token_uri": get_auth_url(),
++		"token_uri": GoogleOAuth.OAUTH_URL,
+ 		"client_id": google_settings.client_id,
+ 		"client_secret": google_settings.get_password(fieldname="client_secret", raise_exception=False),
+ 		"scopes": "https://www.googleapis.com/auth/calendar/v3",
+diff --git a/frappe/integrations/doctype/google_contacts/google_contacts.js b/frappe/integrations/doctype/google_contacts/google_contacts.js
+index 7cbef46699..6e8035f38d 100644
+--- a/frappe/integrations/doctype/google_contacts/google_contacts.js
++++ b/frappe/integrations/doctype/google_contacts/google_contacts.js
+@@ -37,16 +37,11 @@ frappe.ui.form.on('Google Contacts', {
+ 		}
+ 	},
+ 	authorize_google_contacts_access: function(frm) {
+-		let reauthorize = 0;
+-		if(frm.doc.authorization_code) {
+-			reauthorize = 1;
+-		}
+-
+ 		frappe.call({
+ 			method: "frappe.integrations.doctype.google_contacts.google_contacts.authorize_access",
+ 			args: {
+ 				"g_contact": frm.doc.name,
+-				"reauthorize": reauthorize
++				"reauthorize": frm.doc.authorization_code ? 1 : 0
+ 			},
+ 			callback: function(r) {
+ 				if(!r.exc) {
+diff --git a/frappe/integrations/doctype/google_contacts/google_contacts.py b/frappe/integrations/doctype/google_contacts/google_contacts.py
+index 5e4869be43..51ebcdd730 100644
+--- a/frappe/integrations/doctype/google_contacts/google_contacts.py
++++ b/frappe/integrations/doctype/google_contacts/google_contacts.py
+@@ -2,19 +2,14 @@
+ # License: MIT. See LICENSE
+ 
+ 
+-import google.oauth2.credentials
+-import requests
+-from googleapiclient.discovery import build
+ from googleapiclient.errors import HttpError
+ 
+ import frappe
+ from frappe import _
+-from frappe.integrations.doctype.google_settings.google_settings import get_auth_url
++from frappe.integrations.google_oauth import GoogleOAuth
+ from frappe.model.document import Document
+ from frappe.utils import get_request_site_address
+ 
+-SCOPES = "https://www.googleapis.com/auth/contacts"
+-
+ 
+ class GoogleContacts(Document):
+ 	def validate(self):
+@@ -22,120 +17,56 @@ class GoogleContacts(Document):
+ 			frappe.throw(_("Enable Google API in Google Settings."))
+ 
+ 	def get_access_token(self):
+-		google_settings = frappe.get_doc("Google Settings")
+-
+-		if not google_settings.enable:
+-			frappe.throw(_("Google Contacts Integration is disabled."))
+-
+ 		if not self.refresh_token:
+ 			button_label = frappe.bold(_("Allow Google Contacts Access"))
+ 			raise frappe.ValidationError(_("Click on {0} to generate Refresh Token.").format(button_label))
+ 
+-		data = {
+-			"client_id": google_settings.client_id,
+-			"client_secret": google_settings.get_password(fieldname="client_secret", raise_exception=False),
+-			"refresh_token": self.get_password(fieldname="refresh_token", raise_exception=False),
+-			"grant_type": "refresh_token",
+-			"scope": SCOPES,
+-		}
+-
+-		try:
+-			r = requests.post(get_auth_url(), data=data).json()
+-		except requests.exceptions.HTTPError:
+-			button_label = frappe.bold(_("Allow Google Contacts Access"))
+-			frappe.throw(
+-				_(
+-					"Something went wrong during the token generation. Click on {0} to generate a new one."
+-				).format(button_label)
+-			)
++		oauth_obj = GoogleOAuth("contacts")
++		r = oauth_obj.refresh_access_token(
++			self.get_password(fieldname="refresh_token", raise_exception=False)
++		)
+ 
+ 		return r.get("access_token")
+ 
+ 
+-@frappe.whitelist()
+-def authorize_access(g_contact, reauthorize=None):
++@frappe.whitelist(methods=["POST", "GET"])
++def authorize_access(g_contact, reauthorize=False, code=None):
+ 	"""
+ 	If no Authorization code get it from Google and then request for Refresh Token.
+ 	Google Contact Name is set to flags to set_value after Authorization Code is obtained.
+ 	"""
+ 
+-	google_settings = frappe.get_doc("Google Settings")
+-	google_contact = frappe.get_doc("Google Contacts", g_contact)
+-
+-	redirect_uri = (
+-		get_request_site_address(True)
+-		+ "?cmd=frappe.integrations.doctype.google_contacts.google_contacts.google_callback"
++	oauth_code = (
++		frappe.db.get_value("Google Contacts", g_contact, "authorization_code") if not code else code
+ 	)
+-
+-	if not google_contact.authorization_code or reauthorize:
+-		frappe.cache().hset("google_contacts", "google_contact", google_contact.name)
+-		return get_authentication_url(client_id=google_settings.client_id, redirect_uri=redirect_uri)
+-	else:
+-		try:
+-			data = {
+-				"code": google_contact.authorization_code,
+-				"client_id": google_settings.client_id,
+-				"client_secret": google_settings.get_password(
+-					fieldname="client_secret", raise_exception=False
+-				),
+-				"redirect_uri": redirect_uri,
+-				"grant_type": "authorization_code",
+-			}
+-			r = requests.post(get_auth_url(), data=data).json()
+-
+-			if "refresh_token" in r:
+-				frappe.db.set_value(
+-					"Google Contacts", google_contact.name, "refresh_token", r.get("refresh_token")
+-				)
+-				frappe.db.commit()
+-
+-			frappe.local.response["type"] = "redirect"
+-			frappe.local.response["location"] = f"/app/Form/Google%20Contacts/{google_contact.name}"
+-
+-			frappe.msgprint(_("Google Contacts has been configured."))
+-		except Exception as e:
+-			frappe.throw(e)
+-
+-
+-def get_authentication_url(client_id=None, redirect_uri=None):
+-	return {
+-		"url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&response_type=code&prompt=consent&client_id={}&include_granted_scopes=true&scope={}&redirect_uri={}".format(
+-			client_id, SCOPES, redirect_uri
++	oauth_obj = GoogleOAuth("contacts")
++
++	if not oauth_code or reauthorize:
++		return oauth_obj.get_authentication_url(
++			get_request_site_address(True),
++			state={
++				"method": "frappe.integrations.doctype.google_contacts.google_contacts.authorize_access",
++				"g_contact": g_contact,
++				"redirect": "/app/Form/Google%20Contacts/{}".format(g_contact),
++			},
+ 		)
+-	}
+-
+-
+-@frappe.whitelist()
+-def google_callback(code=None):
+-	"""
+-	Authorization code is sent to callback as per the API configuration
+-	"""
+-	google_contact = frappe.cache().hget("google_contacts", "google_contact")
+-	frappe.db.set_value("Google Contacts", google_contact, "authorization_code", code)
+-	frappe.db.commit()
+ 
+-	authorize_access(google_contact)
++	frappe.db.set_value("Google Contacts", g_contact, "authorization_code", oauth_code)
++	r = oauth_obj.authorize(oauth_code, get_request_site_address(True))
++	if r:
++		frappe.db.set_value("Google Contacts", g_contact, "refresh_token", r.get("refresh_token"))
+ 
+ 
+ def get_google_contacts_object(g_contact):
+ 	"""
+ 	Returns an object of Google Calendar along with Google Calendar doc.
+ 	"""
+-	google_settings = frappe.get_doc("Google Settings")
+ 	account = frappe.get_doc("Google Contacts", g_contact)
++	oauth_obj = GoogleOAuth("contacts")
+ 
+-	credentials_dict = {
+-		"token": account.get_access_token(),
+-		"refresh_token": account.get_password(fieldname="refresh_token", raise_exception=False),
+-		"token_uri": get_auth_url(),
+-		"client_id": google_settings.client_id,
+-		"client_secret": google_settings.get_password(fieldname="client_secret", raise_exception=False),
+-		"scopes": "https://www.googleapis.com/auth/contacts",
+-	}
+-
+-	credentials = google.oauth2.credentials.Credentials(**credentials_dict)
+-	google_contacts = build(
+-		serviceName="people", version="v1", credentials=credentials, static_discovery=False
++	google_contacts = oauth_obj.get_google_service_object(
++		account.get_access_token(),
++		account.get_password(fieldname="indexing_refresh_token", raise_exception=False),
+ 	)
+ 
+ 	return google_contacts, account
+diff --git a/frappe/integrations/doctype/google_drive/google_drive.js b/frappe/integrations/doctype/google_drive/google_drive.js
+index c314d02e7e..b38c0fb8e6 100644
+--- a/frappe/integrations/doctype/google_drive/google_drive.js
++++ b/frappe/integrations/doctype/google_drive/google_drive.js
+@@ -41,15 +41,10 @@ frappe.ui.form.on('Google Drive', {
+ 		}
+ 	},
+ 	authorize_google_drive_access: function(frm) {
+-		let reauthorize = 0;
+-		if (frm.doc.authorization_code) {
+-			reauthorize = 1;
+-		}
+-
+ 		frappe.call({
+ 			method: "frappe.integrations.doctype.google_drive.google_drive.authorize_access",
+ 			args: {
+-				"reauthorize": reauthorize
++				"reauthorize": frm.doc.authorization_code ? 1 : 0
+ 			},
+ 			callback: function(r) {
+ 				if (!r.exc) {
+diff --git a/frappe/integrations/doctype/google_drive/google_drive.py b/frappe/integrations/doctype/google_drive/google_drive.py
+index c472cbc741..b9416e6669 100644
+--- a/frappe/integrations/doctype/google_drive/google_drive.py
++++ b/frappe/integrations/doctype/google_drive/google_drive.py
+@@ -4,15 +4,12 @@
+ import os
+ from urllib.parse import quote
+ 
+-import google.oauth2.credentials
+-import requests
+ from apiclient.http import MediaFileUpload
+-from googleapiclient.discovery import build
+ from googleapiclient.errors import HttpError
+ 
+ import frappe
+ from frappe import _
+-from frappe.integrations.doctype.google_settings.google_settings import get_auth_url
++from frappe.integrations.google_oauth import GoogleOAuth
+ from frappe.integrations.offsite_backup_utils import (
+ 	get_latest_backup_file,
+ 	send_email,
+@@ -23,8 +20,6 @@ from frappe.utils import get_backups_path, get_bench_path, get_request_site_addr
+ from frappe.utils.background_jobs import enqueue
+ from frappe.utils.backups import new_backup
+ 
+-SCOPES = "https://www.googleapis.com/auth/drive"
+-
+ 
+ class GoogleDrive(Document):
+ 	def validate(self):
+@@ -33,118 +28,56 @@ class GoogleDrive(Document):
+ 			self.backup_folder_id = ""
+ 
+ 	def get_access_token(self):
+-		google_settings = frappe.get_doc("Google Settings")
+-
+-		if not google_settings.enable:
+-			frappe.throw(_("Google Integration is disabled."))
+-
+ 		if not self.refresh_token:
+ 			button_label = frappe.bold(_("Allow Google Drive Access"))
+ 			raise frappe.ValidationError(_("Click on {0} to generate Refresh Token.").format(button_label))
+ 
+-		data = {
+-			"client_id": google_settings.client_id,
+-			"client_secret": google_settings.get_password(fieldname="client_secret", raise_exception=False),
+-			"refresh_token": self.get_password(fieldname="refresh_token", raise_exception=False),
+-			"grant_type": "refresh_token",
+-			"scope": SCOPES,
+-		}
+-
+-		try:
+-			r = requests.post(get_auth_url(), data=data).json()
+-		except requests.exceptions.HTTPError:
+-			button_label = frappe.bold(_("Allow Google Drive Access"))
+-			frappe.throw(
+-				_(
+-					"Something went wrong during the token generation. Click on {0} to generate a new one."
+-				).format(button_label)
+-			)
++		oauth_obj = GoogleOAuth("drive")
++		r = oauth_obj.refresh_access_token(
++			self.get_password(fieldname="refresh_token", raise_exception=False)
++		)
+ 
+ 		return r.get("access_token")
+ 
+ 
+-@frappe.whitelist()
+-def authorize_access(reauthorize=None):
++@frappe.whitelist(methods=["POST", "GET"])
++def authorize_access(reauthorize=False, code=None):
+ 	"""
+ 	If no Authorization code get it from Google and then request for Refresh Token.
+ 	Google Contact Name is set to flags to set_value after Authorization Code is obtained.
+ 	"""
+ 
+-	google_settings = frappe.get_doc("Google Settings")
+-	google_drive = frappe.get_doc("Google Drive")
+-
+-	redirect_uri = (
+-		get_request_site_address(True)
+-		+ "?cmd=frappe.integrations.doctype.google_drive.google_drive.google_callback"
++	oauth_code = (
++		frappe.db.get_value("Google Drive", "Google Drive", "authorization_code") if not code else code
+ 	)
++	oauth_obj = GoogleOAuth("drive")
+ 
+-	if not google_drive.authorization_code or reauthorize:
++	if not oauth_code or reauthorize:
+ 		if reauthorize:
+ 			frappe.db.set_value("Google Drive", None, "backup_folder_id", "")
+-		return get_authentication_url(client_id=google_settings.client_id, redirect_uri=redirect_uri)
+-	else:
+-		try:
+-			data = {
+-				"code": google_drive.authorization_code,
+-				"client_id": google_settings.client_id,
+-				"client_secret": google_settings.get_password(
+-					fieldname="client_secret", raise_exception=False
+-				),
+-				"redirect_uri": redirect_uri,
+-				"grant_type": "authorization_code",
+-			}
+-			r = requests.post(get_auth_url(), data=data).json()
+-
+-			if "refresh_token" in r:
+-				frappe.db.set_value("Google Drive", google_drive.name, "refresh_token", r.get("refresh_token"))
+-				frappe.db.commit()
+-
+-			frappe.local.response["type"] = "redirect"
+-			frappe.local.response["location"] = "/app/Form/{}".format(quote("Google Drive"))
+-
+-			frappe.msgprint(_("Google Drive has been configured."))
+-		except Exception as e:
+-			frappe.throw(e)
+-
+-
+-def get_authentication_url(client_id, redirect_uri):
+-	return {
+-		"url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&response_type=code&prompt=consent&client_id={}&include_granted_scopes=true&scope={}&redirect_uri={}".format(
+-			client_id, SCOPES, redirect_uri
++		return oauth_obj.get_authentication_url(
++			get_request_site_address(True),
++			state={
++				"method": "frappe.integrations.doctype.google_drive.google_drive.authorize_access",
++				"redirect": "/app/Form/{0}".format(quote("Google Drive")),
++			},
+ 		)
+-	}
+-
+-
+-@frappe.whitelist()
+-def google_callback(code=None):
+-	"""
+-	Authorization code is sent to callback as per the API configuration
+-	"""
+-	frappe.db.set_value("Google Drive", None, "authorization_code", code)
+-	frappe.db.commit()
+ 
+-	authorize_access()
++	frappe.db.set_value("Google Drive", None, "authorization_code", oauth_code)
++	r = oauth_obj.authorize(oauth_code, get_request_site_address(True))
++	frappe.db.set_value("Google Drive", "Google Drive", "refresh_token", r.get("refresh_token"))
+ 
+ 
+ def get_google_drive_object():
+ 	"""
+ 	Returns an object of Google Drive.
+ 	"""
+-	google_settings = frappe.get_doc("Google Settings")
+ 	account = frappe.get_doc("Google Drive")
++	oauth_obj = GoogleOAuth("drive")
+ 
+-	credentials_dict = {
+-		"token": account.get_access_token(),
+-		"refresh_token": account.get_password(fieldname="refresh_token", raise_exception=False),
+-		"token_uri": get_auth_url(),
+-		"client_id": google_settings.client_id,
+-		"client_secret": google_settings.get_password(fieldname="client_secret", raise_exception=False),
+-		"scopes": "https://www.googleapis.com/auth/drive/v3",
+-	}
+-
+-	credentials = google.oauth2.credentials.Credentials(**credentials_dict)
+-	google_drive = build(
+-		serviceName="drive", version="v3", credentials=credentials, static_discovery=False
++	google_drive = oauth_obj.get_google_service_object(
++		account.get_access_token(),
++		account.get_password(fieldname="indexing_refresh_token", raise_exception=False),
+ 	)
+ 
+ 	return google_drive, account
+diff --git a/frappe/integrations/doctype/google_settings/google_settings.py b/frappe/integrations/doctype/google_settings/google_settings.py
+index c70a4b531f..e464e0d090 100644
+--- a/frappe/integrations/doctype/google_settings/google_settings.py
++++ b/frappe/integrations/doctype/google_settings/google_settings.py
+@@ -9,10 +9,6 @@ class GoogleSettings(Document):
+ 	pass
+ 
+ 
+-def get_auth_url():
+-	return "https://www.googleapis.com/oauth2/v4/token"
+-
+-
+ @frappe.whitelist()
+ def get_file_picker_settings():
+ 	"""Return all the data FileUploader needs to start the Google Drive Picker."""
+diff --git a/frappe/integrations/google_oauth.py b/frappe/integrations/google_oauth.py
+new file mode 100644
+index 0000000000..f8731a1e6a
+--- /dev/null
++++ b/frappe/integrations/google_oauth.py
+@@ -0,0 +1,158 @@
++import json
++from typing import Dict, Union
++
++from google.oauth2.credentials import Credentials
++from googleapiclient.discovery import build
++from requests import post, get
++
++import frappe
++
++CALLBACK_METHOD = "/api/method/frappe.integrations.google_oauth.callback"
++_SCOPES = {
++	"mail": ("https://mail.google.com/"),
++	"contacts": ("https://www.googleapis.com/auth/contacts"),
++	"drive": ("https://www.googleapis.com/auth/drive"),
++	"indexing": ("https://www.googleapis.com/auth/indexing")
++}
++_SERVICES = {
++	"contacts": ("people", "v1"),
++	"drive": ("drive", "v3"),
++	"indexing": ("indexing", "v3")
++}
++
++
++class GoogleOAuth:
++	OAUTH_URL = "https://oauth2.googleapis.com/token"
++
++	def __init__(self, domain: str, validate: bool=True):
++		self.google_settings = frappe.get_single("Google Settings")
++		self.domain = domain.lower()
++		self.scopes = " ".join(_SCOPES[self.domain]) if isinstance(_SCOPES[self.domain], (list, tuple)) else _SCOPES[self.domain]
++
++		if validate:
++			self.validate_google_settings()
++
++	def validate_google_settings(self):
++		if not self.google_settings.enable:
++			frappe.throw(frappe._("Please enable Google Settings before continuing."))
++
++		if not (self.google_settings.client_id and self.google_settings.client_secret):
++			frappe.throw(frappe._("Please update Google Settings before continuing."))
++
++	def authorize(self, oauth_code: str, site_address: str) -> Dict[str, Union[str, int]]:
++		data = {
++			"code": oauth_code,
++			"client_id": self.google_settings.client_id,
++			"client_secret": self.google_settings.get_password(
++				fieldname="client_secret", raise_exception=False
++			),
++			"grant_type": "authorization_code",
++			"scope": self.scopes,
++			"redirect_uri": site_address + CALLBACK_METHOD,
++		}
++
++		return handle_response(
++			post(self.OAUTH_URL, data=data).json(),
++			"Google Oauth Authorization Error",
++			"Something went wrong during the authorization.",
++		)
++
++	def refresh_access_token(self, refresh_token: str) -> Dict[str, Union[str, int]]:
++		data = {
++			"client_id": self.google_settings.client_id,
++			"client_secret": self.google_settings.get_password(
++				fieldname="client_secret", raise_exception=False
++			),
++			"refresh_token": refresh_token,
++			"grant_type": "refresh_token",
++			"scope": self.scopes,
++		}
++
++		return handle_response(
++			post(self.OAUTH_URL, data=data).json(),
++			"Google Oauth Access Token Refresh Error",
++			"Something went wrong during the access token generation.",
++			raise_err=True,
++		)
++
++	def get_authentication_url(
++		self, site_address: str, state: Dict[str, str] = None
++	) -> Dict[str, str]:
++		"""Return authentication url with the client id and redirect uri."""
++
++		state = json.dumps(state)
++		callback_url = site_address + CALLBACK_METHOD
++
++		return {
++			"url": "https://accounts.google.com/o/oauth2/v2/auth?"
++			+ "access_type=offline&response_type=code&prompt=consent&include_granted_scopes=true&"
++			+ "client_id={0}&scope={1}&redirect_uri={2}&state={3}".format(
++				self.google_settings.client_id, self.scopes, callback_url, state
++			)
++		}
++
++	def get_google_service_object(self, access_token: str, refresh_token: str):
++		credentials_dict = {
++			"token": access_token,
++			"refresh_token": refresh_token,
++			"token_uri": self.OAUTH_URL,
++			"client_id": self.google_settings.client_id,
++			"client_secret": self.google_settings.get_password(
++				fieldname="client_secret", raise_exception=False
++			),
++			"scopes": self.scopes,
++		}
++
++		return build(
++			serviceName=_SERVICES[self.domain][0],
++			version=_SERVICES[self.domain][1],
++			credentials=Credentials(**credentials_dict),
++			static_discovery=False,
++		)
++
++
++def handle_response(
++	response: Dict[str, Union[str, int]],
++	error_title: str,
++	error_message: str,
++	raise_err: bool = False,
++):
++	if "error" in response:
++		frappe.log_error(
++			frappe._(error_title), frappe._(response.get("error_description", error_message))
++		)
++
++		if raise_err:
++			frappe.throw(frappe._(error_title), frappe._(error_message))
++
++		return {}
++
++	return response
++
++
++def is_valid_access_token(access_token: str) -> bool:
++	response = get(
++		"https://oauth2.googleapis.com/tokeninfo",
++		params={'access_token': access_token}
++	).json()
++
++	if "error" in response:
++		return False
++
++	return True
++
++
++@frappe.whitelist(methods=["GET"])
++def callback(state: str, code: str = None, error: str = None) -> None:
++	state = json.loads(state)
++	redirect = state.pop("redirect", "/app")
++
++	if not error:
++		state.update({"code": code})
++		frappe.get_attr(state.pop("method"))(**state)
++
++		# GET request, hence using commit to persist changes
++		frappe.db.commit()
++
++	frappe.local.response["type"] = "redirect"
++	frappe.local.response["location"] = redirect
+diff --git a/frappe/website/doctype/website_settings/google_indexing.py b/frappe/website/doctype/website_settings/google_indexing.py
+index d0657a1928..b89918dff2 100644
+--- a/frappe/website/doctype/website_settings/google_indexing.py
++++ b/frappe/website/doctype/website_settings/google_indexing.py
+@@ -4,99 +4,52 @@
+ 
+ from urllib.parse import quote
+ 
+-import google.oauth2.credentials
+-import requests
+-from googleapiclient.discovery import build
+ from googleapiclient.errors import HttpError
+ 
+ import frappe
+ from frappe import _
+-from frappe.integrations.doctype.google_settings.google_settings import get_auth_url
++from frappe.integrations.google_oauth import GoogleOAuth
+ from frappe.utils import get_request_site_address
+ 
+-SCOPES = "https://www.googleapis.com/auth/indexing"
+ 
+-
+-@frappe.whitelist()
+-def authorize_access(reauthorize=None):
++@frappe.whitelist(methods=["POST", "GET"])
++def authorize_access(reauthorize=False, code=None):
+ 	"""If no Authorization code get it from Google and then request for Refresh Token."""
+ 
+-	google_settings = frappe.get_doc("Google Settings")
+-	website_settings = frappe.get_doc("Website Settings")
+-
+-	redirect_uri = (
+-		get_request_site_address(True)
+-		+ "?cmd=frappe.website.doctype.website_settings.google_indexing.google_callback"
++	oauth_code = (
++		frappe.db.get_value("Website Settings", "Website Settings", "indexing_authorization_code")
++		if not code
++		else code
+ 	)
+ 
+-	if not website_settings.indexing_authorization_code or reauthorize:
+-		return get_authentication_url(client_id=google_settings.client_id, redirect_uri=redirect_uri)
+-	else:
+-		try:
+-			data = {
+-				"code": website_settings.indexing_authorization_code,
+-				"client_id": google_settings.client_id,
+-				"client_secret": google_settings.get_password(
+-					fieldname="client_secret", raise_exception=False
+-				),
+-				"redirect_uri": redirect_uri,
+-				"grant_type": "authorization_code",
+-			}
+-			res = requests.post(get_auth_url(), data=data).json()
+-
+-			if "refresh_token" in res:
+-				frappe.db.set_value(
+-					"Website Settings", website_settings.name, "indexing_refresh_token", res.get("refresh_token")
+-				)
+-				frappe.db.commit()
+-
+-			frappe.local.response["type"] = "redirect"
+-			frappe.local.response["location"] = "/app/Form/{}".format(quote("Website Settings"))
+-
+-			frappe.msgprint(_("Google Indexing has been configured."))
+-		except Exception as e:
+-			frappe.throw(e)
+-
+-
+-def get_authentication_url(client_id, redirect_uri):
+-	"""Return authentication url with the client id and redirect uri."""
+-	return {
+-		"url": "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&response_type=code&prompt=consent&client_id={}&include_granted_scopes=true&scope={}&redirect_uri={}".format(
+-			client_id, SCOPES, redirect_uri
+-		)
+-	}
+-
++	oauth_obj = GoogleOAuth("indexing")
+ 
+-@frappe.whitelist()
+-def google_callback(code=None):
+-	"""Authorization code is sent to callback as per the API configuration."""
+-	frappe.db.set_value("Website Settings", None, "indexing_authorization_code", code)
+-	frappe.db.commit()
++	if not oauth_code or reauthorize:
++		return oauth_obj.get_authentication_url(
++			get_request_site_address(True),
++			state={
++				"method": "frappe.website.doctype.website_settings.google_indexing.authorize_access",
++				"redirect": "/app/Form/{0}".format(quote("Website Settings")),
++			},
++		)
+ 
+-	authorize_access()
++	frappe.db.set_value("Website Settings", None, "indexing_authorization_code", oauth_code)
++	res = oauth_obj.authorize(oauth_code, get_request_site_address(True))
++	frappe.db.set_value(
++		"Website Settings", "Website Settings", "indexing_refresh_token", res.get("refresh_token")
++	)
+ 
+ 
+ def get_google_indexing_object():
+ 	"""Returns an object of Google Indexing object."""
+-	google_settings = frappe.get_doc("Google Settings")
+ 	account = frappe.get_doc("Website Settings")
++	oauth_obj = GoogleOAuth("indexing")
+ 
+-	credentials_dict = {
+-		"token": account.get_access_token(),
+-		"refresh_token": account.get_password(fieldname="indexing_refresh_token", raise_exception=False),
+-		"token_uri": get_auth_url(),
+-		"client_id": google_settings.client_id,
+-		"client_secret": google_settings.get_password(fieldname="client_secret", raise_exception=False),
+-		"scopes": "https://www.googleapis.com/auth/indexing",
+-	}
+-
+-	credentials = google.oauth2.credentials.Credentials(**credentials_dict)
+-	google_indexing = build(
+-		serviceName="indexing", version="v3", credentials=credentials, static_discovery=False
++	return oauth_obj.get_google_service_object(
++		account.get_access_token(),
++		account.get_password(fieldname="indexing_refresh_token", raise_exception=False),
+ 	)
+ 
+-	return google_indexing
+-
+ 
+ def publish_site(url, operation_type="URL_UPDATED"):
+ 	"""Send an update/remove url request."""
+diff --git a/frappe/website/doctype/website_settings/website_settings.js b/frappe/website/doctype/website_settings/website_settings.js
+index 2f15b4c00e..17ff4bed6e 100644
+--- a/frappe/website/doctype/website_settings/website_settings.js
++++ b/frappe/website/doctype/website_settings/website_settings.js
+@@ -42,16 +42,10 @@ frappe.ui.form.on('Website Settings', {
+ 	},
+ 
+ 	authorize_api_indexing_access: function(frm) {
+-		let reauthorize = 0;
+-		if (frm.doc.authorization_code) {
+-			reauthorize = 1;
+-		}
+-
+ 		frappe.call({
+ 			method: "frappe.website.doctype.website_settings.google_indexing.authorize_access",
+ 			args: {
+-				"g_indexing": frm.doc.name,
+-				"reauthorize": reauthorize
++				"reauthorize": frm.doc.indexing_authorization_code ? 1 : 0
+ 			},
+ 			callback: function(r) {
+ 				if (!r.exc) {
+diff --git a/frappe/website/doctype/website_settings/website_settings.py b/frappe/website/doctype/website_settings/website_settings.py
+index 4088be88c2..31e452c03f 100644
+--- a/frappe/website/doctype/website_settings/website_settings.py
++++ b/frappe/website/doctype/website_settings/website_settings.py
+@@ -4,12 +4,10 @@ from urllib.parse import quote
+ 
+ import frappe
+ from frappe import _
+-from frappe.integrations.doctype.google_settings.google_settings import get_auth_url
++from frappe.integrations.google_oauth import GoogleOAuth
+ from frappe.model.document import Document
+ from frappe.utils import encode, get_request_site_address
+ 
+-INDEXING_SCOPES = "https://www.googleapis.com/auth/indexing"
+-
+ 
+ class WebsiteSettings(Document):
+ 	def validate(self):
+@@ -89,34 +87,15 @@ class WebsiteSettings(Document):
+ 		frappe.clear_cache()
+ 
+ 	def get_access_token(self):
+-		import requests
+-
+-		google_settings = frappe.get_doc("Google Settings")
+-
+-		if not google_settings.enable:
+-			frappe.throw(_("Google Integration is disabled."))
+-
+ 		if not self.indexing_refresh_token:
+ 			button_label = frappe.bold(_("Allow API Indexing Access"))
+ 			raise frappe.ValidationError(_("Click on {0} to generate Refresh Token.").format(button_label))
+ 
+-		data = {
+-			"client_id": google_settings.client_id,
+-			"client_secret": google_settings.get_password(fieldname="client_secret", raise_exception=False),
+-			"refresh_token": self.get_password(fieldname="indexing_refresh_token", raise_exception=False),
+-			"grant_type": "refresh_token",
+-			"scope": INDEXING_SCOPES,
+-		}
+-
+-		try:
+-			res = requests.post(get_auth_url(), data=data).json()
+-		except requests.exceptions.HTTPError:
+-			button_label = frappe.bold(_("Allow Google Indexing Access"))
+-			frappe.throw(
+-				_(
+-					"Something went wrong during the token generation. Click on {0} to generate a new one."
+-				).format(button_label)
+-			)
++		oauth_obj = GoogleOAuth("indexing")
++		res = oauth_obj.refresh_access_token(
++			self.get_password(fieldname="indexing_refresh_token", raise_exception=False)
++		)
++		print(res)
+ 
+ 		return res.get("access_token")
+ 

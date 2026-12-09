@@ -1,0 +1,436 @@
+diff --git a/lsp/index.test.ts b/lsp/index.test.ts
+index 798c2903a..2de4a2671 100644
+--- a/lsp/index.test.ts
++++ b/lsp/index.test.ts
+@@ -3,7 +3,12 @@ import { describe, expect, it } from "vitest";
+ 
+ describe("LSP Server", () => {
+   it("should start and be killable", async () => {
+-    const process = spawn("node", ["./dist/index.cjs"]);
++    const process = spawn("node", [
++      "./dist/index.cjs",
++      "--lsp",
++      "echo",
++      "hello",
++    ]);
+ 
+     // Give it a moment to start
+     await new Promise((resolve) => setTimeout(resolve, 1000));
+diff --git a/lsp/index.ts b/lsp/index.ts
+index 8e3afec0e..eb4ce5782 100644
+--- a/lsp/index.ts
++++ b/lsp/index.ts
+@@ -1,188 +1,184 @@
+-import fsSync from "node:fs";
+-import fs from "node:fs/promises";
+-import type * as http from "node:http";
+-import path from "node:path";
+-import type * as rpc from "@sourcegraph/vscode-ws-jsonrpc";
+-import * as rpcServer from "@sourcegraph/vscode-ws-jsonrpc/lib/server";
++import { appendFile, mkdir, writeFile } from "node:fs/promises";
++import type { IncomingMessage } from "node:http";
++import { dirname } from "node:path";
++import type { IWebSocket } from "@sourcegraph/vscode-ws-jsonrpc";
++import { forward } from "@sourcegraph/vscode-ws-jsonrpc/lib/server/connection.js";
++import {
++  createServerProcess,
++  createWebSocketConnection,
++} from "@sourcegraph/vscode-ws-jsonrpc/lib/server/launch.js";
+ import parseArgs from "minimist";
+-import type ws from "ws";
++import type { CloseEvent, Data, ErrorEvent, MessageEvent, WebSocket } from "ws";
+ import { WebSocketServer } from "ws";
+ 
+-const LOG_FILE = path.join(
+-  process.env.XDG_CACHE_HOME || path.join(process.env.HOME || "", ".cache"),
+-  "marimo",
+-  "logs",
+-  "github-copilot-lsp.log",
+-);
+-
+-let logFileCreated = false;
+-
+-const appendToFileLog = async (...args: any[]) => {
+-  const log = args.join(" ");
+-  if (!logFileCreated) {
+-    await fs.mkdir(path.dirname(LOG_FILE), { recursive: true });
+-    // Clear file on startup
+-    await fs.writeFile(LOG_FILE, "");
+-    logFileCreated = true;
++class Logger {
++  private constructor(private readonly logFilePath: string) {
++    this.logFilePath = logFilePath;
+   }
+-  await fs.appendFile(LOG_FILE, `${log}\n`);
+-};
+ 
+-const Logger = {
+-  debug: (...args: any[]) => {
+-    console.log(...args);
+-    void appendToFileLog("[DEBUG]", ...args);
+-  },
+-  log: (...args: any[]) => {
++  static async create(logFilePath: string): Promise<Logger> {
++    await mkdir(dirname(logFilePath), { recursive: true });
++    await writeFile(logFilePath, "");
++
++    return new Logger(logFilePath);
++  }
++
++  private async appendToLogFile(...args: unknown[]): Promise<void> {
++    const log = args.join(" ");
++
++    try {
++      await appendFile(this.logFilePath, `${log}\n`);
++    } catch (error) {
++      console.error("Failed to write to log file:", error);
++    }
++  }
++
++  debug(...args: Parameters<typeof console.log>): void {
+     console.log(...args);
+-    void appendToFileLog("[INFO]", ...args);
+-  },
+-  error: (...args: any[]) => {
+-    console.error(...args);
+-    void appendToFileLog("[ERROR]", ...args);
+-  },
+-};
+-
+-// Adapted from https://github.com/wylieconlon/jsonrpc-ws-proxy
+-const COPILOT_LSP_PATH = path.join(__dirname, "copilot", "language-server.js");
+-if (!fsSync.existsSync(COPILOT_LSP_PATH)) {
+-  Logger.error("Compilation artifact does not exist. Exiting.");
+-  process.exit(1);
+-}
++    void this.appendToLogFile("[DEBUG]", ...args);
++  }
+ 
+-const argv = parseArgs(process.argv.slice(2));
++  log(...args: Parameters<typeof console.log>): void {
++    console.log(...args);
++    void this.appendToLogFile("[INFO]", ...args);
++  }
+ 
+-if (argv.help) {
+-  Logger.log("Usage: index.js --port 3000");
+-  process.exit(0);
++  error(...args: Parameters<typeof console.error>): void {
++    console.error(...args);
++    void this.appendToLogFile("[ERROR]", ...args);
++  }
+ }
+ 
+-const serverPort: number = Number.parseInt(argv.port) || 3000;
++class WebSocketAdapter implements IWebSocket {
++  constructor(
++    private readonly webSocket: WebSocket,
++    private readonly logger: Logger,
++  ) {
++    this.webSocket = webSocket;
++    this.logger = logger;
++  }
+ 
+-const languageServers: Record<string, string[]> = {
+-  copilot: ["node", COPILOT_LSP_PATH, "--stdio"],
+-};
++  send(content: string): void {
++    try {
++      this.webSocket.send(content);
++    } catch (error) {
++      this.logger.error("Failed to send message:", error);
++    }
++  }
+ 
+-function toSocket(webSocket: ws): rpc.IWebSocket {
+-  return {
+-    send: (content) => {
++  onMessage(callback: (data: Data) => void): void {
++    this.webSocket.onmessage = (event: MessageEvent) => {
+       try {
+-        webSocket.send(content);
++        this.logger.debug("Received message:", event.data);
++        callback(event.data);
+       } catch (error) {
+-        Logger.error("Failed to send message:", error);
++        this.logger.error("Error handling message:", error);
+       }
+-    },
+-    onMessage: (cb) => {
+-      webSocket.onmessage = (event) => {
+-        try {
+-          Logger.debug("Received message:", event.data);
+-          cb(event.data);
+-        } catch (error) {
+-          Logger.error("Error processing message:", error);
+-        }
+-      };
+-    },
+-    onError: (cb) => {
+-      webSocket.onerror = (event) => {
+-        Logger.error("WebSocket error:", event);
+-        if ("message" in event) {
+-          cb(event.message);
+-        }
+-      };
+-    },
+-    onClose: (cb) => {
+-      webSocket.onclose = (event) => {
+-        Logger.log(
+-          `WebSocket closed with code ${event.code}, reason: ${event.reason}`,
+-        );
+-        cb(event.code, event.reason);
+-      };
+-    },
+-    dispose: () => {
+-      try {
+-        webSocket.close();
+-      } catch (error) {
+-        Logger.error("Error closing WebSocket:", error);
++    };
++  }
++
++  onError(callback: (message: string) => void): void {
++    this.webSocket.onerror = (event: ErrorEvent) => {
++      this.logger.error("WebSocket error:", event);
++      if ("message" in event) {
++        callback(event.message);
+       }
+-    },
+-  };
+-}
++    };
++  }
+ 
+-async function verifyCopilotLSP() {
+-  if (!fsSync.existsSync(COPILOT_LSP_PATH)) {
+-    Logger.error(
+-      `Copilot LSP not found at ${COPILOT_LSP_PATH}. Likely a build error or missing dependencies.`,
+-    );
+-    process.exit(1);
++  onClose(callback: (code: number, reason: string) => void): void {
++    this.webSocket.onclose = (event: CloseEvent) => {
++      this.logger.log(
++        `WebSocket closed with code ${event.code}: ${event.reason}`,
++      );
++
++      callback(event.code, event.reason);
++    };
++  }
++
++  dispose(): void {
++    this.webSocket.close();
+   }
+ }
+ 
+-// Add error handling for WebSocket server creation
+-try {
+-  const wss = new WebSocketServer(
+-    {
+-      port: serverPort,
+-      perMessageDeflate: false,
+-    },
+-    () => {
+-      Logger.log(`WebSocket server listening on port ${serverPort}`);
+-    },
+-  );
++function handleWebSocketConnection(
++  languageServerCommand: string[],
++  logger: Logger,
++  webSocket: WebSocket,
++  _: IncomingMessage,
++): void {
++  if (!languageServerCommand) {
++    webSocket.close();
++    return;
++  }
+ 
+-  wss.on("error", (error) => {
+-    Logger.error("WebSocket server error:", error);
+-  });
++  const jsonRpcConnection = createServerProcess(
++    languageServerCommand.join(" "),
++    languageServerCommand[0],
++    languageServerCommand.slice(1),
++  );
+ 
+-  wss.on("connection", (client: ws, request: http.IncomingMessage) => {
+-    Logger.log(`New connection from ${request.socket.remoteAddress}`);
++  const socket = new WebSocketAdapter(webSocket, logger);
++  const connection = createWebSocketConnection(socket);
++  forward(connection, jsonRpcConnection);
+ 
+-    void verifyCopilotLSP();
++  socket.onClose(() => {
++    jsonRpcConnection.dispose();
++    connection.dispose();
++  });
+ 
+-    let langServer: string[] | undefined;
++  connection.onClose(() => {
++    jsonRpcConnection.dispose();
++    socket.dispose();
++  });
++}
+ 
+-    Object.keys(languageServers).forEach((key) => {
+-      if (request.url === `/${key}`) {
+-        langServer = languageServers[key];
+-        Logger.log(`Matched language server: ${key}`);
+-      }
+-    });
++function startWebSocketServer(
++  port: number,
++  languageServerCommand: string[],
++  logger: Logger,
++): void {
++  const webSocketServer = new WebSocketServer({
++    port,
++    perMessageDeflate: false,
++  });
+ 
+-    if (!langServer || !langServer.length) {
+-      Logger.error(`Invalid language server requested: ${request.url}`);
+-      client.close();
+-      return;
+-    }
++  webSocketServer.on("error", (error) => {
++    logger.error("WebSocket server error:", error);
++  });
+ 
++  webSocketServer.on("connection", (webSocket, request) => {
++    logger.log(`New connection from ${request.socket.remoteAddress}`);
+     try {
+-      const localConnection = rpcServer.createServerProcess(
+-        "local",
+-        langServer[0],
+-        langServer.slice(1),
++      handleWebSocketConnection(
++        languageServerCommand,
++        logger,
++        webSocket,
++        request,
+       );
+-      Logger.log(`Created language server process: ${langServer.join(" ")}`);
+-
+-      const socket = toSocket(client);
+-      const connection = rpcServer.createWebSocketConnection(socket);
+-
+-      rpcServer.forward(connection, localConnection);
+-      Logger.log("Forwarding new client connection");
+-
+-      socket.onClose((code, reason) => {
+-        Logger.log(
+-          `Client connection closed - Code: ${code}, Reason: ${reason}`,
+-        );
+-        try {
+-          localConnection.dispose();
+-        } catch (error) {
+-          Logger.error("Error disposing local connection:", error);
+-        }
+-      });
+     } catch (error) {
+-      Logger.error("Failed to establish language server connection:", error);
+-      client.close();
++      logger.error("Failed to start WebSocket bridge:", error);
++      webSocket.close();
+     }
+   });
+-} catch (error) {
+-  Logger.error("[FATAL] Failed to start WebSocket server:", error);
+-  process.exit(1);
+ }
++
++async function main(): Promise<void> {
++  const argv = parseArgs(process.argv);
++
++  if (argv.help) {
++    console.log(
++      'Usage: node index.cjs --log-file <path> --lsp "<command>" [--port <port>]',
++    );
++
++    return;
++  }
++
++  const logger = await Logger.create(argv["log-file"]);
++  const serverPort = Number.parseInt(argv.port) || 3000;
++  const languageServerCommand = argv.lsp.split(" ");
++
++  startWebSocketServer(serverPort, languageServerCommand, logger);
++}
++
++void main();
+diff --git a/marimo/_server/lsp.py b/marimo/_server/lsp.py
+index e5403d0c2..1ad98d616 100644
+--- a/marimo/_server/lsp.py
++++ b/marimo/_server/lsp.py
+@@ -1,9 +1,9 @@
+ # Copyright 2025 Marimo. All rights reserved.
+ from __future__ import annotations
+ 
+-import os
+ import subprocess
+ from abc import ABC, abstractmethod
++from pathlib import Path
+ from typing import Any, Literal, Optional, Union, cast
+ 
+ from marimo import _loggers
+@@ -150,22 +150,33 @@ class CopilotLspServer(BaseLspServer):
+             "node.js binary is missing. Install node at https://nodejs.org/."
+         )
+ 
+-    def _lsp_bin(self) -> str:
+-        lsp_bin = marimo_package_path() / "_lsp" / "index.cjs"
+-        return str(lsp_bin)
++    def _lsp_dir(self) -> Path:
++        lsp_dir = marimo_package_path() / "_lsp"
++        return Path(lsp_dir)
++
++    def _lsp_bin(self) -> Path:
++        return self._lsp_dir() / "index.cjs"
+ 
+     def get_command(self) -> list[str]:
+         lsp_bin = self._lsp_bin()
+         # Check if the LSP binary exists
+-        if not os.path.exists(lsp_bin):
++        if not lsp_bin.exists():
+             # Only debug since this may not exist in conda environments
+             LOGGER.debug("LSP binary not found at %s", lsp_bin)
+             return []
++
++        copilot_bin = self._lsp_dir() / "copilot" / "language-server.js"
++        log_file = _loggers.get_log_directory() / "github-copilot-lsp.log"
++
+         return [
+             "node",
+-            lsp_bin,
++            str(lsp_bin),
+             "--port",
+             str(self.port),
++            "--lsp",
++            f"node {copilot_bin} --stdio",
++            "--log-file",
++            str(log_file),
+         ]
+ 
+     def missing_binary_alert(self) -> Alert:
+diff --git a/tests/_server/test_lsp.py b/tests/_server/test_lsp.py
+index 71077de6f..7552b47d7 100644
+--- a/tests/_server/test_lsp.py
++++ b/tests/_server/test_lsp.py
+@@ -1,6 +1,5 @@
+ from __future__ import annotations
+ 
+-from pathlib import Path
+ from typing import TYPE_CHECKING, Literal, Union, cast
+ from unittest import mock
+ 
+@@ -123,7 +122,7 @@ def test_pylsp_server():
+ def test_copilot_server():
+     server = CopilotLspServer(port=8000)
+     assert isinstance(server.validate_requirements(), (str, bool))
+-    if Path(server._lsp_bin()).exists():
++    if server._lsp_bin().exists():
+         assert "node" in server.get_command()
+         assert str(8000) in server.get_command()
+     else:

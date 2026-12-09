@@ -1,0 +1,334 @@
+diff --git a/src/google/adk/auth/_auth_headers.py b/src/google/adk/auth/_auth_headers.py
+new file mode 100644
+index 00000000..54872db5
+--- /dev/null
++++ b/src/google/adk/auth/_auth_headers.py
+@@ -0,0 +1,107 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Conversion of a resolved `AuthCredential` into HTTP headers."""
++
++from __future__ import annotations
++
++import base64
++import logging
++
++from fastapi.openapi.models import APIKeyIn
++
++from .auth_credential import AuthCredential
++from .auth_schemes import AuthScheme
++
++logger = logging.getLogger("google_adk." + __name__)
++
++
++def build_auth_headers(
++    credential: AuthCredential | None,
++    auth_scheme: AuthScheme | None = None,
++) -> dict[str, str] | None:
++  """Builds the HTTP headers that carry an exchanged credential.
++
++  Args:
++    credential: The resolved credential. May be None.
++    auth_scheme: The scheme the credential was resolved for. Only used to name
++      the header for API key credentials.
++
++  Returns:
++    The headers to add to the outgoing request, or None if the credential
++    cannot be expressed as headers.
++  """
++  if not credential:
++    return None
++
++  headers: dict[str, str] | None = None
++
++  if credential.oauth2:
++    headers = {"Authorization": f"Bearer {credential.oauth2.access_token}"}
++  elif credential.http:
++    # Handle HTTP authentication schemes
++    if (
++        credential.http.scheme.lower() == "bearer"
++        and credential.http.credentials
++        and credential.http.credentials.token
++    ):
++      headers = {"Authorization": f"Bearer {credential.http.credentials.token}"}
++    elif credential.http.scheme.lower() == "basic":
++      # Handle basic auth
++      if (
++          credential.http.credentials
++          and credential.http.credentials.username
++          and credential.http.credentials.password
++      ):
++        credentials_str = (
++            f"{credential.http.credentials.username}"
++            f":{credential.http.credentials.password}"
++        )
++        encoded_credentials = base64.b64encode(
++            credentials_str.encode()
++        ).decode()
++        headers = {"Authorization": f"Basic {encoded_credentials}"}
++    elif credential.http.credentials and credential.http.credentials.token:
++      # Handle other HTTP schemes with token
++      headers = {
++          "Authorization": (
++              f"{credential.http.scheme} {credential.http.credentials.token}"
++          )
++      }
++
++    if credential.http.additional_headers:
++      headers = headers or {}
++      headers.update(credential.http.additional_headers)
++  elif credential.api_key:
++    # For API key, use the auth scheme to determine header name.
++    # `AuthScheme` is a union and only `APIKey` declares `name`, so both reads
++    # below are unchecked. That is the behaviour this function was extracted
++    # from: an API key paired with a scheme that has no `name` raised before
++    # and still raises. The ignores keep the move type-check neutral rather
++    # than quietly turning that into a silent no-op.
++    if auth_scheme:
++      if hasattr(auth_scheme, "in_"):
++        if auth_scheme.in_ == APIKeyIn.header:
++          headers = {auth_scheme.name: credential.api_key}  # type: ignore[union-attr]
++        else:
++          logger.warning(
++              "Only header-based API key authentication is supported."
++              " Configured location: %s",
++              auth_scheme.in_,
++          )
++      else:
++        # Default to using scheme name as header
++        headers = {auth_scheme.name: credential.api_key}  # type: ignore[union-attr]
++
++  return headers
+diff --git a/src/google/adk/tools/mcp_tool/mcp_toolset.py b/src/google/adk/tools/mcp_tool/mcp_toolset.py
+index 30df8daa..31ec872a 100644
+--- a/src/google/adk/tools/mcp_tool/mcp_toolset.py
++++ b/src/google/adk/tools/mcp_tool/mcp_toolset.py
+@@ -15,7 +15,6 @@
+ from __future__ import annotations
+ 
+ import asyncio
+-import base64
+ import collections
+ import dataclasses
+ import inspect
+@@ -45,6 +44,7 @@ from pydantic import model_validator
+ from typing_extensions import override
+ 
+ from ...agents.readonly_context import ReadonlyContext
++from ...auth._auth_headers import build_auth_headers
+ from ...auth.auth_credential import AuthCredential
+ from ...auth.auth_schemes import AuthScheme
+ from ...auth.auth_tool import AuthConfig
+@@ -299,67 +299,7 @@ class McpToolset(BaseToolset):
+     if not credential:
+       credential = self._auth_config.exchanged_auth_credential
+ 
+-    if not credential:
+-      return None
+-    headers: Optional[Dict[str, str]] = None
+-
+-    if credential.oauth2:
+-      headers = {"Authorization": f"Bearer {credential.oauth2.access_token}"}
+-    elif credential.http:
+-      # Handle HTTP authentication schemes
+-      if (
+-          credential.http.scheme.lower() == "bearer"
+-          and credential.http.credentials
+-          and credential.http.credentials.token
+-      ):
+-        headers = {
+-            "Authorization": f"Bearer {credential.http.credentials.token}"
+-        }
+-      elif credential.http.scheme.lower() == "basic":
+-        # Handle basic auth
+-        if (
+-            credential.http.credentials
+-            and credential.http.credentials.username
+-            and credential.http.credentials.password
+-        ):
+-          credentials_str = (
+-              f"{credential.http.credentials.username}"
+-              f":{credential.http.credentials.password}"
+-          )
+-          encoded_credentials = base64.b64encode(
+-              credentials_str.encode()
+-          ).decode()
+-          headers = {"Authorization": f"Basic {encoded_credentials}"}
+-      elif credential.http.credentials and credential.http.credentials.token:
+-        # Handle other HTTP schemes with token
+-        headers = {
+-            "Authorization": (
+-                f"{credential.http.scheme} {credential.http.credentials.token}"
+-            )
+-        }
+-
+-      if credential.http.additional_headers:
+-        headers = headers or {}
+-        headers.update(credential.http.additional_headers)
+-    elif credential.api_key:
+-      # For API key, use the auth scheme to determine header name
+-      if self._auth_config.auth_scheme:
+-        from fastapi.openapi.models import APIKeyIn
+-
+-        if hasattr(self._auth_config.auth_scheme, "in_"):
+-          if self._auth_config.auth_scheme.in_ == APIKeyIn.header:
+-            headers = {self._auth_config.auth_scheme.name: credential.api_key}
+-          else:
+-            logger.warning(
+-                "McpToolset only supports header-based API key authentication."
+-                " Configured location: %s",
+-                self._auth_config.auth_scheme.in_,
+-            )
+-        else:
+-          # Default to using scheme name as header
+-          headers = {self._auth_config.auth_scheme.name: credential.api_key}
+-
+-    return headers
++    return build_auth_headers(credential, self._auth_config.auth_scheme)
+ 
+   @property
+   def connection_params(self) -> Union[
+diff --git a/tests/unittests/auth/test_auth_headers.py b/tests/unittests/auth/test_auth_headers.py
+new file mode 100644
+index 00000000..2f4bfab9
+--- /dev/null
++++ b/tests/unittests/auth/test_auth_headers.py
+@@ -0,0 +1,126 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for building HTTP headers from a resolved credential."""
++
++import base64
++import logging
++
++from fastapi.openapi.models import APIKey as APIKeyScheme
++from fastapi.openapi.models import APIKeyIn
++from google.adk.auth._auth_headers import build_auth_headers
++from google.adk.auth.auth_credential import AuthCredential
++from google.adk.auth.auth_credential import AuthCredentialTypes
++from google.adk.auth.auth_credential import HttpAuth
++from google.adk.auth.auth_credential import HttpCredentials
++from google.adk.auth.auth_credential import OAuth2Auth
++
++
++def test_returns_none_without_credential():
++  assert build_auth_headers(None) is None
++
++
++def test_oauth2_access_token():
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.OAUTH2,
++      oauth2=OAuth2Auth(access_token="access-token"),
++  )
++
++  assert build_auth_headers(credential) == {
++      "Authorization": "Bearer access-token"
++  }
++
++
++def test_http_bearer_token():
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.HTTP,
++      http=HttpAuth(
++          scheme="bearer",
++          credentials=HttpCredentials(token="bearer-token"),
++      ),
++  )
++
++  assert build_auth_headers(credential) == {
++      "Authorization": "Bearer bearer-token"
++  }
++
++
++def test_http_basic_auth():
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.HTTP,
++      http=HttpAuth(
++          scheme="basic",
++          credentials=HttpCredentials(username="user", password="pass"),
++      ),
++  )
++
++  encoded = base64.b64encode(b"user:pass").decode()
++  assert build_auth_headers(credential) == {"Authorization": f"Basic {encoded}"}
++
++
++def test_http_custom_scheme_uses_scheme_name():
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.HTTP,
++      http=HttpAuth(
++          scheme="Custom",
++          credentials=HttpCredentials(token="custom-token"),
++      ),
++  )
++
++  assert build_auth_headers(credential) == {
++      "Authorization": "Custom custom-token"
++  }
++
++
++def test_http_additional_headers_without_token():
++  """Agent Identity returns custom headers with no usable scheme or token."""
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.HTTP,
++      http=HttpAuth(
++          scheme="",
++          credentials=HttpCredentials(),
++          additional_headers={"X-Goog-Api-Key": "api-key"},
++      ),
++  )
++
++  assert build_auth_headers(credential) == {"X-Goog-Api-Key": "api-key"}
++
++
++def test_api_key_in_header():
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.API_KEY, api_key="api-key"
++  )
++  auth_scheme = APIKeyScheme(**{"in": APIKeyIn.header, "name": "X-API-Key"})
++
++  assert build_auth_headers(credential, auth_scheme) == {"X-API-Key": "api-key"}
++
++
++def test_api_key_outside_header_is_unsupported(caplog):
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.API_KEY, api_key="api-key"
++  )
++  auth_scheme = APIKeyScheme(**{"in": APIKeyIn.query, "name": "api_key"})
++
++  with caplog.at_level(logging.WARNING, logger="google_adk"):
++    assert build_auth_headers(credential, auth_scheme) is None
++
++  assert "Only header-based API key authentication is supported" in caplog.text
++
++
++def test_api_key_without_scheme_is_unsupported():
++  credential = AuthCredential(
++      auth_type=AuthCredentialTypes.API_KEY, api_key="api-key"
++  )
++
++  assert build_auth_headers(credential) is None

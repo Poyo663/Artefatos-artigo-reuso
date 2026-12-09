@@ -1,0 +1,837 @@
+diff --git a/src/google/adk/agents/context.py b/src/google/adk/agents/context.py
+index a6600f75..9c3c118e 100644
+--- a/src/google/adk/agents/context.py
++++ b/src/google/adk/agents/context.py
+@@ -491,6 +491,7 @@ class Context(ReadonlyContext):
+       raise_on_wait: bool = False,
+       return_ctx: bool = False,
+       resume_inputs: dict[str, Any] | None = None,
++      skip_run_id_validation: bool = False,
+   ) -> Any:
+     """Executes a node dynamically (Internal Orchestration API).
+ 
+@@ -516,102 +517,165 @@ class Context(ReadonlyContext):
+     if isinstance(node, BaseAgent) and isinstance(built_node, BaseAgent):
+       built_node.parent_agent = node.parent_agent
+ 
+-    # Mode 1: Running within a Workflow graph.
+-    # The workflow orchestrator provides a scheduler to handle resume, dedup,
+-    # etc.
+-    if self._workflow_scheduler:
+-      from ..workflow._errors import NodeInterruptedError
++    # Output delegation: once set, the calling node's own output
++    # events are suppressed — the child's output (annotated with
++    # output_for) becomes the calling node's output.
++    # We validate and set this upfront before entering the loop.
++    if use_as_output:
++      from ..workflow._workflow import Workflow
+ 
+-      # Output delegation: once set, the calling node's own output
+-      # events are suppressed — the child's output (annotated with
+-      # output_for) becomes the calling node's output.
+-      if use_as_output:
++      if not isinstance(self.node, Workflow):
+         if self._output_delegated:
+           raise ValueError(
+               f'Node {self.node_path} already has a use_as_output delegate.'
+           )
+         self._output_delegated = True
+ 
+-      if run_id:
+-        if run_id.isdigit():
+-          raise ValueError(
+-              f'Explicit run_id "{run_id}" for node "{built_node.name}" must'
+-              ' contain non-numeric characters to prevent collision with'
+-              ' auto-generated IDs.'
++    # Pointers to track the active execution state in the transfer loop.
++    # These will be updated dynamically if an agent transfers execution.
++    curr_parent_ctx = self
++    curr_node = built_node
++    curr_run_id = run_id
++    curr_input = node_input
++
++    # Active Execution Loop: Handles both standard execution and sequential Agent Transfers
++    # (e.g. Agent A transferring to Agent B). Instead of recursive execution, we use this
++    # loop to execute the target agent in-place, updating pointers and 'continuing' the loop.
++    while True:
++      curr_use_as_output = use_as_output if (curr_parent_ctx is self) else False
++      if self._workflow_scheduler:
++        # --- Mode 1: Workflow Execution ---
++        # The node is running as part of a Workflow graph. We must delegate execution
++        # to the workflow scheduler to handle graph dependencies and state.
++        from ..workflow._errors import NodeInterruptedError
++
++        # Validate or auto-generate run_id for this scheduler execution.
++        if curr_run_id:
++          if curr_run_id.isdigit() and not skip_run_id_validation:
++            raise ValueError(
++                f'Explicit run_id "{curr_run_id}" for node "{curr_node.name}"'
++                ' must contain non-numeric characters to prevent collision'
++                ' with auto-generated IDs.'
++            )
++        elif not curr_run_id:
++          curr_parent_ctx._child_run_counters[curr_node.name] = (
++              curr_parent_ctx._child_run_counters.get(curr_node.name, 0) + 1
+           )
++          curr_run_id = str(curr_parent_ctx._child_run_counters[curr_node.name])
++
++        child_ctx = await curr_parent_ctx._workflow_scheduler(
++            curr_parent_ctx,
++            curr_node,
++            curr_input,
++            node_name=curr_node.name,
++            use_as_output=curr_use_as_output,
++            run_id=curr_run_id,
++            use_sub_branch=use_sub_branch,
++            override_branch=override_branch,
++            override_isolation_scope=override_isolation_scope,
++        )
+       else:
+-        self._child_run_counters[built_node.name] = (
+-            self._child_run_counters.get(built_node.name, 0) + 1
++        # --- Mode 2: Standalone Execution ---
++        # The node is running independently (outside of a workflow).
++        # We run it directly using NodeRunner.
++        child_ctx = await curr_parent_ctx._run_node_standalone(
++            curr_node,
++            curr_input,
++            use_as_output=curr_use_as_output,
++            use_sub_branch=use_sub_branch,
++            override_branch=override_branch,
++            override_isolation_scope=override_isolation_scope,
++            run_id=curr_run_id,
++            resume_inputs=resume_inputs,
+         )
+-        run_id = str(self._child_run_counters[built_node.name])
+-
+-      child_ctx = await self._workflow_scheduler(
+-          self,
+-          built_node,
+-          node_input,
+-          node_name=built_node.name,
+-          use_as_output=use_as_output,
+-          run_id=run_id,
+-          use_sub_branch=use_sub_branch,
+-          override_branch=override_branch,
+-          override_isolation_scope=override_isolation_scope,
++
++      # Extract the transfer target if the node requested an agent transfer.
++      transfer_to_agent = (
++          child_ctx.actions.transfer_to_agent if child_ctx else None
+       )
+-      if child_ctx.error:
+-        from ..workflow._errors import DynamicNodeFailError
+ 
+-        raise DynamicNodeFailError(
+-            message=f'Dynamic node {built_node.name} failed',
+-            error=child_ctx.error,
+-            error_node_path=child_ctx.error_node_path,
++      # Post-Execution Validation: If the caller expects the raw output (not the Context),
++      # we check for errors or interrupts and raise them immediately.
++      if not return_ctx:
++        if child_ctx.error:
++          from ..workflow._errors import DynamicNodeFailError
++
++          raise DynamicNodeFailError(
++              message=f'Dynamic node {curr_node.name} failed',
++              error=child_ctx.error,
++              error_node_path=child_ctx.error_node_path,
++          )
++        if child_ctx.interrupt_ids:
++          from ..workflow._errors import NodeInterruptedError
++
++          # Propagate child's interrupt_ids to this node's ctx
++          # so NodeRunner sees them after catching the error.
++          curr_parent_ctx._interrupt_ids.update(child_ctx.interrupt_ids)
++          raise NodeInterruptedError()
++        # When the caller passes raise_on_wait=True, surface a child
++        # that's WAITING (wait_for_output, no output, not transferring)
++        # as NodeInterruptedError so the parent's NodeRunner records
++        # the parent as WAITING instead of falsely COMPLETED.
++        if (
++            raise_on_wait
++            and curr_node.wait_for_output
++            and child_ctx.output is None
++            and not transfer_to_agent
++        ):
++          from ..workflow._errors import NodeInterruptedError
++
++          raise NodeInterruptedError()
++
++      # Handle Agent Transfer: If a transfer was requested, we resolve the target agent
++      # and its parent context, update loop pointers, and continue to the next iteration.
++      if isinstance(transfer_to_agent, str):
++        target_name = transfer_to_agent
++        root_agent = getattr(curr_node, 'root_agent', None)
++        if not root_agent:
++          raise ValueError(f'Cannot find root_agent on node {curr_node.name}')
++
++        # Local import to avoid runtime circular dependencies with Context
++        from ..workflow.utils._transfer_utils import resolve_and_derive_transfer_context
++
++        target_agent, next_parent_ctx = resolve_and_derive_transfer_context(
++            target_name=target_name,
++            current_agent=curr_node,
++            root_agent=root_agent,
++            curr_ctx=child_ctx,
++            curr_parent_ctx=curr_parent_ctx,
+         )
+-      if child_ctx.interrupt_ids:
+-        # Propagate child's interrupt_ids to this node's ctx
+-        # so NodeRunner sees them after catching the error.
+-        self._interrupt_ids.update(child_ctx.interrupt_ids)
+-        raise NodeInterruptedError()
+-      # When the caller passes raise_on_wait=True, surface a child
+-      # that's WAITING (wait_for_output, no output, not transferring)
+-      # as NodeInterruptedError so the parent's NodeRunner records
+-      # the parent as WAITING instead of falsely COMPLETED.
+-      if (
+-          raise_on_wait
+-          and built_node.wait_for_output
+-          and child_ctx.output is None
+-          and not child_ctx.actions.transfer_to_agent
+-      ):
+-        raise NodeInterruptedError()
+-      return child_ctx if return_ctx else child_ctx.output
+-
+-    # Mode 2: Standalone execution (outside of workflow).
+-    # Run the node directly via NodeRunner.
+-    result = await self._run_node_standalone(
+-        built_node,
+-        node_input,
+-        use_as_output=use_as_output,
+-        use_sub_branch=use_sub_branch,
+-        override_branch=override_branch,
+-        override_isolation_scope=override_isolation_scope,
+-        run_id=run_id,
+-        resume_inputs=resume_inputs,
+-    )
+-    if result.error:
+-      from ..workflow import _errors
++        if not target_agent:
++          raise ValueError(f"Transfer target agent '{target_name}' not found.")
++        if not next_parent_ctx:
++          available = []
++          if hasattr(curr_node, '_get_available_agent_names'):
++            available = curr_node._get_available_agent_names()
++          available_str = (
++              f"\nAvailable agents: {', '.join(available)}" if available else ''
++          )
++          raise ValueError(
++              f"Cannot transfer from '{curr_node.name}' to unrelated agent"
++              f" '{target_name}'.{available_str}"
++          )
++        curr_parent_ctx = next_parent_ctx
+ 
+-      raise _errors.DynamicNodeFailError(
+-          message=f'Dynamic node {built_node.name} failed',
+-          error=result.error,
+-          error_node_path=result.error_node_path,
+-      )
+-    if (
+-        raise_on_wait
+-        and built_node.wait_for_output
+-        and result.output is None
+-        and not result.actions.transfer_to_agent
+-    ):
+-      from ..workflow._errors import NodeInterruptedError
+-
+-      raise NodeInterruptedError()
+-    return result if return_ctx else result.output
++        # Set up parameters for next iteration (the transfer target).
++        curr_node = target_agent
++        curr_run_id = None
++        curr_input = None  # Input for transfer target is usually empty.
++        resume_inputs = None
++
++        if not curr_parent_ctx:
++          raise AssertionError(
++              'curr_parent_ctx cannot be None during active workflow execution'
++          )
++
++        continue
++
++      # If no transfer occurred, execution of the branch is complete.
++      if return_ctx:
++        return child_ctx
++      return child_ctx.output
+ 
+   # ============================================================================
+   # Artifact methods
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index c9b4b824..55ab6380 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -453,7 +453,6 @@ class Runner:
+ 
+     Events flow through ic._event_queue via NodeRunner.
+     """
+-    from .workflow._node_runner import NodeRunner
+ 
+     with tracer.start_as_current_span('invocation'):
+       # 1. Setup
+@@ -518,6 +517,8 @@ class Runner:
+       from .agents.base_agent import BaseAgent
+       from .agents.context import Context
+       from .workflow._dynamic_node_scheduler import DynamicNodeScheduler
++      from .workflow._errors import DynamicNodeFailError
++      from .workflow._errors import NodeInterruptedError
+       from .workflow._workflow import _LoopState
+ 
+       root_ctx = Context(ic)
+@@ -536,9 +537,6 @@ class Runner:
+       # originating function-call id and so remain invisible to the
+       # coordinator's view.
+ 
+-      if not use_scheduler:
+-        root_node_runner = NodeRunner(node=root_agent, parent_ctx=root_ctx)
+-
+       done_sentinel = object()
+ 
+       async def _drive_root_node():
+@@ -548,19 +546,18 @@ class Runner:
+             # Stateful live EUC/LRO streams may rehydrate freshly if not yet persisted.
+             scheduler = DynamicNodeScheduler(state=_LoopState())
+             root_ctx._workflow_scheduler = scheduler
+-            ctx = await scheduler(
+-                root_ctx,
++
++          try:
++            await root_ctx._run_node_internal(
+                 root_agent,
+-                node_input,
+-                run_id='1',
+-            )
+-          else:
+-            ctx = await root_node_runner.run(
+                 node_input=node_input,
+                 resume_inputs=resume_inputs,
+             )
+-          if ctx.error:
+-            raise ctx.error
++          except NodeInterruptedError:
++            # The node was interrupted (e.g. for HITL).
++            pass
++          except DynamicNodeFailError as e:
++            raise e.error
+         finally:
+           await ic._event_queue.put((done_sentinel, None))
+ 
+@@ -597,7 +594,8 @@ class Runner:
+     """Run a non-agent BaseNode in live mode."""
+     from .agents.context import Context
+     from .workflow._dynamic_node_scheduler import DynamicNodeScheduler
+-    from .workflow._node_runner import NodeRunner
++    from .workflow._errors import DynamicNodeFailError
++    from .workflow._errors import NodeInterruptedError
+     from .workflow._workflow import _LoopState
+     from .workflow._workflow import Workflow
+ 
+@@ -612,9 +610,6 @@ class Runner:
+     root_agent = self.agent
+     is_workflow = isinstance(root_agent, Workflow)
+ 
+-    if not is_workflow:
+-      root_node_runner = NodeRunner(node=root_agent, parent_ctx=root_ctx)
+-
+     done_sentinel = object()
+ 
+     async def _drive_root_node():
+@@ -622,18 +617,16 @@ class Runner:
+         if is_workflow:
+           scheduler = DynamicNodeScheduler(state=_LoopState())
+           root_ctx._workflow_scheduler = scheduler
+-          ctx = await scheduler(
+-              root_ctx,
++
++        try:
++          await root_ctx.run_node(
+               root_agent,
+-              None,
+-              run_id='1',
+-          )
+-        else:
+-          ctx = await root_node_runner.run(
+               node_input=None,
+           )
+-        if ctx.error:
+-          raise ctx.error
++        except NodeInterruptedError:
++          pass
++        except DynamicNodeFailError as e:
++          raise e.error
+       finally:
+         await ic._event_queue.put((done_sentinel, None))
+ 
+@@ -999,9 +992,9 @@ class Runner:
+           agent_to_run = self.agent
+         else:
+           agent_to_run = self._find_agent_to_run(session, self.agent)
+-        from .workflow.utils._workflow_graph_utils import build_node  # pylint: disable=g-import-not-at-top
+ 
+-        agent_to_run = build_node(agent_to_run)
++        # The agent_to_run will be built/cloned inside Context.run_node,
++        # so we don't call build_node here to avoid double cloning.
+       else:
+         raise ValueError(
+             "LlmAgent as root agent must have mode='chat', but got"
+diff --git a/tests/unittests/agents/test_context.py b/tests/unittests/agents/test_context.py
+index f124ca19..8d5e4ecb 100644
+--- a/tests/unittests/agents/test_context.py
++++ b/tests/unittests/agents/test_context.py
+@@ -734,3 +734,455 @@ class TestContextRunNodeInternal:
+     mock_run_standalone.assert_called_once()
+     _, kwargs = mock_run_standalone.call_args
+     assert kwargs.get("resume_inputs") == {"some_key": "some_val"}
++
++
++class TestContextRunNodeTransferLoop:
++  """Tests for Context.run_node transfer loop orchestration."""
++
++  @pytest.mark.asyncio
++  async def test_sibling_transfer_executes_target_agent(
++      self, mock_invocation_context
++  ):
++    """Sibling transfer routes execution to the target agent under the same parent context."""
++    # Arrange
++    from google.adk.agents.llm_agent import LlmAgent
++    from google.adk.events.event_actions import EventActions
++
++    # Create sibling agents under a root agent
++    agent_b = LlmAgent(name="agent_b", rerun_on_resume=True)
++    agent_a = LlmAgent(name="agent_a", rerun_on_resume=True)
++    root = LlmAgent(
++        name="root", sub_agents=[agent_a, agent_b], rerun_on_resume=True
++    )
++    agent_a.parent_agent = root
++    agent_b.parent_agent = root
++
++    # Create root context
++    root_ctx = Context(mock_invocation_context, node=root, run_id="1")
++    root_ctx._child_run_counters = {}
++
++    # Mock child contexts returned by the scheduler
++    child_ctx_a = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,
++        node=agent_a,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="agent_b"),
++    )
++
++    child_ctx_b = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,
++        node=agent_b,
++        run_id="1",
++        event_actions=EventActions(),
++    )
++    child_ctx_b.output = "b_output"
++
++    # Mock the scheduler boundary
++    root_ctx._workflow_scheduler = AsyncMock(
++        side_effect=[child_ctx_a, child_ctx_b]
++    )
++
++    # Act
++    result = await root_ctx.run_node(agent_a, node_input="a_input")
++
++    # Assert
++    assert result == "b_output"
++    assert root_ctx._workflow_scheduler.call_count == 2
++
++    # First call was agent_a
++    args1, kwargs1 = root_ctx._workflow_scheduler.call_args_list[0]
++    assert args1[0] is root_ctx  # parent_ctx
++    assert args1[1].name == agent_a.name  # node (cloned, so compare name)
++    assert args1[2] == "a_input"  # node_input
++    assert kwargs1.get("run_id") == "1"
++
++    # Second call was agent_b (transferred sibling)
++    args2, kwargs2 = root_ctx._workflow_scheduler.call_args_list[1]
++    assert args2[0] is root_ctx  # parent_ctx (same sibling parent!)
++    assert args2[1].name == agent_b.name  # node (cloned, so compare name)
++    assert args2[2] is None  # transfer input is empty
++    assert kwargs2.get("run_id") == "1"  # independent counter, so still 1
++
++  @pytest.mark.asyncio
++  async def test_parent_transfer_routes_execution_to_parent_agent(
++      self, mock_invocation_context
++  ):
++    """Parent transfer routes execution to the parent agent, climbing up the context tree."""
++    # Arrange
++    from google.adk.agents.llm_agent import LlmAgent
++    from google.adk.events.event_actions import EventActions
++
++    # Create hierarchical agent tree
++    child = LlmAgent(name="child", rerun_on_resume=True)
++    parent = LlmAgent(name="parent", sub_agents=[child], rerun_on_resume=True)
++    root = LlmAgent(name="root", sub_agents=[parent], rerun_on_resume=True)
++    child.parent_agent = parent
++    parent.parent_agent = root
++
++    # Create root and parent contexts
++    root_ctx = Context(mock_invocation_context, node=root, run_id="1")
++    root_ctx._child_run_counters = {"parent": 1}
++
++    parent_ctx = Context(
++        mock_invocation_context, parent_ctx=root_ctx, node=parent, run_id="1"
++    )
++    parent_ctx._child_run_counters = {"child": 1}
++
++    # Set up scheduler on both contexts
++    mock_scheduler = AsyncMock()
++    root_ctx._workflow_scheduler = mock_scheduler
++    parent_ctx._workflow_scheduler = mock_scheduler
++
++    # Mock child contexts returned by the scheduler
++    child_ctx = Context(
++        mock_invocation_context,
++        parent_ctx=parent_ctx,
++        node=child,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="parent"),
++    )
++
++    parent_ctx2 = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,
++        node=parent,
++        run_id="2",
++        event_actions=EventActions(),
++    )
++    parent_ctx2.output = "parent_output"
++
++    mock_scheduler.side_effect = [child_ctx, parent_ctx2]
++
++    # Act
++    # We run 'child' with use_as_output=True to test flag resetting
++    result = await parent_ctx.run_node(
++        child, node_input="child_input", use_as_output=True
++    )
++
++    # Assert
++    assert result == "parent_output"
++    assert mock_scheduler.call_count == 2
++
++    # First call: child under parent_ctx
++    args1, kwargs1 = mock_scheduler.call_args_list[0]
++    assert args1[0] is parent_ctx
++    assert args1[1].name == child.name  # node (cloned, so compare name)
++    assert kwargs1.get("use_as_output") is True
++
++    # Second call: parent under root_ctx (climbed up!)
++    args2, kwargs2 = mock_scheduler.call_args_list[1]
++    assert args2[0] is root_ctx  # Climbed up to root_ctx!
++    assert args2[1].name == parent.name  # node (cloned, so compare name)
++    # Sibling delegation flag must be reset because we crossed parent contexts!
++    assert kwargs2.get("use_as_output") is False
++
++  @pytest.mark.asyncio
++  async def test_standalone_sibling_transfer_executes_target_agent(
++      self, mock_invocation_context, mocker
++  ):
++    """Standalone mode sibling transfer routes execution to the target agent."""
++    # Arrange
++    from google.adk.agents.llm_agent import LlmAgent
++    from google.adk.events.event_actions import EventActions
++
++    # Create sibling agents under a root agent
++    agent_b = LlmAgent(name="agent_b", rerun_on_resume=True)
++    agent_a = LlmAgent(name="agent_a", rerun_on_resume=True)
++    root = LlmAgent(
++        name="root", sub_agents=[agent_a, agent_b], rerun_on_resume=True
++    )
++    agent_a.parent_agent = root
++    agent_b.parent_agent = root
++
++    # Create root context (Mode 2: _workflow_scheduler is None)
++    root_ctx = Context(mock_invocation_context, node=root, run_id="1")
++    root_ctx._child_run_counters = {}
++    root_ctx._workflow_scheduler = None
++
++    # Mock child contexts returned by the standalone runner
++    child_ctx_a = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,
++        node=agent_a,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="agent_b"),
++    )
++
++    child_ctx_b = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,
++        node=agent_b,
++        run_id="1",
++        event_actions=EventActions(),
++    )
++    child_ctx_b.output = "standalone_b_output"
++
++    # Mock the standalone execution boundary on the class
++    mock_run_standalone = mocker.patch.object(
++        Context,
++        "_run_node_standalone",
++        side_effect=[child_ctx_a, child_ctx_b],
++    )
++
++    # Act
++    result = await root_ctx.run_node(agent_a, node_input="a_input")
++
++    # Assert
++    assert result == "standalone_b_output"
++    assert mock_run_standalone.call_count == 2
++
++    # First call was agent_a
++    args1, kwargs1 = mock_run_standalone.call_args_list[0]
++    assert args1[0].name == agent_a.name
++    assert args1[1] == "a_input"
++    assert kwargs1.get("run_id") is None
++
++    # Second call was agent_b
++    args2, kwargs2 = mock_run_standalone.call_args_list[1]
++    assert args2[0].name == agent_b.name
++    assert args2[1] is None
++    assert kwargs2.get("run_id") is None
++
++  @pytest.mark.asyncio
++  async def test_child_transfer_routes_execution_to_child_agent(
++      self, mock_invocation_context
++  ):
++    """Child transfer routes execution to a sub-agent (downward in hierarchy)."""
++    # Arrange
++    from google.adk.agents.llm_agent import LlmAgent
++    from google.adk.events.event_actions import EventActions
++
++    # Create parent-child agents
++    child = LlmAgent(name="child", rerun_on_resume=True)
++    parent = LlmAgent(name="parent", sub_agents=[child], rerun_on_resume=True)
++    child.parent_agent = parent
++
++    # Create parent context (the starting context of the run)
++    parent_ctx = Context(mock_invocation_context, node=None, parent_ctx=None)
++    mock_scheduler = AsyncMock()
++    parent_ctx._workflow_scheduler = mock_scheduler
++
++    # Mock child contexts returned by the scheduler
++    # 1. Parent runs, and decides to transfer to 'child'
++    parent_run_ctx = Context(
++        mock_invocation_context,
++        parent_ctx=parent_ctx,  # Parent is parent_ctx!
++        node=parent,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="child"),
++    )
++
++    # 2. Child runs successfully
++    child_run_ctx = Context(
++        mock_invocation_context,
++        parent_ctx=parent_run_ctx,  # Parent is parent_run_ctx (inherits scheduler!)
++        node=child,
++        run_id="1",
++        event_actions=EventActions(),
++    )
++    child_run_ctx.output = "child_output"
++
++    mock_scheduler.side_effect = [parent_run_ctx, child_run_ctx]
++
++    # Act
++    result = await parent_ctx.run_node(parent, node_input="parent_input")
++
++    # Assert
++    assert result == "child_output"
++    assert mock_scheduler.call_count == 2
++
++    # First call: parent node
++    args1, kwargs1 = mock_scheduler.call_args_list[0]
++    assert args1[0] is parent_ctx
++    assert args1[1].name == parent.name
++
++    # Second call: child node (run under parent's execution context!)
++    args2, kwargs2 = mock_scheduler.call_args_list[1]
++    assert args2[0] is parent_run_ctx  # Run under parent_run_ctx!
++    assert args2[1].name == child.name
++    assert kwargs2.get("run_id") == "1"
++
++  @pytest.mark.asyncio
++  async def test_three_layer_transfer_round_trip(self, mock_invocation_context):
++    """Verify 3-layer round trip transfer (Root -> Child -> Grandchild -> Child -> Root)."""
++    # Arrange
++    from google.adk.agents.llm_agent import LlmAgent
++    from google.adk.events.event_actions import EventActions
++
++    # Create 3-layer agent tree
++    grandchild = LlmAgent(name="grandchild", rerun_on_resume=True)
++    child = LlmAgent(
++        name="child", sub_agents=[grandchild], rerun_on_resume=True
++    )
++    root = LlmAgent(name="root", sub_agents=[child], rerun_on_resume=True)
++    grandchild.parent_agent = child
++    child.parent_agent = root
++
++    # Create root context
++    root_ctx = Context(mock_invocation_context, node=None, parent_ctx=None)
++    mock_scheduler = AsyncMock()
++    root_ctx._workflow_scheduler = mock_scheduler
++
++    # Step 1: Root runs (child of root_ctx)
++    root_run_ctx = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,  # Parent is root_ctx!
++        node=root,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="child"),
++    )
++
++    # Step 2: Child runs (child of root_run_ctx)
++    child_run_ctx = Context(
++        mock_invocation_context,
++        parent_ctx=root_run_ctx,  # Parent is root_run_ctx!
++        node=child,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="grandchild"),
++    )
++
++    # Step 3: Grandchild runs (child of child_run_ctx)
++    grandchild_run_ctx = Context(
++        mock_invocation_context,
++        parent_ctx=child_run_ctx,  # Parent is child_run_ctx!
++        node=grandchild,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="child"),
++    )
++
++    # Step 4: Child runs again (sibling of child_run_ctx, parent is root_run_ctx!)
++    child_run_ctx2 = Context(
++        mock_invocation_context,
++        parent_ctx=root_run_ctx,  # Parent is root_run_ctx!
++        node=child,
++        run_id="2",
++        event_actions=EventActions(transfer_to_agent="root"),
++    )
++
++    # Step 5: Root runs again (sibling of root_run_ctx, parent is root_ctx!)
++    root_run_ctx2 = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,  # Parent is root_ctx!
++        node=root,
++        run_id="2",
++        event_actions=EventActions(),
++    )
++    root_run_ctx2.output = "final_root_output"
++
++    mock_scheduler.side_effect = [
++        root_run_ctx,
++        child_run_ctx,
++        grandchild_run_ctx,
++        child_run_ctx2,
++        root_run_ctx2,
++    ]
++
++    # Act
++    result = await root_ctx.run_node(root, node_input="start")
++
++    # Assert
++    assert result == "final_root_output"
++    assert mock_scheduler.call_count == 5
++
++    # Verify call sequence
++    calls = mock_scheduler.call_args_list
++
++    # 1. root (run_id 1)
++    assert calls[0][0][0] is root_ctx
++    assert calls[0][0][1].name == root.name
++    assert calls[0][1].get("run_id") == "1"
++
++    # 2. child (run_id 1, under root_run_ctx)
++    assert calls[1][0][0] is root_run_ctx
++    assert calls[1][0][1].name == child.name
++    assert calls[1][1].get("run_id") == "1"
++
++    # 3. grandchild (run_id 1, under child_run_ctx)
++    assert calls[2][0][0] is child_run_ctx
++    assert calls[2][0][1].name == grandchild.name
++    assert calls[2][1].get("run_id") == "1"
++
++    # 4. child (run_id 2, under root_run_ctx - climbed up!)
++    assert calls[3][0][0] is root_run_ctx
++    assert calls[3][0][1].name == child.name
++    assert calls[3][1].get("run_id") == "2"
++
++    # 5. root (run_id 2, under root_ctx - climbed up!)
++    assert calls[4][0][0] is root_ctx
++    assert calls[4][0][1].name == root.name
++    assert calls[4][1].get("run_id") == "2"
++
++  @pytest.mark.asyncio
++  async def test_transfer_preserves_use_as_output_for_original_context(
++      self, mock_invocation_context
++  ):
++    """Verify that use_as_output is preserved when transferring back to self."""
++    # Arrange
++    from google.adk.agents.llm_agent import LlmAgent
++    from google.adk.events.event_actions import EventActions
++
++    # Create root and child agents
++    child = LlmAgent(name="child", rerun_on_resume=True)
++    root = LlmAgent(name="root", sub_agents=[child], rerun_on_resume=True)
++    child.parent_agent = root
++
++    # Create root context
++    root_ctx = Context(mock_invocation_context, node=None, parent_ctx=None)
++    mock_scheduler = AsyncMock()
++    root_ctx._workflow_scheduler = mock_scheduler
++
++    # Step 1: Root runs, transfers to child
++    root_run_ctx1 = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,
++        node=root,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="child"),
++    )
++
++    # Step 2: Child runs, transfers back to root
++    child_run_ctx = Context(
++        mock_invocation_context,
++        parent_ctx=root_run_ctx1,
++        node=child,
++        run_id="1",
++        event_actions=EventActions(transfer_to_agent="root"),
++    )
++
++    # Step 3: Root runs again, completes
++    root_run_ctx2 = Context(
++        mock_invocation_context,
++        parent_ctx=root_ctx,
++        node=root,
++        run_id="2",
++        event_actions=EventActions(),
++    )
++    root_run_ctx2.output = "final_output"
++
++    mock_scheduler.side_effect = [
++        root_run_ctx1,
++        child_run_ctx,
++        root_run_ctx2,
++    ]
++
++    # Act
++    result = await root_ctx.run_node(
++        root, node_input="start", use_as_output=True
++    )
++
++    # Assert
++    assert result == "final_output"
++    assert mock_scheduler.call_count == 3
++
++    calls = mock_scheduler.call_args_list
++
++    # 1. root (run_id 1) should have use_as_output=True
++    assert calls[0][1].get("use_as_output") is True
++
++    # 2. child (run_id 1, under root_run_ctx1) should have use_as_output=False
++    assert calls[1][1].get("use_as_output") is False
++
++    # 3. root (run_id 2, under root_ctx) should have use_as_output=True again!
++    assert calls[2][1].get("use_as_output") is True

@@ -1,0 +1,355 @@
+diff --git a/frappe/patches/v12_0/set_correct_assign_value_in_docs.py b/frappe/patches/v12_0/set_correct_assign_value_in_docs.py
+index dd493bc52c..d06d87726b 100644
+--- a/frappe/patches/v12_0/set_correct_assign_value_in_docs.py
++++ b/frappe/patches/v12_0/set_correct_assign_value_in_docs.py
+@@ -5,13 +5,15 @@ def execute():
+ 	frappe.reload_doc("desk", "doctype", "todo")
+ 
+ 	ToDo = frappe.qb.Table("ToDo")
+-	assignees = frappe.qb.GROUP_CONCAT("owner").distinct().as_("assignees")
++	from frappe.query_builder.functions import GroupConcat
++	assignees = GroupConcat("owner").distinct().as_("assignees")
+ 
++	from frappe.query_builder.functions import Coalesce
+ 	query = (
+ 		frappe.qb.from_(ToDo)
+ 		.select(ToDo.name, ToDo.reference_type, assignees)
+-		.where(frappe.qb.fn.Coalesce(ToDo.reference_type, "") != "")
+-		.where(frappe.qb.fn.Coalesce(ToDo.reference_name, "") != "")
++		.where(Coalesce(ToDo.reference_type, "") != "")
++		.where(Coalesce(ToDo.reference_name, "") != "")
+ 		.where(ToDo.status != "Cancelled")
+ 		.groupby(ToDo.reference_type, ToDo.reference_name)
+ 	)
+diff --git a/frappe/query_builder/__init__.py b/frappe/query_builder/__init__.py
+index 00356ab679..34f7d43386 100644
+--- a/frappe/query_builder/__init__.py
++++ b/frappe/query_builder/__init__.py
+@@ -1 +1,2 @@
+-from frappe.query_builder.builder import get_query_builder
++from frappe.query_builder.utils import get_query_builder
++import frappe.query_builder.functions
+diff --git a/frappe/query_builder/builder.py b/frappe/query_builder/builder.py
+index 0531f33fff..f8cc73ff4b 100644
+--- a/frappe/query_builder/builder.py
++++ b/frappe/query_builder/builder.py
+@@ -1,27 +1,7 @@
+-from pypika import MySQLQuery, Order, PostgreSQLQuery, Query
+-from pypika import functions as fn
+-from pypika import terms
++from pypika import MySQLQuery, Order, PostgreSQLQuery, terms
+ from pypika.queries import Schema, Table
+-import frappe.query_builder.functions as SpecialFuncs
+-
+-
+-def get_query_builder(db_type: str) -> Query:
+-	"""[return the query builder object]
+-
+-	Args:
+-			db_type (str): [string value of the db used]
+-
+-	Returns:
+-			Query: [Query object]
+-	"""
+-	if not db_type:
+-		db_type = "mariadb"
+-	selecter = {"mariadb": MariaDB, "postgres": Postgres}
+-	return selecter[db_type]
+-
+ 
+ class common:
+-	fn = fn
+ 	terms = terms
+ 	desc = Order.desc
+ 	Schema = Schema
+@@ -35,8 +15,6 @@ class common:
+ 
+ class MariaDB(common, MySQLQuery):
+ 	Field = terms.Field
+-	GROUP_CONCAT = SpecialFuncs.GROUP_CONCAT
+-	Match = SpecialFuncs.Match
+ 
+ 	@classmethod
+ 	def from_(cls, class_name, *args, **kwargs):
+@@ -46,15 +24,13 @@ class MariaDB(common, MySQLQuery):
+ 
+ 
+ class Postgres(common, PostgreSQLQuery):
+-	postgres_field = {"table_name": "relname", "table_rows": "n_tup_ins"}
+-	information_schema_translation = {"tables": "pg_stat_all_tables"}
+-	GROUP_CONCAT = SpecialFuncs.STRING_AGG
+-	Match = SpecialFuncs.TO_TSVECTOR
++	field_translation = {"table_name": "relname", "table_rows": "n_tup_ins"}
++	schema_translation = {"tables": "pg_stat_all_tables"}
+ 
+ 	@classmethod
+ 	def Field(cls, fieldName, *args, **kwargs):
+-		if fieldName in cls.postgres_field:
+-			fieldName = cls.postgres_field[fieldName]
++		if fieldName in cls.field_translation:
++			fieldName = cls.field_translation[fieldName]
+ 		return terms.Field(fieldName, *args, **kwargs)
+ 
+ 	@classmethod
+@@ -62,11 +38,11 @@ class Postgres(common, PostgreSQLQuery):
+ 		if isinstance(class_name, Table):
+ 			if class_name._schema:
+ 				if class_name._schema._name == "information_schema":
+-					class_name = cls.information_schema_translation[
++					class_name = cls.schema_translation[
+ 						class_name._table_name
+ 					]
+ 
+ 		elif isinstance(class_name, str):
+-			class_name = "tab" + class_name
++			class_name = f"tab{class_name}"
+ 
+ 		return super().from_(class_name, *args, **kwargs)
+diff --git a/frappe/query_builder/custom.py b/frappe/query_builder/custom.py
+new file mode 100644
+index 0000000000..5aaed463d9
+--- /dev/null
++++ b/frappe/query_builder/custom.py
+@@ -0,0 +1,83 @@
++from typing import Optional
++
++from pypika.functions import DistinctOptionFunction
++from pypika.utils import builder
++
++import frappe
++
++
++class GROUP_CONCAT(DistinctOptionFunction):
++	def __init__(self, column: str, alias: Optional[str] = None):
++		"""[ Implements the group concat function read more about it at https://www.geeksforgeeks.org/mysql-group_concat-function ]
++		Args:
++			column (str): [ name of the column you want to concat]
++			alias (Optional[str], optional): [ is this an alias? ]. Defaults to None.
++		"""
++		super(GROUP_CONCAT, self).__init__("GROUP_CONCAT", column, alias=alias)
++
++
++class STRING_AGG(DistinctOptionFunction):
++	def __init__(self, column: str, separator: str = ",", alias: Optional[str] = None):
++		"""[ Implements the group concat function read more about it at https://docs.microsoft.com/en-us/sql/t-sql/functions/string-agg-transact-sql?view=sql-server-ver15 ]
++
++		Args:
++			column (str): [ name of the column you want to concat ]
++			separator (str, optional): [separator to be used]. Defaults to ",".
++			alias (Optional[str], optional): [description]. Defaults to None.
++		"""
++		super(STRING_AGG, self).__init__("STRING_AGG", column, separator, alias=alias)
++
++
++class MATCH(DistinctOptionFunction):
++	def __init__(self, column: str, *args, **kwargs):
++		"""[ Implementation of Match Against read more about it https://dev.mysql.com/doc/refman/8.0/en/fulltext-search.html#function_match ]
++
++		Args:
++			column (str):[ column to search in ]
++		"""
++		alias = kwargs.get("alias")
++		super(MATCH, self).__init__(" MATCH", column, *args, alias=alias)
++		self._Against = False
++
++	def get_function_sql(self, **kwargs):
++		s = super(DistinctOptionFunction, self).get_function_sql(**kwargs)
++
++		if self._Against:
++			return f"{s} AGAINST ({frappe.db.escape(f'+{self._Against}*')} IN BOOLEAN MODE)"
++		return s
++
++	@builder
++	def Against(self, text: str):
++		"""[ Text that has to be searched against ]
++
++		Args:
++			text (str): [ the text string that we match it against ]
++		"""
++		self._Against = text
++
++
++class TO_TSVECTOR(DistinctOptionFunction):
++	def __init__(self, column: str, *args, **kwargs):
++		"""[ Implementation of TO_TSVECTOR read more about it https://www.postgresql.org/docs/9.1/textsearch-controls.html]
++
++		Args:
++			column (str): [ column to search in ]
++		"""
++		alias = kwargs.get("alias")
++		super(TO_TSVECTOR, self).__init__("TO_TSVECTOR", column, *args, alias=alias)
++		self._PLAINTO_TSQUERY = False
++
++	def get_function_sql(self, **kwargs):
++		s = super(DistinctOptionFunction, self).get_function_sql(**kwargs)
++		if self._PLAINTO_TSQUERY:
++			return f"{s} @@ PLAINTO_TSQUERY({frappe.db.escape(self._PLAINTO_TSQUERY)})"
++		return s
++
++	@builder
++	def Against(self, text: str):
++		"""[ Text that has to be searched against ]
++
++		Args:
++			text (str): [ the text string that we match it against ]
++		"""
++		self._PLAINTO_TSQUERY = text
+diff --git a/frappe/query_builder/functions.py b/frappe/query_builder/functions.py
+index 3b45d78726..119c4e6c4f 100644
+--- a/frappe/query_builder/functions.py
++++ b/frappe/query_builder/functions.py
+@@ -1,50 +1,17 @@
+-from pypika import functions as fn
+-from pypika.utils import builder
+-
+-
+-class GROUP_CONCAT(fn.DistinctOptionFunction):
+-	def __init__(self, col, alias=None):
+-		super(GROUP_CONCAT, self).__init__("GROUP_CONCAT", col, alias=alias)
+-
+-
+-class STRING_AGG(fn.DistinctOptionFunction):
+-	def __init__(self, col, val=",", alias=None):
+-		super(STRING_AGG, self).__init__("STRING_AGG", col, val, alias=alias)
+-
+-
+-class Match(fn.DistinctOptionFunction):
+-	def __init__(self, col, *args, **kwargs):
+-		alias = kwargs.get("alias")
+-		super(Match, self).__init__(" MATCH", col, *args, alias=alias)
+-		self._Against = False
+-
+-	def get_function_sql(self, **kwargs):
+-		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
+-
+-		# n = len(self.name) + 1
+-		if self._Against:
+-			return s + f" AGAINST ('+{self._Against}*' IN BOOLEAN MODE)"
+-		return s
+-
+-	@builder
+-	def Against(self, b):
+-		self._Against = b
+-
+-
+-class TO_TSVECTOR(fn.DistinctOptionFunction):
+-	def __init__(self, col, *args, **kwargs):
+-		alias = kwargs.get("alias")
+-		super(TO_TSVECTOR, self).__init__("TO_TSVECTOR", col, *args, alias=alias)
+-		self._PLAINTO_TSQUERY = False
+-
+-	def get_function_sql(self, **kwargs):
+-		s = super(fn.DistinctOptionFunction, self).get_function_sql(**kwargs)
+-
+-		# n = len(self.name) + 1
+-		if self._PLAINTO_TSQUERY:
+-			return s + f" @@ PLAINTO_TSQUERY('{self._PLAINTO_TSQUERY}')"
+-		return s
+-
+-	@builder
+-	def Against(self, b):
+-		self._PLAINTO_TSQUERY = b
++from pypika.functions import *
++from frappe.query_builder.utils import ImportMapper, db_type
++from frappe.query_builder.custom import GROUP_CONCAT, STRING_AGG, MATCH, TO_TSVECTOR
++
++GroupConcat = ImportMapper(
++	{
++		db_type.MARIADB: GROUP_CONCAT,
++		db_type.POSTGRES: STRING_AGG
++	}
++)
++
++Match = ImportMapper(
++	{
++		db_type.MARIADB: MATCH,
++		db_type.POSTGRES: TO_TSVECTOR
++	}
++)
+diff --git a/frappe/query_builder/utils.py b/frappe/query_builder/utils.py
+new file mode 100644
+index 0000000000..d8e5698e66
+--- /dev/null
++++ b/frappe/query_builder/utils.py
+@@ -0,0 +1,39 @@
++from enum import Enum
++from typing import Any, Callable, Dict, Optional
++
++from pypika import Query
++
++import frappe
++from .builder import MariaDB, Postgres
++
++
++class db_type(Enum):
++	MARIADB = "mariadb"
++	POSTGRES = "postgres"
++
++
++class ImportMapper:
++	def __init__(self, func_map: Dict[db_type, Callable]) -> None:
++		self.func_map = func_map
++
++	def __call__(self, *args: Any, **kwds: Any) -> Callable:
++		db = db_type.MARIADB
++		if frappe.conf.db_type:
++			db = db_type(frappe.conf.db_type)
++		return self.func_map[db](*args, **kwds)
++
++
++def get_query_builder(type_of_db: Optional[str]) -> Query:
++	"""[return the query builder object]
++
++	Args:
++		type_of_db (str): [string value of the db used]
++
++	Returns:
++		Query: [Query object]
++	"""
++	db = db_type["MARIADB"]
++	if type_of_db:
++		db = db_type(type_of_db)
++	selecter = {db_type.MARIADB: MariaDB, db_type.POSTGRES: Postgres}
++	return selecter[db]
+diff --git a/frappe/utils/global_search.py b/frappe/utils/global_search.py
+index 7754c87823..e6e0bcb141 100644
+--- a/frappe/utils/global_search.py
++++ b/frappe/utils/global_search.py
+@@ -427,7 +427,8 @@ def search(text, start=0, limit=20, doctype=""):
+ 
+ 		global_search = frappe.qb.Table("__global_search")
+ 
+-		rank = frappe.qb.Match(global_search.content).Against(text).as_("rank")
++		from frappe.query_builder.functions import Match
++		rank = Match(global_search.content).Against(text).as_("rank")
+ 
+ 		query = (
+ 			frappe.qb.from_(global_search)
+diff --git a/frappe/website/report/website_analytics/website_analytics.py b/frappe/website/report/website_analytics/website_analytics.py
+index 2992108e75..74e22d3dbb 100644
+--- a/frappe/website/report/website_analytics/website_analytics.py
++++ b/frappe/website/report/website_analytics/website_analytics.py
+@@ -57,15 +57,20 @@ class WebsiteAnalytics(object):
+ 
+ 	def get_data(self):
+ 		WebPageView = frappe.qb.Table("Web Page View")
+-		count_all = frappe.qb.fn.Count("*").as_("count")
++
++		from frappe.query_builder.functions import Count
++
++		count_all = Count("*").as_("count")
+ 		case = frappe.qb.terms.Case().when(WebPageView.is_unique == "1", "1")
+-		count_is_unique = frappe.qb.fn.Count(case).as_("unique_count")
++		count_is_unique = Count(case).as_("unique_count")
++
++		from frappe.query_builder.functions import Coalesce
+ 
+ 		curr = (
+ 			frappe.qb.from_(WebPageView)
+ 			.select("path", count_all, count_is_unique)
+ 			.where(
+-				frappe.qb.fn.Coalesce(WebPageView.creation, "0001-01-01")[
++				Coalesce(WebPageView.creation, "0001-01-01")[
+ 					self.filters.from_date : self.filters.to_date
+ 				]
+ 			)

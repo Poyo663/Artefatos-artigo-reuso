@@ -1,0 +1,225 @@
+diff --git a/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts b/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts
+index 522c7ec7b1..a52c0baa55 100644
+--- a/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts
++++ b/ui/src/components/EmailAccounts/tests/EmailAccounts.test.ts
+@@ -8,11 +8,18 @@ import { markSignInStarted } from "../services";
+ const { call } = vi.hoisted(() => ({
+   call: vi.fn(),
+ }));
+-vi.mock("frappe-ui", async (importOriginal) => ({
+-  ...(await importOriginal<typeof import("frappe-ui")>()),
+-  toast: { success: vi.fn(), error: vi.fn() },
+-  call: (...args: unknown[]) => call(...args),
+-}));
++vi.mock("frappe-ui", async (importOriginal) => {
++  const ui = await importOriginal<typeof import("frappe-ui")>();
++  // the list resource fetches through this, so one fake backend answers it and `call`
++  ui.setConfig("resourceFetcher", ({ url, params }: { url: string; params: object }) =>
++    call(url, params),
++  );
++  return {
++    ...ui,
++    toast: { success: vi.fn(), error: vi.fn() },
++    call: (...args: unknown[]) => call(...args),
++  };
++});
+ 
+ const CONNECT =
+   "frappe.integrations.frappe_providers.email_oauth.initiate_mailbox_connect";
+@@ -21,7 +28,7 @@ let app: App;
+ let root: HTMLElement;
+ 
+ beforeEach(() => {
+-  call.mockReset().mockImplementation(async (method: string) => {
++  call.mockReset().mockImplementation(async (method: string, args) => {
+     if (method === "frappe.client.get_list")
+       return [
+         {
+@@ -34,6 +41,8 @@ beforeEach(() => {
+           enable_outgoing: 1,
+         },
+       ];
++    if (method === "frappe.client.set_value")
++      return { name: args.name, ...args.fieldname };
+     if (method === CONNECT) return "https://login.example.com/authorize";
+     return null;
+   });
+@@ -106,7 +115,7 @@ it("compares later edits with what a half-failed save stored", async () => {
+   call.mockImplementation(async (method: string, args) => {
+     if (method === "frappe.client.get_list") return [{ ...saved }];
+     if (method === "frappe.client.set_value")
+-      Object.assign(saved, args.fieldname);
++      return Object.assign(saved, args.fieldname);
+     if (method === "frappe.client.rename_doc")
+       throw new Error("Sales desk exists");
+     return null;
+@@ -230,7 +239,7 @@ it("reports a new one-click mailbox only once its account loads", async () => {
+ const defaultsSet = () =>
+   call.mock.calls
+     .filter(([method]) => method === "frappe.client.set_value")
+-    .map(([, args]) => [args.name, args.fieldname, args.value]);
++    .map(([, args]) => [args.name, args.fieldname]);
+ 
+ it("makes a new one-click mailbox the default when no account is", async () => {
+   markSignInStarted();
+@@ -239,8 +248,8 @@ it("makes a new one-click mailbox the default when no account is", async () => {
+   );
+   await settle();
+   expect(defaultsSet()).toEqual([
+-    ["Sales", "default_incoming", 1],
+-    ["Sales", "default_outgoing", 1],
++    ["Sales", { default_incoming: 1 }],
++    ["Sales", { default_outgoing: 1 }],
+   ]);
+ });
+ 
+diff --git a/ui/src/components/EmailAccounts/tests/useEmailAccounts.test.ts b/ui/src/components/EmailAccounts/tests/useEmailAccounts.test.ts
+index 48d2a78860..b010afb6ec 100644
+--- a/ui/src/components/EmailAccounts/tests/useEmailAccounts.test.ts
++++ b/ui/src/components/EmailAccounts/tests/useEmailAccounts.test.ts
+@@ -2,9 +2,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
+ import type { EmailAccount } from "../types";
+ 
+ const call = vi.fn();
+-vi.mock("frappe-ui", () => ({
+-  call: (...args: unknown[]) => call(...args),
+-}));
++vi.mock("frappe-ui", async (importOriginal) => {
++  const ui = await importOriginal<typeof import("frappe-ui")>();
++  // the list resource fetches through this, so one fake backend answers it and `call`
++  ui.setConfig("resourceFetcher", ({ url, params }: { url: string; params: object }) =>
++    call(url, params),
++  );
++  return { ...ui, call: (...args: unknown[]) => call(...args) };
++});
+ 
+ const { useEmailAccounts } = await import("../useEmailAccounts");
+ const { emptyForm, services, takeSignInStarted } = await import("../services");
+@@ -56,6 +61,8 @@ function backend({ tokens = { "relay-app": false, "own-app": true } } = {}) {
+       return ACCOUNTS;
+     if (method.endsWith("has_token"))
+       return tokens[args.connected_app as keyof typeof tokens];
++    if (method === "frappe.client.set_value")
++      return { name: args.name, ...args.fieldname };
+     if (method === "frappe.client.rename_doc") return args.new_name;
+     if (method === "frappe.client.insert")
+       return { name: args.doc.email_account_name };
+@@ -239,14 +246,12 @@ describe("useEmailAccounts", () => {
+       {
+         doctype: "Email Account",
+         name: "Support",
+-        fieldname: "default_outgoing",
+-        value: 1,
++        fieldname: { default_outgoing: 1 },
+       },
+       {
+         doctype: "Email Account",
+         name: "Support",
+-        fieldname: "default_incoming",
+-        value: 0,
++        fieldname: { default_incoming: 0 },
+       },
+     ]);
+   });
+diff --git a/ui/src/components/EmailAccounts/useEmailAccounts.ts b/ui/src/components/EmailAccounts/useEmailAccounts.ts
+index 9f0c217936..976de4b7ba 100644
+--- a/ui/src/components/EmailAccounts/useEmailAccounts.ts
++++ b/ui/src/components/EmailAccounts/useEmailAccounts.ts
+@@ -1,5 +1,5 @@
+ import { reactive } from "vue";
+-import { call } from "frappe-ui";
++import { call, createListResource } from "frappe-ui";
+ import {
+   authKind,
+   markSignInStarted,
+@@ -40,10 +40,21 @@ const FIELDS = [
+ ];
+ 
+ /**
+- * Data behind `EmailAccounts`: reads and writes Email Account through Frappe's own
+- * methods. `doctype` is what incoming mail is appended to.
++ * Data behind `EmailAccounts`: reads and writes Email Account through a list resource.
++ * `doctype` is what incoming mail is appended to.
+  */
+ export function useEmailAccounts(doctype: string): EmailAccountsController {
++  // the panel shows failures itself, so none reach the host's fallback error handler
++  const list = createListResource({
++    doctype: "Email Account",
++    fields: FIELDS,
++    orderBy: "creation desc",
++    onError() {},
++    insert: { onError() {} },
++    setValue: { onError() {} },
++  });
++  // `pageLength: 0` falls back to 20 when passed in; set here, it lists every account
++  list.update({ pageLength: 0 });
+   let seq = 0;
+ 
+   function here() {
+@@ -69,12 +80,8 @@ export function useEmailAccounts(doctype: string): EmailAccountsController {
+     const mine = ++seq;
+     controller.loading = true;
+     try {
+-      const docs = await call<EmailAccountDoc[]>("frappe.client.get_list", {
+-        doctype: "Email Account",
+-        fields: FIELDS,
+-        order_by: "creation desc",
+-        limit_page_length: 0,
+-      });
++      await list.reload();
++      const docs: EmailAccountDoc[] = list.data ?? [];
+       const accounts = await Promise.all(
+         docs.map(async (doc): Promise<EmailAccount> => {
+           const hasToken =
+@@ -114,16 +121,14 @@ export function useEmailAccounts(doctype: string): EmailAccountsController {
+ 
+     async create(service, form) {
+       const doc = newAccount(service, form, doctype);
+-      await call("frappe.client.insert", {
+-        doc: {
+-          ...doc,
+-          ...Object.fromEntries(
+-            missingDefaults(controller.accounts, doc).map((kind) => [
+-              `default_${kind}`,
+-              1,
+-            ]),
+-          ),
+-        },
++      await list.insert.submit({
++        ...doc,
++        ...Object.fromEntries(
++          missingDefaults(controller.accounts, doc).map((kind) => [
++            `default_${kind}`,
++            1,
++          ]),
++        ),
+       });
+       await load();
+     },
+@@ -131,11 +136,7 @@ export function useEmailAccounts(doctype: string): EmailAccountsController {
+     async update(account, changes, newName) {
+       try {
+         if (Object.keys(changes).length) {
+-          await call("frappe.client.set_value", {
+-            doctype: "Email Account",
+-            name: account.name,
+-            fieldname: changes,
+-          });
++          await list.setValue.submit({ name: account.name, ...changes });
+         }
+         if (newName && newName !== account.name) {
+           await call("frappe.client.rename_doc", {
+@@ -153,11 +154,9 @@ export function useEmailAccounts(doctype: string): EmailAccountsController {
+       const field = `default_${kind}` as const;
+       const current = controller.accounts.find((a) => a[field])?.name ?? null;
+       // making one account default un-defaults the others when it saves
+-      await call("frappe.client.set_value", {
+-        doctype: "Email Account",
++      await list.setValue.submit({
+         name: name ?? current,
+-        fieldname: field,
+-        value: name ? 1 : 0,
++        [field]: name ? 1 : 0,
+       });
+       await load();
+     },

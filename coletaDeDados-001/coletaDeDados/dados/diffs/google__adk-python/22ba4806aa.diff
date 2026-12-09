@@ -1,0 +1,254 @@
+diff --git a/src/google/adk/agents/llm_agent.py b/src/google/adk/agents/llm_agent.py
+index 2eeb82f9..d2e2f84e 100644
+--- a/src/google/adk/agents/llm_agent.py
++++ b/src/google/adk/agents/llm_agent.py
+@@ -710,6 +710,41 @@ class LlmAgent(BaseAgent, abc.ABC):
+         ancestor_agent = ancestor_agent.parent_agent
+       return self._resolve_default_live_model()
+ 
++  async def canonical_model_async(self, ctx: ReadonlyContext) -> BaseLlm:
++    """The resolved self.model field as BaseLlm, for one invocation.
++
++    The async counterpart of :attr:`canonical_model`, and what the flow calls
++    to pick the model for a turn. Resolution may depend on the invocation and
++    may await.
++
++    This method is only for use by Agent Development Kit.
++
++    Args:
++      ctx: The invocation the model is being resolved for.
++
++    Returns:
++      The model to call.
++    """
++    del ctx  # No resolution yet depends on the invocation.
++    return self.canonical_model
++
++  async def canonical_live_model_async(self, ctx: ReadonlyContext) -> BaseLlm:
++    """The resolved self.model field as BaseLlm for live mode.
++
++    The async counterpart of :attr:`canonical_live_model`; see
++    :meth:`canonical_model_async`.
++
++    This method is only for use by Agent Development Kit.
++
++    Args:
++      ctx: The invocation the model is being resolved for.
++
++    Returns:
++      The model to open a live connection with.
++    """
++    del ctx  # No resolution yet depends on the invocation.
++    return self.canonical_live_model
++
+   @classmethod
+   def set_default_model(cls, model: Union[str, BaseLlm]) -> None:
+     """Overrides the default model used when an agent has no model set."""
+diff --git a/src/google/adk/flows/llm_flows/_live_llm_flow.py b/src/google/adk/flows/llm_flows/_live_llm_flow.py
+index 9bbfafe7..1a15a9b0 100644
+--- a/src/google/adk/flows/llm_flows/_live_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/_live_llm_flow.py
+@@ -649,7 +649,7 @@ async def run_live_flow(
+     live_request_queue = require_live_request_queue(invocation_context)
+     llm_request.model = agent.canonical_live_model.model
+ 
+-    llm = flow._get_llm(invocation_context)
++    llm = await flow._get_llm(invocation_context)
+     # Only log non-sensitive request metadata. The full request carries the
+     # user conversation and http_options.headers, which may hold credentials.
+     logger.debug(
+diff --git a/src/google/adk/flows/llm_flows/base_llm_flow.py b/src/google/adk/flows/llm_flows/base_llm_flow.py
+index 796d291e..fe1503d3 100644
+--- a/src/google/adk/flows/llm_flows/base_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/base_llm_flow.py
+@@ -1030,7 +1030,7 @@ class BaseLlmFlow(ABC):
+           llm_request.config.labels[_ADK_AGENT_NAME_LABEL_KEY] = agent.name
+ 
+         # Calls the LLM.
+-        llm = self.__get_llm(invocation_context)
++        llm = await self.__get_llm(invocation_context)
+ 
+         # Check if we can make this llm call or not. If the current
+         # call pushes the counter beyond the max set value, then the
+@@ -1186,10 +1186,28 @@ class BaseLlmFlow(ABC):
+         self, invocation_context, llm_response
+     )
+ 
+-  def _get_llm(self, invocation_context: InvocationContext) -> BaseLlm:
+-    return self.__get_llm(invocation_context)
++  async def _get_llm(self, invocation_context: InvocationContext) -> BaseLlm:
++    return await self.__get_llm(invocation_context)
+ 
+-  def __get_llm(self, invocation_context: InvocationContext) -> BaseLlm:
++  async def __get_llm(self, invocation_context: InvocationContext) -> BaseLlm:
++    """Resolves the model this invocation should call.
++
++    Resolution goes through the agent's async accessors, so that it can
++    depend on the invocation and can await. An agent that supplies only the
++    synchronous properties is read through those instead.
++
++    A conformance replay overrides both, because the model it substitutes has
++    to be the one the recording was made against.
++
++    Args:
++      invocation_context: The invocation being served.
++
++    Returns:
++      The model to call for this invocation.
++
++    Raises:
++      TypeError: If the agent supplies no model at all, by either name.
++    """
+     agent = _as_llm_agent(invocation_context)
+ 
+     # Check for conformance test replay mode
+@@ -1218,7 +1236,14 @@ class BaseLlmFlow(ABC):
+       config['_adk_replay_indexes'] = replay_indexes
+       return model
+ 
++    ctx = ReadonlyContext(invocation_context)
++
++    # An agent from outside this package may supply the LlmAgent surface
++    # without subclassing it, and predates the async accessors, so fall back
++    # to the property it does have. See `as_llm_agent`.
+     if invocation_context.live_request_queue is not None:
++      if hasattr(agent, 'canonical_live_model_async'):
++        return await agent.canonical_live_model_async(ctx)
+       return agent.canonical_live_model
+ 
+     if not hasattr(agent, 'canonical_model'):
+@@ -1226,6 +1251,8 @@ class BaseLlmFlow(ABC):
+           'Expected agent to have canonical_model attribute,'
+           f' but got {type(agent)}'
+       )
++    if hasattr(agent, 'canonical_model_async'):
++      return await agent.canonical_model_async(ctx)
+     return agent.canonical_model
+ 
+ 
+diff --git a/tests/unittests/agents/test_llm_agent_fields.py b/tests/unittests/agents/test_llm_agent_fields.py
+index 77beb5d8..aac6b857 100644
+--- a/tests/unittests/agents/test_llm_agent_fields.py
++++ b/tests/unittests/agents/test_llm_agent_fields.py
+@@ -1085,3 +1085,53 @@ async def test_canonical_tools_without_context_passes_none_to_toolset():
+       '_toolset_tool_2',
+   ]
+   assert toolset.received_context is None
++
++
++@pytest.mark.asyncio
++async def test_canonical_model_async_matches_the_property():
++  # A model name rather than an instance, so that canonical_model and
++  # canonical_live_model resolve to distinct objects and the assertion can
++  # tell which one came back.
++  agent = LlmAgent(name='test_agent', model='gemini-pro')
++  ctx = await _create_readonly_context(agent)
++
++  assert await agent.canonical_model_async(ctx) is agent.canonical_model
++
++
++@pytest.mark.asyncio
++async def test_canonical_model_async_inherits_from_an_ancestor():
++  sub_agent = LlmAgent(name='sub_agent')
++  parent_agent = LlmAgent(
++      name='parent_agent', model='gemini-pro', sub_agents=[sub_agent]
++  )
++  ctx = await _create_readonly_context(sub_agent)
++
++  assert (
++      await sub_agent.canonical_model_async(ctx) is parent_agent.canonical_model
++  )
++
++
++@pytest.mark.asyncio
++async def test_canonical_model_async_reuses_the_resolved_instance():
++  # It goes through the property, so a name is still resolved only once.
++  agent = LlmAgent(name='test_agent', model='gemini-pro')
++  ctx = await _create_readonly_context(agent)
++
++  with mock.patch.object(
++      LLMRegistry, 'new_llm', wraps=LLMRegistry.new_llm
++  ) as new_llm:
++    first = await agent.canonical_model_async(ctx)
++    second = await agent.canonical_model_async(ctx)
++
++  assert new_llm.call_count == 1
++  assert first is second
++
++
++@pytest.mark.asyncio
++async def test_canonical_live_model_async_matches_the_property():
++  agent = LlmAgent(name='test_agent', model='gemini-pro')
++  ctx = await _create_readonly_context(agent)
++
++  assert (
++      await agent.canonical_live_model_async(ctx) is agent.canonical_live_model
++  )
+diff --git a/tests/unittests/flows/llm_flows/test_base_llm_flow.py b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+index cd63f561..a5455ccb 100644
+--- a/tests/unittests/flows/llm_flows/test_base_llm_flow.py
++++ b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+@@ -21,6 +21,7 @@ from typing import Optional
+ from unittest import mock
+ from unittest.mock import AsyncMock
+ 
++from google.adk.agents.base_agent import BaseAgent
+ from google.adk.agents.invocation_context import InvocationContext
+ from google.adk.agents.invocation_context import LlmCallsLimitExceededError
+ from google.adk.agents.llm_agent import Agent
+@@ -42,10 +43,12 @@ from google.adk.flows.llm_flows.base_llm_flow import _process_agent_tools
+ from google.adk.flows.llm_flows.base_llm_flow import _ReconnectSentinel
+ from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
+ from google.adk.live import LiveRequestQueue
++from google.adk.models.base_llm import BaseLlm
+ from google.adk.models.base_llm_connection import BaseLlmConnection
+ from google.adk.models.google_llm import Gemini
+ from google.adk.models.llm_request import LlmRequest
+ from google.adk.models.llm_response import LlmResponse
++from google.adk.models.registry import LLMRegistry
+ from google.adk.plugins.base_plugin import BasePlugin
+ from google.adk.sessions.in_memory_session_service import InMemorySessionService
+ from google.adk.tools.base_toolset import BaseToolset
+@@ -3535,3 +3538,42 @@ async def test_eof_connection_ends_the_run_instead_of_spinning():
+       await asyncio.wait_for(drive(), timeout=5)
+ 
+   assert receive_calls == 1
++
++
++class _SyncOnlyAgent(BaseAgent):
++  """An agent supplying the LlmAgent model surface without subclassing it.
++
++  `_invocation_utils.as_llm_agent` documents that flows drive agents shaped
++  like this, so resolving a model must not require the async accessors.
++  """
++
++  @property
++  def canonical_model(self) -> BaseLlm:
++    return LLMRegistry.new_llm('gemini-2.5-flash')
++
++  @property
++  def canonical_live_model(self) -> BaseLlm:
++    return LLMRegistry.new_llm('gemini-2.5-flash')
++
++
++@pytest.mark.asyncio
++async def test_get_llm_reads_an_agent_that_has_only_the_sync_properties():
++  agent = _SyncOnlyAgent(name='sync_only')
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent
++  )
++
++  llm = await BaseLlmFlow()._BaseLlmFlow__get_llm(invocation_context)
++
++  assert llm.model == 'gemini-2.5-flash'
++
++
++@pytest.mark.asyncio
++async def test_get_llm_rejects_an_agent_with_no_model_at_all():
++  agent = BaseAgent(name='no_model')
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent
++  )
++
++  with pytest.raises(TypeError, match='canonical_model'):
++    await BaseLlmFlow()._BaseLlmFlow__get_llm(invocation_context)

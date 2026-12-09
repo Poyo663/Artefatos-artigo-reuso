@@ -1,0 +1,339 @@
+diff --git a/src/google/adk/agents/parallel_agent.py b/src/google/adk/agents/parallel_agent.py
+index 590769b8..0b31e790 100644
+--- a/src/google/adk/agents/parallel_agent.py
++++ b/src/google/adk/agents/parallel_agent.py
+@@ -18,7 +18,6 @@ from __future__ import annotations
+ 
+ import asyncio
+ import logging
+-import sys
+ from typing import AsyncGenerator
+ from typing import ClassVar
+ import warnings
+@@ -92,9 +91,10 @@ def _cancel_tasks(tasks: list[asyncio.Task[None]]) -> None:
+ 
+ async def _merge_agent_run(
+     agent_runs: list[AsyncGenerator[Event, None]],
+-    sub_agent_names: set[str],
++    sub_agent_names: set[str] | None = None,
+ ) -> AsyncGenerator[Event, None]:
+   """Merges agent runs using asyncio.TaskGroup on Python 3.11+."""
++  sub_agent_names = sub_agent_names or set()
+   sentinel = _AgentRunComplete()
+   queue: asyncio.Queue[
+       tuple[Event | _AgentRunComplete, asyncio.Event | BaseException | None]
+@@ -165,82 +165,8 @@ async def _merge_agent_run(
+     raise
+ 
+ 
+-# TODO - remove once Python <3.11 is no longer supported.
+-async def _merge_agent_run_pre_3_11(
+-    agent_runs: list[AsyncGenerator[Event, None]],
+-    sub_agent_names: set[str],
+-) -> AsyncGenerator[Event, None]:
+-  """Merges agent runs for Python 3.10 without asyncio.TaskGroup.
+-
+-  Uses custom cancellation and exception handling to mirror TaskGroup
+-  semantics. Each agent waits until the runner processes emitted events.
+-
+-  Args:
+-      agent_runs: Async generators that yield events from each agent.
+-      sub_agent_names: Names of the parallel agent's direct sub-agents.
+-
+-  Yields:
+-      Event: The next event from the merged generator.
+-  """
+-  sentinel = _AgentRunComplete()
+-  queue: asyncio.Queue[
+-      tuple[Event | _AgentRunComplete, asyncio.Event | BaseException | None]
+-  ] = asyncio.Queue()
+-
+-  # Agents are processed in parallel.
+-  # Events for each agent are put on queue sequentially.
+-  async def process_an_agent(
+-      events_for_one_agent: AsyncGenerator[Event, None],
+-  ) -> None:
+-    error: BaseException | None = None
+-    try:
+-      async with Aclosing(events_for_one_agent):
+-        async for event in events_for_one_agent:
+-          resume_signal = asyncio.Event()
+-          await queue.put((event, resume_signal))
+-          # Wait for upstream to consume event before generating new events.
+-          await resume_signal.wait()
+-    except asyncio.CancelledError:
+-      # Cancellation is not a branch failure; keep it off the queue.
+-      raise
+-    except Exception as e:
+-      error = e
+-    finally:
+-      # Mark agent as finished, carrying the failure that ended it, if any.
+-      await queue.put((sentinel, error))
+-
+-  tasks: list[asyncio.Task[None]] = []
+-  try:
+-    for events_for_one_agent in agent_runs:
+-      tasks.append(asyncio.create_task(process_an_agent(events_for_one_agent)))
+-
+-    sentinel_count = 0
+-    # Run until all agents finished processing.
+-    while sentinel_count < len(agent_runs):
+-      event, payload = await queue.get()
+-      # Agent finished processing.
+-      if isinstance(event, _AgentRunComplete):
+-        sentinel_count += 1
+-        if isinstance(payload, BaseException):
+-          raise payload
+-      else:
+-        yield event
+-        if _asks_this_agent_to_exit(event, sub_agent_names):
+-          _cancel_tasks(tasks)
+-          return
+-        # Signal to agent that event has been processed by runner and it can
+-        # continue now.
+-        if not isinstance(payload, asyncio.Event):
+-          raise RuntimeError(
+-              'Parallel-agent event is missing its resume signal.'
+-          )
+-        payload.set()
+-  finally:
+-    _cancel_tasks(tasks)
+-    if tasks:
+-      # Await cancellation so siblings are no longer mid-iteration when the
+-      # caller `aclose()`s them (else "generator is already running").
+-      await asyncio.gather(*tasks, return_exceptions=True)
++# Backward-compatibility alias for callers referencing the pre-3.11 helper.
++_merge_agent_run_pre_3_11 = _merge_agent_run
+ 
+ 
+ @deprecated(
+@@ -297,12 +223,7 @@ class ParallelAgent(BaseAgent):
+ 
+     escalated = False
+     pause_invocation = False
+-    merge_func = (
+-        _merge_agent_run
+-        if sys.version_info >= (3, 11)
+-        else _merge_agent_run_pre_3_11
+-    )
+-    async with Aclosing(merge_func(agent_runs, sub_agent_names)) as agen:
++    async with Aclosing(_merge_agent_run(agent_runs, sub_agent_names)) as agen:
+       async for event in agen:
+         yield event
+         if _asks_this_agent_to_exit(event, sub_agent_names):
+diff --git a/tests/unittests/agents/test_parallel_agent.py b/tests/unittests/agents/test_parallel_agent.py
+index 7bdbf97c..06c3d505 100644
+--- a/tests/unittests/agents/test_parallel_agent.py
++++ b/tests/unittests/agents/test_parallel_agent.py
+@@ -15,15 +15,14 @@
+ """Tests for the ParallelAgent."""
+ 
+ import asyncio
+-from types import SimpleNamespace
+ from typing import AsyncGenerator
+ from unittest.mock import patch
+ 
+-from google.adk.agents import parallel_agent as parallel_agent_module
+ from google.adk.agents.base_agent import BaseAgent
+ from google.adk.agents.base_agent import BaseAgentState
+ from google.adk.agents.invocation_context import InvocationContext
+ from google.adk.agents.loop_agent import LoopAgent
++from google.adk.agents.parallel_agent import _merge_agent_run
+ from google.adk.agents.parallel_agent import _merge_agent_run_pre_3_11
+ from google.adk.agents.parallel_agent import ParallelAgent
+ from google.adk.agents.sequential_agent import SequentialAgent
+@@ -390,22 +389,6 @@ async def test_stop_agent_if_sub_agent_fails(
+       pass
+ 
+ 
+-async def _slow_agent_with_cleanup_delay():
+-  """Async generator that sleeps in its finally block to simulate cleanup."""
+-  try:
+-    await asyncio.sleep(10)
+-    yield 'slow-event'
+-  finally:
+-    await asyncio.sleep(0.05)
+-
+-
+-async def _failing_agent():
+-  """Async generator that raises after a short delay."""
+-  await asyncio.sleep(0.01)
+-  raise ValueError('simulated sub-agent failure')
+-  yield  # pragma: no cover
+-
+-
+ class _TestingAgentFailingAfterDelay(_TestingAgent):
+   """Emits one event, then fails while the caller is still busy with it."""
+ 
+@@ -460,20 +443,10 @@ async def test_sub_agent_failure_reaches_busy_caller(
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize('use_pre_3_11_merge', [False, True])
+ async def test_sub_agent_failure_keeps_its_type(
+     request: pytest.FixtureRequest,
+-    monkeypatch: pytest.MonkeyPatch,
+-    use_pre_3_11_merge: bool,
+ ):
+   """The caller catches the error the sub-agent raised, not a wrapper."""
+-  if use_pre_3_11_merge:
+-    monkeypatch.setattr(
+-        parallel_agent_module,
+-        'sys',
+-        SimpleNamespace(version_info=(3, 10)),
+-    )
+-
+   parallel_agent = ParallelAgent(
+       name=f'{request.function.__name__}_test_parallel_agent',
+       sub_agents=[
+@@ -492,20 +465,10 @@ async def test_sub_agent_failure_keeps_its_type(
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize('use_pre_3_11_merge', [False, True])
+ async def test_earliest_of_several_sub_agent_failures_keeps_its_type(
+     request: pytest.FixtureRequest,
+-    monkeypatch: pytest.MonkeyPatch,
+-    use_pre_3_11_merge: bool,
+ ):
+   """Several branches failing surfaces the earliest error, still unwrapped."""
+-  if use_pre_3_11_merge:
+-    monkeypatch.setattr(
+-        parallel_agent_module,
+-        'sys',
+-        SimpleNamespace(version_info=(3, 10)),
+-    )
+-
+   parallel_agent = ParallelAgent(
+       name=f'{request.function.__name__}_test_parallel_agent',
+       sub_agents=[
+@@ -529,36 +492,23 @@ async def test_earliest_of_several_sub_agent_failures_keeps_its_type(
+       pass
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_merge_agent_run_pre_3_11_surfaces_failure_without_events():
+-  """A branch failing before it emits anything must not look successful."""
+-  with pytest.raises(ValueError, match='simulated sub-agent failure'):
+-    async for _ in _merge_agent_run_pre_3_11([_failing_agent()], set()):
+-      pass
+-
+-
+-@pytest.mark.asyncio
+-async def test_merge_agent_run_pre_3_11_no_aclose_error_on_failure():
+-  """Regression test for Python 3.10 RuntimeError: aclose() already running.
++def test_deprecation_mentions_sub_agent_limitation():
++  with pytest.warns(DeprecationWarning, match='sub-agent'):
++    ParallelAgent(name='deprecated_parallel', sub_agents=[])
+ 
+-  _merge_agent_run_pre_3_11 must await all cancelled tasks before returning so
+-  that generators are fully released before the caller invokes aclose() on them.
+-  """
+-  agent_runs = [_slow_agent_with_cleanup_delay(), _failing_agent()]
+ 
+-  with pytest.raises(ValueError, match='simulated sub-agent failure'):
+-    async for _ in _merge_agent_run_pre_3_11(agent_runs, set()):
+-      pass
++def test_pre_3_11_merge_alias():
++  assert _merge_agent_run_pre_3_11 is _merge_agent_run
+ 
+-  # If tasks were not properly awaited, aclose() on a still-running generator
+-  # would raise RuntimeError here.
+-  for agen in agent_runs:
+-    await agen.aclose()
+ 
++@pytest.mark.asyncio
++async def test_merge_agent_run_optional_sub_agent_names():
++  async def _empty_gen() -> AsyncGenerator[Event, None]:
++    if False:
++      yield
+ 
+-def test_deprecation_mentions_sub_agent_limitation():
+-  with pytest.warns(DeprecationWarning, match='sub-agent'):
+-    ParallelAgent(name='deprecated_parallel', sub_agents=[])
++  events = [e async for e in _merge_agent_run_pre_3_11([_empty_gen()])]
++  assert events == []
+ 
+ 
+ class _TestingAgentWithOpenTelemetryContext(_TestingAgent):
+@@ -601,12 +551,9 @@ async def test_parallel_agent_early_exit_context_cleanup(caplog):
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize('is_resumable', [True, False])
+-@pytest.mark.parametrize('use_pre_3_11_merge', [False, True])
+ async def test_run_async_short_circuits_other_agents_on_escalate_action(
+     request: pytest.FixtureRequest,
+-    monkeypatch: pytest.MonkeyPatch,
+     is_resumable: bool,
+-    use_pre_3_11_merge: bool,
+ ):
+   """ParallelAgent stops sibling agents and finishes when a sub-agent escalates."""
+ 
+@@ -627,13 +574,6 @@ async def test_run_async_short_circuits_other_agents_on_escalate_action(
+           ctx, text='This event should be cancelled after escalation.'
+       )
+ 
+-  if use_pre_3_11_merge:
+-    monkeypatch.setattr(
+-        parallel_agent_module,
+-        'sys',
+-        SimpleNamespace(version_info=(3, 10)),
+-    )
+-
+   fast_agent = _TestingAgent(
+       name=f'{request.function.__name__}_test_fast_agent',
+       delay=0.05,
+@@ -701,13 +641,10 @@ async def test_run_async_short_circuits_other_agents_on_escalate_action(
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize('is_resumable', [True, False])
+-@pytest.mark.parametrize('use_pre_3_11_merge', [False, True])
+ @pytest.mark.parametrize('pause_target', ['fast', 'escalating'])
+ async def test_run_async_with_escalate_and_pause_does_not_finalize_agent(
+     request: pytest.FixtureRequest,
+-    monkeypatch: pytest.MonkeyPatch,
+     is_resumable: bool,
+-    use_pre_3_11_merge: bool,
+     pause_target: str,
+ ):
+   """ParallelAgent does not emit end_of_agent when an escalating run is paused."""
+@@ -726,13 +663,6 @@ async def test_run_async_with_escalate_and_pause_does_not_finalize_agent(
+           actions=EventActions(escalate=True),
+       )
+ 
+-  if use_pre_3_11_merge:
+-    monkeypatch.setattr(
+-        parallel_agent_module,
+-        'sys',
+-        SimpleNamespace(version_info=(3, 10)),
+-    )
+-
+   fast_agent = _TestingAgent(
+       name=f'{request.function.__name__}_test_fast_agent',
+       delay=0.05,
+@@ -780,11 +710,8 @@ async def test_run_async_with_escalate_and_pause_does_not_finalize_agent(
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize('use_pre_3_11_merge', [False, True])
+ async def test_run_async_keeps_siblings_when_a_nested_loop_ends_itself(
+     request: pytest.FixtureRequest,
+-    monkeypatch: pytest.MonkeyPatch,
+-    use_pre_3_11_merge: bool,
+ ):
+   """A sub-agent ending its own LoopAgent must not cancel sibling branches."""
+ 
+@@ -808,13 +735,6 @@ async def test_run_async_keeps_siblings_when_a_nested_loop_ends_itself(
+           actions=EventActions(escalate=True) if escalating else EventActions(),
+       )
+ 
+-  if use_pre_3_11_merge:
+-    monkeypatch.setattr(
+-        parallel_agent_module,
+-        'sys',
+-        SimpleNamespace(version_info=(3, 10)),
+-    )
+-
+   fast_agent = _LoopingAgent(
+       name=f'{request.function.__name__}_test_fast_agent',
+       escalate_on=1,

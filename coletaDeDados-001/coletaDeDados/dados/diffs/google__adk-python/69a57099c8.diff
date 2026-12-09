@@ -1,0 +1,781 @@
+diff --git a/src/google/adk/tools/application_integration_tool/application_integration_toolset.py b/src/google/adk/tools/application_integration_tool/application_integration_toolset.py
+index 93fd055d..fa8f02d7 100644
+--- a/src/google/adk/tools/application_integration_tool/application_integration_toolset.py
++++ b/src/google/adk/tools/application_integration_tool/application_integration_toolset.py
+@@ -299,6 +299,7 @@ class ApplicationIntegrationToolset(BaseToolset):  # type: ignore[misc]
+         rest_api_tool=tool._rest_api_tool,
+         auth_scheme=tool._auth_scheme,
+         auth_credential=auth_credential,
++        credential_key=tool._credential_key,
+     )
+ 
+   @override
+diff --git a/src/google/adk/tools/openapi_tool/auth/credential_exchangers/base_credential_exchanger.py b/src/google/adk/tools/openapi_tool/auth/credential_exchangers/base_credential_exchanger.py
+index 884c349e..f1d7f960 100644
+--- a/src/google/adk/tools/openapi_tool/auth/credential_exchangers/base_credential_exchanger.py
++++ b/src/google/adk/tools/openapi_tool/auth/credential_exchangers/base_credential_exchanger.py
+@@ -37,7 +37,7 @@ class BaseAuthCredentialExchanger:
+       self,
+       auth_scheme: AuthScheme,
+       auth_credential: Optional[AuthCredential] = None,
+-  ) -> AuthCredential:
++  ) -> Optional[AuthCredential]:
+     """Exchanges the provided authentication credential for a usable token/credential.
+ 
+     Args:
+@@ -45,7 +45,8 @@ class BaseAuthCredentialExchanger:
+         auth_credential: The authentication credential.
+ 
+     Returns:
+-        An updated AuthCredential object containing the fetched credential.
++        An updated AuthCredential object containing the fetched credential, or
++        None when the exchange cannot yet produce a request-ready credential.
+         For simple schemes like API key, it may return the original credential
+         if no exchange is needed.
+ 
+diff --git a/src/google/adk/tools/openapi_tool/common/common.py b/src/google/adk/tools/openapi_tool/common/common.py
+index 4b7703a7..db5e3cac 100644
+--- a/src/google/adk/tools/openapi_tool/common/common.py
++++ b/src/google/adk/tools/openapi_tool/common/common.py
+@@ -18,9 +18,8 @@ import keyword
+ from typing import Any
+ from typing import Dict
+ from typing import List
+-from typing import Optional
+-from typing import Union
+ 
++from fastapi.openapi.models import Reference
+ from fastapi.openapi.models import Response
+ from fastapi.openapi.models import Schema
+ from pydantic import BaseModel
+@@ -30,6 +29,28 @@ from pydantic import model_serializer
+ from ..._gemini_schema_util import _to_snake_case
+ 
+ 
++def _schema_from_openapi(value: object, *, context: str) -> Schema:
++  """Normalizes a schema-bearing OpenAPI field to a concrete Schema.
++
++  OpenAPI models permit unresolved references and boolean JSON schemas. ADK's
++  generated Python signature needs a concrete schema, so those cases are
++  handled once at this boundary instead of leaking unions through the parser.
++  """
++  if value is None or value is True:
++    return Schema()
++  if value is False:
++    raise ValueError(f'{context} uses an unsatisfiable false schema')
++  if isinstance(value, Schema):
++    return value
++  if isinstance(value, Reference):
++    raise ValueError(f'{context} contains unresolved reference {value.ref!r}')
++  if isinstance(value, str):
++    return Schema.model_validate_json(value)
++  if isinstance(value, dict):
++    return Schema.model_validate(value)
++  raise TypeError(f'{context} must be an OpenAPI schema, got {type(value)!r}')
++
++
+ def rename_python_keywords(s: str, prefix: str = 'param_') -> str:
+   """Renames Python keywords by adding a prefix.
+ 
+@@ -56,24 +77,33 @@ class ApiParameter(BaseModel):
+ 
+   original_name: str
+   param_location: str
+-  param_schema: Union[str, Schema]
+-  description: Optional[str] = ''
+-  py_name: Optional[str] = ''
+-  type_value: type[Any] = Field(default=None, init_var=False)
+-  type_hint: str = Field(default=None, init_var=False)
++  param_schema: str | Schema
++  # Kept optional: callers pass None, and model_post_init normalizes it to ''.
++  description: str | None = ''
++  py_name: str | None = ''
++  # Both are derived in model_post_init; the None defaults are never observed.
++  type_value: object = Field(default=None, init_var=False)
++  type_hint: str | None = Field(default=None, init_var=False)
+   required: bool = False
+ 
+-  def model_post_init(self, _: Any):
++  def model_post_init(self, _: Any) -> None:
+     if not self.py_name:
+       inferred_name = rename_python_keywords(_to_snake_case(self.original_name))
+       self.py_name = inferred_name or self._default_py_name()
+     if isinstance(self.param_schema, str):
+       self.param_schema = Schema.model_validate_json(self.param_schema)
+ 
+-    self.description = self.description or self.param_schema.description or ''
+-    self.type_value = TypeHintHelper.get_type_value(self.param_schema)
+-    self.type_hint = TypeHintHelper.get_type_hint(self.param_schema)
+-    return self
++    schema = self.param_schema
++    self.description = self.description or schema.description or ''
++    self.type_value = TypeHintHelper.get_type_value(schema)
++    self.type_hint = TypeHintHelper.get_type_hint(schema)
++
++  @property
++  def _openapi_schema(self) -> Schema:
++    """Returns the normalized schema established during model validation."""
++    if not isinstance(self.param_schema, Schema):
++      raise RuntimeError('ApiParameter schema was not normalized')
++    return self.param_schema
+ 
+   def _default_py_name(self) -> str:
+     location_defaults = {
+@@ -86,7 +116,7 @@ class ApiParameter(BaseModel):
+     return location_defaults.get(self.param_location or '', 'value')
+ 
+   @model_serializer
+-  def _serialize(self):
++  def _serialize(self) -> dict[str, object]:
+     return {
+         'original_name': self.original_name,
+         'param_location': self.param_location,
+@@ -95,18 +125,18 @@ class ApiParameter(BaseModel):
+         'py_name': self.py_name,
+     }
+ 
+-  def __str__(self):
++  def __str__(self) -> str:
+     return f'{self.py_name}: {self.type_hint}'
+ 
+-  def to_arg_string(self):
++  def to_arg_string(self) -> str:
+     """Converts the parameter to an argument string for function call."""
+     return f'{self.py_name}={self.py_name}'
+ 
+-  def to_dict_property(self):
++  def to_dict_property(self) -> str:
+     """Converts the parameter to a key:value string for dict property."""
+     return f'"{self.py_name}": {self.py_name}'
+ 
+-  def to_pydoc_string(self):
++  def to_pydoc_string(self) -> str:
+     """Converts the parameter to a PyDoc parameter docstr."""
+     return PydocHelper.generate_param_doc(self)
+ 
+@@ -115,9 +145,23 @@ class TypeHintHelper:
+   """Helper class for generating type hints."""
+ 
+   @staticmethod
+-  def get_type_value(schema: Schema) -> Any:
++  def _get_schema_type(schema: Schema | bool | None) -> str | None:
++    if schema is None or isinstance(schema, bool):
++      return None
++    schema_type = schema.type
++    if isinstance(schema_type, list):
++      non_null_types = [value for value in schema_type if value != 'null']
++      return non_null_types[0] if len(non_null_types) == 1 else None
++    return schema_type
++
++  # `object` is the true return type, but this one is public: narrowing it
++  # would break callers that feed the result straight into an annotation.
++  @staticmethod
++  def get_type_value(schema: Schema | bool) -> Any:
+     """Generates the Python type value for a given parameter."""
+-    param_type = schema.type if schema.type else Any
++    if isinstance(schema, bool):
++      return Any
++    param_type = TypeHintHelper._get_schema_type(schema)
+ 
+     if param_type == 'integer':
+       return int
+@@ -128,31 +172,27 @@ class TypeHintHelper:
+     elif param_type == 'string':
+       return str
+     elif param_type == 'array':
+-      items_type = Any
+-      if schema.items and schema.items.type:
+-        items_type = schema.items.type
+-
+-      if items_type == 'object':
+-        return List[Dict[str, Any]]
+-      else:
+-        type_map = {
+-            'integer': int,
+-            'number': float,
+-            'boolean': bool,
+-            'string': str,
+-            'object': Dict[str, Any],
+-            'array': List[Any],
+-        }
+-        return List[type_map.get(items_type, 'Any')]
++      items_type = TypeHintHelper._get_schema_type(schema.items)
++      array_type_map: dict[str, object] = {
++          'integer': List[int],
++          'number': List[float],
++          'boolean': List[bool],
++          'string': List[str],
++          'object': List[Dict[str, Any]],
++          'array': List[List[Any]],
++      }
++      return array_type_map.get(items_type or '', List[Any])
+     elif param_type == 'object':
+       return Dict[str, Any]
+     else:
+       return Any
+ 
+   @staticmethod
+-  def get_type_hint(schema: Schema) -> str:
++  def get_type_hint(schema: Schema | bool) -> str:
+     """Generates the Python type in string for a given parameter."""
+-    param_type = schema.type if schema.type else 'Any'
++    if isinstance(schema, bool):
++      return 'Any'
++    param_type = TypeHintHelper._get_schema_type(schema)
+ 
+     if param_type == 'integer':
+       return 'int'
+@@ -163,9 +203,7 @@ class TypeHintHelper:
+     elif param_type == 'string':
+       return 'str'
+     elif param_type == 'array':
+-      items_type = 'Any'
+-      if schema.items and schema.items.type:
+-        items_type = schema.items.type
++      items_type = TypeHintHelper._get_schema_type(schema.items)
+ 
+       if items_type == 'object':
+         return 'List[Dict[str, Any]]'
+@@ -176,7 +214,7 @@ class TypeHintHelper:
+             'boolean': 'bool',
+             'string': 'str',
+         }
+-        return f"List[{type_map.get(items_type, 'Any')}]"
++        return f"List[{type_map.get(items_type or '', 'Any')}]"
+     elif param_type == 'object':
+       return 'Dict[str, Any]'
+     else:
+@@ -201,17 +239,24 @@ class PydocHelper:
+     description = param.description.strip() if param.description else ''
+     param_doc = f'{param.py_name} ({param.type_hint}): {description}'
+ 
+-    if param.param_schema.type == 'object':
+-      properties = param.param_schema.properties
++    schema = param._openapi_schema
++    if schema.type == 'object':
++      properties = schema.properties
+       if properties:
+         param_doc += ' Object properties:\n'
+         for prop_name, prop_details in properties.items():
+-          prop_desc = prop_details.description or ''
++          prop_desc = (
++              prop_details.description
++              if isinstance(prop_details, Schema) and prop_details.description
++              else ''
++          )
+           prop_type = TypeHintHelper.get_type_hint(prop_details)
+           param_doc += f'       {prop_name} ({prop_type}): {prop_desc}\n'
+ 
+     return param_doc
+ 
++  # The public annotation stays `Dict[str, Response]`; the body still guards
++  # the looser values OpenAPI actually permits here.
+   @staticmethod
+   def generate_return_doc(responses: Dict[str, Response]) -> str:
+     """Generates a return value documentation string.
+@@ -229,16 +274,20 @@ class PydocHelper:
+     # Returns the 2xx response with the smallest status code number and with
+     # content defined. Non-numeric OpenAPI response keys (e.g. 'default' or
+     # range codes like '2XX') are valid and sorted after numeric status codes.
+-    sorted_responses = sorted(
+-        responses.items(),
+-        key=lambda item: int(item[0]) if item[0].isdigit() else float('inf'),
+-    )
+-    qualified_response = next(
+-        filter(
+-            lambda r: r[0].startswith('2') and r[1].content,
+-            sorted_responses,
++    qualified_responses = [
++        (status, response)
++        for status, response in responses.items()
++        if status.startswith('2')
++        and isinstance(response, Response)
++        and response.content
++    ]
++    qualified_response = min(
++        qualified_responses,
++        key=lambda item: (
++            0 if item[0].isdigit() else 1,
++            int(item[0]) if item[0].isdigit() else item[0],
+         ),
+-        None,
++        default=None,
+     )
+     if not qualified_response:
+       return ''
+@@ -255,7 +304,9 @@ class PydocHelper:
+     if schema_details is None:
+       return return_doc
+ 
+-    schema = schema_details.schema_ or Schema()
++    schema = _schema_from_openapi(
++        schema_details.schema_, context='response body'
++    )
+ 
+     # Use a dummy Parameter object for return type hinting.
+     dummy_param = ApiParameter(
+@@ -269,7 +320,11 @@ class PydocHelper:
+       if properties:
+         return_doc += ' Object properties:\n'
+         for prop_name, prop_details in properties.items():
+-          prop_desc = prop_details.description or ''
++          prop_desc = (
++              prop_details.description
++              if isinstance(prop_details, Schema) and prop_details.description
++              else ''
++          )
+           prop_type = TypeHintHelper.get_type_hint(prop_details)
+           return_doc += f'        {prop_name} ({prop_type}): {prop_desc}\n'
+ 
+diff --git a/src/google/adk/tools/openapi_tool/openapi_spec_parser/openapi_toolset.py b/src/google/adk/tools/openapi_tool/openapi_spec_parser/openapi_toolset.py
+index 048e780f..1446c51b 100644
+--- a/src/google/adk/tools/openapi_tool/openapi_spec_parser/openapi_toolset.py
++++ b/src/google/adk/tools/openapi_tool/openapi_spec_parser/openapi_toolset.py
+@@ -81,7 +81,7 @@ class OpenAPIToolset(BaseToolset):
+       ] = None,
+       httpx_client_factory: Optional[HttpxClientFactory] = None,
+       preserve_property_names: bool = False,
+-  ):
++  ) -> None:
+     """Initializes the OpenAPIToolset.
+ 
+     Usage::
+@@ -166,7 +166,8 @@ class OpenAPIToolset(BaseToolset):
+         else None
+     )
+     if not spec_dict:
+-      spec_dict = self._load_spec(spec_str, spec_str_type)
++      # One of spec_dict or spec_str has to be provided by the caller.
++      spec_dict = self._load_spec(cast(str, spec_str), spec_str_type)
+     self._ssl_verify = ssl_verify
+     self._httpx_client_factory = httpx_client_factory
+     self._tools: Final[List[RestApiTool]] = list(self._parse(spec_dict))
+@@ -176,7 +177,9 @@ class OpenAPIToolset(BaseToolset):
+       self._configure_credential_key_all(credential_key)
+ 
+   def _configure_auth_all(
+-      self, auth_scheme: AuthScheme, auth_credential: AuthCredential
++      self,
++      auth_scheme: Optional[AuthScheme],
++      auth_credential: Optional[AuthCredential],
+   ) -> None:
+     """Configure auth scheme and credential for all tools."""
+ 
+@@ -212,7 +215,9 @@ class OpenAPIToolset(BaseToolset):
+       tool.configure_ssl_verify(ssl_verify)
+ 
+   @override
+-  async def get_tools(
++  # list is invariant, so the narrower element type is not a compatible
++  # override; widening it to BaseTool would change this public signature.
++  async def get_tools(  # type: ignore[override]
+       self, readonly_context: Optional[ReadonlyContext] = None
+   ) -> List[RestApiTool]:
+     """Get all tools in the toolset."""
+@@ -232,12 +237,17 @@ class OpenAPIToolset(BaseToolset):
+   ) -> Dict[str, Any]:
+     """Loads the OpenAPI spec string into a dictionary."""
+     if spec_type == "json":
+-      return cast(Dict[str, Any], json.loads(spec_str))
++      loaded_spec: object = json.loads(spec_str)
+     elif spec_type == "yaml":
+-      return cast(Dict[str, Any], yaml.safe_load(spec_str))
++      loaded_spec = yaml.safe_load(spec_str)
+     else:
+       raise ValueError(f"Unsupported spec type: {spec_type}")
+ 
++    if not isinstance(loaded_spec, dict):
++      raise ValueError("The OpenAPI specification must be an object")
++
++    return cast(Dict[str, Any], loaded_spec)
++
+   def _parse(self, openapi_spec_dict: Dict[str, Any]) -> List[RestApiTool]:
+     """Parse OpenAPI spec into a list of RestApiTool."""
+     parser = OpenApiSpecParser(
+@@ -245,7 +255,7 @@ class OpenAPIToolset(BaseToolset):
+     )
+     operations = parser.parse(openapi_spec_dict)
+ 
+-    tools = []
++    tools: List[RestApiTool] = []
+     for o in operations:
+       tool = RestApiTool.from_parsed_operation(
+           o,
+diff --git a/src/google/adk/tools/openapi_tool/openapi_spec_parser/operation_parser.py b/src/google/adk/tools/openapi_tool/openapi_spec_parser/operation_parser.py
+index 76dda702..abadc37c 100644
+--- a/src/google/adk/tools/openapi_tool/openapi_spec_parser/operation_parser.py
++++ b/src/google/adk/tools/openapi_tool/openapi_spec_parser/operation_parser.py
+@@ -17,17 +17,20 @@ from __future__ import annotations
+ import inspect
+ from textwrap import dedent
+ from typing import Any
++from typing import cast
+ from typing import Dict
+ from typing import List
+-from typing import Optional
+-from typing import Union
+ 
+ from fastapi.encoders import jsonable_encoder
+ from fastapi.openapi.models import Operation
+ from fastapi.openapi.models import Parameter
++from fastapi.openapi.models import Reference
++from fastapi.openapi.models import RequestBody
++from fastapi.openapi.models import Response
+ from fastapi.openapi.models import Schema
+ 
+ from ..._gemini_schema_util import _to_snake_case
++from ..common.common import _schema_from_openapi
+ from ..common.common import ApiParameter
+ from ..common.common import PydocHelper
+ from ..common.common import rename_python_keywords
+@@ -44,11 +47,11 @@ class OperationParser:
+ 
+   def __init__(
+       self,
+-      operation: Union[Operation, Dict[str, Any], str],
++      operation: Operation | Dict[str, Any] | str,
+       should_parse: bool = True,
+       *,
+       preserve_property_names: bool = False,
+-  ):
++  ) -> None:
+     """Initializes the OperationParser with an OpenApiOperation.
+ 
+     Args:
+@@ -68,7 +71,7 @@ class OperationParser:
+ 
+     self._preserve_property_names = preserve_property_names
+     self._params: List[ApiParameter] = []
+-    self._return_value: Optional[ApiParameter] = None
++    self._return_value: ApiParameter | None = None
+     if should_parse:
+       self._process_operation_parameters()
+       self._process_request_body()
+@@ -78,9 +81,9 @@ class OperationParser:
+   @classmethod
+   def load(
+       cls,
+-      operation: Union[Operation, Dict[str, Any]],
++      operation: Operation | Dict[str, Any],
+       params: List[ApiParameter],
+-      return_value: Optional[ApiParameter] = None,
++      return_value: ApiParameter | None = None,
+       *,
+       preserve_property_names: bool = False,
+   ) -> 'OperationParser':
+@@ -99,63 +102,86 @@ class OperationParser:
+       return rename_python_keywords(original_name)
+     return ''
+ 
+-  def _process_operation_parameters(self):
++  def _process_operation_parameters(self) -> None:
+     """Processes parameters from the OpenAPI operation."""
+     parameters = self._operation.parameters or []
+     for param in parameters:
+-      if isinstance(param, Parameter):
+-        original_name = param.name
+-        description = param.description or ''
+-        location = param.in_ or ''
+-        schema = param.schema_ or {}  # Use schema_ instead of .schema
+-        schema.description = (
+-            description if not schema.description else schema.description
+-        )
+-        # param.required can be None
+-        required = param.required if param.required is not None else False
+-
+-        self._params.append(
+-            ApiParameter(
+-                original_name=original_name,
+-                param_location=location,
+-                param_schema=schema,
+-                description=description,
+-                required=required,
+-                py_name=self._get_py_name(original_name),
+-            )
+-        )
++      # Anything that is not a resolved Parameter (an unresolved $ref, say) is
++      # skipped, not rejected: one dangling pointer must not take down every
++      # tool in the toolset.
++      if not isinstance(param, Parameter):
++        continue
++
++      original_name = param.name
++      description = param.description or ''
++      location = param.in_ or ''
++      schema = _schema_from_openapi(
++          param.schema_, context=f'operation parameter {original_name!r}'
++      )
++      if not schema.description:
++        schema.description = description
++      # param.required can be None
++      required = param.required if param.required is not None else False
++
++      self._params.append(
++          ApiParameter(
++              original_name=original_name,
++              param_location=location,
++              param_schema=schema,
++              description=description,
++              required=required,
++              py_name=self._get_py_name(original_name),
++          )
++      )
+ 
+-  def _process_request_body(self):
+-    """Processes the request body from the OpenAPI operation."""
++  def _get_request_body(self) -> RequestBody | None:
+     request_body = self._operation.requestBody
+-    if not request_body:
++    if isinstance(request_body, Reference):
++      raise ValueError(
++          f'Request body contains unresolved reference {request_body.ref!r}'
++      )
++    if request_body is not None and not isinstance(request_body, RequestBody):
++      raise TypeError(f'Unsupported request body {type(request_body)!r}')
++    return request_body
++
++  def _process_request_body(self) -> None:
++    """Processes the request body from the OpenAPI operation."""
++    request_body = self._get_request_body()
++    if request_body is None:
+       return
+ 
+-    content = request_body.content or {}
++    content = request_body.content
+     if not content:
+       return
+ 
+     # If request body is an object, expand the properties as parameters
+-    for _, media_type_object in content.items():
+-      schema = media_type_object.schema_ or {}
++    for media_type, media_type_object in content.items():
++      schema = _schema_from_openapi(
++          media_type_object.schema_,
++          context=f'request body media type {media_type!r}',
++      )
+       description = request_body.description or ''
+ 
+-      if schema and schema.type == 'object':
++      if schema.type == 'object':
+         properties = schema.properties or {}
+         required_properties = set(schema.required or [])
+         for prop_name, prop_details in properties.items():
++          property_schema = _schema_from_openapi(
++              prop_details,
++              context=f'request body property {prop_name!r}',
++          )
+           self._params.append(
+               ApiParameter(
+                   original_name=prop_name,
+                   param_location='body',
+-                  param_schema=prop_details,
+-                  description=prop_details.description,
++                  param_schema=property_schema,
++                  description=property_schema.description or '',
+                   required=prop_name in required_properties,
+                   py_name=self._get_py_name(prop_name),
+               )
+           )
+ 
+-      elif schema and schema.type == 'array':
++      elif schema.type == 'array':
+         self._params.append(
+             ApiParameter(
+                 original_name='array',
+@@ -168,9 +194,9 @@ class OperationParser:
+         # Prefer explicit body name to avoid empty keys when schema lacks type
+         # information (e.g., oneOf/anyOf/allOf) while retaining legacy behavior
+         # for simple scalar types.
+-        if schema and (schema.oneOf or schema.anyOf or schema.allOf):
++        if schema.oneOf or schema.anyOf or schema.allOf:
+           param_name = 'body'
+-        elif not schema or not schema.type:
++        elif not schema.type:
+           param_name = 'body'
+         else:
+           param_name = ''
+@@ -185,19 +211,20 @@ class OperationParser:
+         )
+       break  # Process first mime type only
+ 
+-  def _dedupe_param_names(self):
++  def _dedupe_param_names(self) -> None:
+     """Deduplicates parameter names to avoid conflicts."""
+-    params_cnt = {}
++    params_cnt: dict[str, int] = {}
+     for param in self._params:
+-      name = param.py_name
++      # model_post_init guarantees py_name is set.
++      name = cast(str, param.py_name)
+       if name not in params_cnt:
+         params_cnt[name] = 0
+       else:
+         params_cnt[name] += 1
+         param.py_name = f'{name}_{params_cnt[name] -1}'
+ 
+-  def _process_return_value(self) -> Parameter:
+-    """Returns a Parameter object representing the return type."""
++  def _process_return_value(self) -> None:
++    """Processes the first successful response into a return type."""
+     responses = self._operation.responses or {}
+     # Default to empty schema if no 2xx response or if schema is missing
+     return_schema = Schema()
+@@ -208,11 +235,21 @@ class OperationParser:
+     )
+     min_20x_status_code = min(valid_codes) if valid_codes else None
+ 
+-    if min_20x_status_code and responses[min_20x_status_code].content:
+-      content = responses[min_20x_status_code].content
+-      for mime_type in content:
+-        if content[mime_type].schema_:
+-          return_schema = content[mime_type].schema_
++    if min_20x_status_code:
++      response = responses[min_20x_status_code]
++      if isinstance(response, Reference):
++        raise ValueError(
++            f'Response contains unresolved reference {response.ref!r}'
++        )
++      if not isinstance(response, Response):
++        raise TypeError(f'Unsupported response {type(response)!r}')
++      content = response.content or {}
++      for mime_type, media_type_object in content.items():
++        if media_type_object.schema_ is not None:
++          return_schema = _schema_from_openapi(
++              media_type_object.schema_,
++              context=f'response media type {mime_type!r}',
++          )
+           break
+ 
+     self._return_value = ApiParameter(
+@@ -230,11 +267,12 @@ class OperationParser:
+ 
+   def get_return_type_hint(self) -> str:
+     """Returns the return type hint string (like 'str', 'int', etc.)."""
+-    return self._return_value.type_hint
++    return cast(str, self._require_return_value().type_hint)
+ 
++  # Public API, so the return stays `Any` rather than the true `object`.
+   def get_return_type_value(self) -> Any:
+     """Returns the return type value (like str, int, List[str], etc.)."""
+-    return self._return_value.type_value
++    return self._require_return_value().type_value
+ 
+   def get_parameters(self) -> List[ApiParameter]:
+     """Returns the list of Parameter objects."""
+@@ -242,13 +280,17 @@ class OperationParser:
+ 
+   def get_return_value(self) -> ApiParameter:
+     """Returns the list of Parameter objects."""
++    return self._require_return_value()
++
++  def _require_return_value(self) -> ApiParameter:
++    if self._return_value is None:
++      raise RuntimeError('Operation return value has not been parsed')
+     return self._return_value
+ 
+   def get_auth_scheme_name(self) -> str:
+     """Returns the name of the auth scheme for this operation from the spec."""
+     if self._operation.security:
+-      scheme_name = list(self._operation.security[0].keys())[0]
+-      return scheme_name
++      return next(iter(self._operation.security[0]), '')
+     return ''
+ 
+   def get_pydoc_string(self) -> str:
+@@ -275,8 +317,10 @@ class OperationParser:
+ 
+   def get_json_schema(self) -> Dict[str, Any]:
+     """Returns the JSON schema for the function arguments."""
+-    properties = {
+-        p.py_name: jsonable_encoder(p.param_schema, exclude_none=True)
++    properties: dict[str, Any] = {
++        cast(str, p.py_name): jsonable_encoder(
++            p._openapi_schema, exclude_none=True
++        )
+         for p in self._params
+     }
+     return {
+@@ -290,7 +334,7 @@ class OperationParser:
+     """Returns a list of inspect.Parameter objects for the function."""
+     return [
+         inspect.Parameter(
+-            param.py_name,
++            cast(str, param.py_name),
+             inspect.Parameter.POSITIONAL_OR_KEYWORD,
+             annotation=param.type_value,
+         )
+@@ -299,6 +343,8 @@ class OperationParser:
+ 
+   def get_annotations(self) -> Dict[str, Any]:
+     """Returns a dictionary of parameter annotations for the function."""
+-    annotations = {p.py_name: p.type_value for p in self._params}
++    annotations: dict[str, Any] = {
++        cast(str, p.py_name): p.type_value for p in self._params
++    }
+     annotations['return'] = self.get_return_type_value()
+     return annotations
+diff --git a/tests/unittests/tools/openapi_tool/common/test_common.py b/tests/unittests/tools/openapi_tool/common/test_common.py
+index 3343437c..a5394de2 100644
+--- a/tests/unittests/tools/openapi_tool/common/test_common.py
++++ b/tests/unittests/tools/openapi_tool/common/test_common.py
+@@ -492,6 +492,20 @@ class TestPydocHelper:
+     responses = {'default': {'description': 'Only a default response'}}
+     assert PydocHelper.generate_return_doc(dict_to_responses(responses)) == ''
+ 
++  def test_generate_return_doc_ignores_default_response(self):
++    responses = {
++        'default': {'description': 'Fallback response'},
++        '200': {
++            'description': 'Successful response',
++            'content': {'application/json': {'schema': {'type': 'string'}}},
++        },
++    }
++
++    assert (
++        PydocHelper.generate_return_doc(dict_to_responses(responses))
++        == 'Returns (str): Successful response'
++    )
++
+ 
+ if __name__ == '__main__':
+   pytest.main([__file__])
+diff --git a/tests/unittests/tools/openapi_tool/openapi_spec_parser/test_operation_parser.py b/tests/unittests/tools/openapi_tool/openapi_spec_parser/test_operation_parser.py
+index e9045393..a9b9b130 100644
+--- a/tests/unittests/tools/openapi_tool/openapi_spec_parser/test_operation_parser.py
++++ b/tests/unittests/tools/openapi_tool/openapi_spec_parser/test_operation_parser.py
+@@ -15,6 +15,7 @@
+ from fastapi.openapi.models import MediaType
+ from fastapi.openapi.models import Operation
+ from fastapi.openapi.models import Parameter
++from fastapi.openapi.models import Reference
+ from fastapi.openapi.models import RequestBody
+ from fastapi.openapi.models import Response
+ from fastapi.openapi.models import Schema
+@@ -358,6 +359,13 @@ def test_get_return_type_value(sample_operation):
+   assert parser.get_return_type_value() == str
+ 
+ 
++def test_get_return_value_requires_parsing(sample_operation):
++  parser = OperationParser(sample_operation, should_parse=False)
++
++  with pytest.raises(RuntimeError, match='has not been parsed'):
++    parser.get_return_value()
++
++
+ def test_get_parameters(sample_operation):
+   """Test get_parameters method."""
+   parser = OperationParser(sample_operation)
+@@ -386,6 +394,13 @@ def test_get_auth_scheme_name_no_security():
+   assert parser.get_auth_scheme_name() == ''
+ 
+ 
++def test_get_auth_scheme_name_empty_requirement():
++  operation = Operation(responses={}, security=[{}])
++  parser = OperationParser(operation)
++
++  assert parser.get_auth_scheme_name() == ''
++
++
+ def test_get_pydoc_string(sample_operation):
+   """Test get_pydoc_string method."""
+   parser = OperationParser(sample_operation)

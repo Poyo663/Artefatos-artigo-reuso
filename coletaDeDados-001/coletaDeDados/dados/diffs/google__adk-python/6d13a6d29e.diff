@@ -1,0 +1,172 @@
+diff --git a/src/google/adk/flows/llm_flows/contents.py b/src/google/adk/flows/llm_flows/contents.py
+index 877be599..62728124 100644
+--- a/src/google/adk/flows/llm_flows/contents.py
++++ b/src/google/adk/flows/llm_flows/contents.py
+@@ -368,7 +368,7 @@ def _build_task_input_user_content(
+   When no matching FC is found (workflow-node task case — task agent
+   dispatched directly by a Workflow, not via FC delegation), falls
+   back to ``user_content`` (set on the InvocationContext by the
+-  wrapper to ``_node_input_to_content(node_input)``).
++  wrapper to ``to_user_content(node_input)``).
+ 
+   When ``is_single_turn`` is True, appends a second text part nudging
+   the LLM that no further user replies will arrive — single-turn
+diff --git a/src/google/adk/utils/content_utils.py b/src/google/adk/utils/content_utils.py
+index dcda0102..9f6e8d4a 100644
+--- a/src/google/adk/utils/content_utils.py
++++ b/src/google/adk/utils/content_utils.py
+@@ -14,7 +14,11 @@
+ 
+ from __future__ import annotations
+ 
++import json
++from typing import Any
++
+ from google.genai import types
++from pydantic import BaseModel
+ 
+ SKIP_THOUGHT_SIGNATURE_VALIDATOR: bytes = b'skip_thought_signature_validator'
+ """Placeholder ``Part.thought_signature`` that bypasses backend validation.
+@@ -51,3 +55,26 @@ def extract_text_from_content(content: types.Content | None) -> str:
+   if not content or not content.parts:
+     return ''
+   return ''.join(p.text for p in content.parts if p.text and not p.thought)
++
++
++def to_user_content(value: Any) -> types.Content:
++  """Coerces an arbitrary value into a user-role Content.
++
++  - types.Content -> re-wrapped with role='user' (parts list shared, not
++    deep-copied)
++  - str -> single text part
++  - BaseModel -> model_dump_json() text part
++  - dict/list -> json.dumps() text part
++  - anything else -> str() text part
++  """
++  if isinstance(value, types.Content):
++    return types.Content(role='user', parts=value.parts)
++  if isinstance(value, str):
++    text = value
++  elif isinstance(value, BaseModel):
++    text = value.model_dump_json()
++  elif isinstance(value, (dict, list)):
++    text = json.dumps(value)
++  else:
++    text = str(value)
++  return types.Content(role='user', parts=[types.Part(text=text)])
+diff --git a/src/google/adk/workflow/_llm_agent_wrapper.py b/src/google/adk/workflow/_llm_agent_wrapper.py
+index 20fe74ac..010a003c 100644
+--- a/src/google/adk/workflow/_llm_agent_wrapper.py
++++ b/src/google/adk/workflow/_llm_agent_wrapper.py
+@@ -18,18 +18,17 @@ from __future__ import annotations
+ 
+ from collections.abc import AsyncGenerator
+ from contextlib import aclosing
+-import json
+ from typing import Any
+ from typing import Optional
+ 
+ from google.genai import types
+-from pydantic import BaseModel
+ 
+ from ..agents.context import Context
+ from ..agents.llm.task._finish_task_tool import FINISH_TASK_SUCCESS_RESULT
+ from ..agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME as _FINISH_TASK_FC_NAME
+ from ..events.event import Event
+ from ..utils._schema_utils import validate_schema
++from ..utils.content_utils import to_user_content
+ 
+ 
+ def _extract_finish_task_fc(event: Event) -> Optional[types.FunctionCall]:
+@@ -185,21 +184,6 @@ def _synthesize_task_fr_event(fc: types.FunctionCall, output: Any) -> Event:
+   )
+ 
+ 
+-def _node_input_to_content(node_input: Any) -> types.Content:
+-  """Converts node_input to a user Content for the LLM agent."""
+-  if isinstance(node_input, types.Content):
+-    return types.Content(role='user', parts=node_input.parts)
+-  if isinstance(node_input, str):
+-    text = node_input
+-  elif isinstance(node_input, BaseModel):
+-    text = node_input.model_dump_json()
+-  elif isinstance(node_input, (dict, list)):
+-    text = json.dumps(node_input)
+-  else:
+-    text = str(node_input)
+-  return types.Content(role='user', parts=[types.Part(text=text)])
+-
+-
+ def prepare_llm_agent_context(agent: Any, ctx: Context) -> Context:
+   """Prepares the context for running LlmAgent as a node."""
+   if agent.mode != 'single_turn':
+@@ -240,7 +224,7 @@ def prepare_llm_agent_input(agent: Any, ctx: Context, node_input: Any) -> None:
+   """
+   if node_input is None or agent.mode != 'single_turn':
+     return
+-  agent_input = _node_input_to_content(node_input)
++  agent_input = to_user_content(node_input)
+   user_event = Event(author='user', message=agent_input)
+   if user_event.content is not None:
+     user_event.content.role = 'user'
+@@ -324,7 +308,7 @@ async def run_llm_agent_as_node(
+   # case).  For delegated tasks, the FC takes precedence and this
+   # override is unused.
+   if agent.mode == 'task' and node_input is not None:
+-    update['user_content'] = _node_input_to_content(node_input)
++    update['user_content'] = to_user_content(node_input)
+   ic = ic.model_copy(update=update)
+ 
+   from ..agents.live_request_queue import LiveRequestQueue
+diff --git a/tests/unittests/utils/test_content_utils.py b/tests/unittests/utils/test_content_utils.py
+index cf441a17..b4a97e3c 100644
+--- a/tests/unittests/utils/test_content_utils.py
++++ b/tests/unittests/utils/test_content_utils.py
+@@ -15,7 +15,9 @@
+ from __future__ import annotations
+ 
+ from google.adk.utils.content_utils import SKIP_THOUGHT_SIGNATURE_VALIDATOR
++from google.adk.utils.content_utils import to_user_content
+ from google.genai import types
++from pydantic import BaseModel
+ 
+ 
+ def test_skip_thought_signature_validator_wire_value():
+@@ -30,3 +32,37 @@ def test_skip_thought_signature_validator_assignable_to_part():
+       thought_signature=SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+   )
+   assert part.thought_signature == SKIP_THOUGHT_SIGNATURE_VALIDATOR
++
++
++def test_to_user_content_str_input_becomes_user_text():
++  content = to_user_content('hello')
++  assert content.role == 'user'
++  assert content.parts[0].text == 'hello'
++
++
++def test_to_user_content_input_is_normalized_to_user_role():
++  original = types.Content(role='model', parts=[types.Part(text='hi')])
++  content = to_user_content(original)
++  assert content.role == 'user'
++  assert content.parts[0].text == 'hi'
++
++
++def test_to_user_content_basemodel_input_is_json():
++  class _M(BaseModel):
++    a: int
++
++  content = to_user_content(_M(a=1))
++  assert content.role == 'user'
++  assert '"a":1' in content.parts[0].text.replace(' ', '')
++
++
++def test_to_user_content_dict_input_is_json():
++  content = to_user_content({'a': 1})
++  assert content.role == 'user'
++  assert content.parts[0].text.replace(' ', '') == '{"a":1}'
++
++
++def test_to_user_content_other_input_is_str():
++  content = to_user_content(42)
++  assert content.role == 'user'
++  assert content.parts[0].text == '42'

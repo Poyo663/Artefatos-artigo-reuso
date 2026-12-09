@@ -1,0 +1,808 @@
+diff --git a/src/google/adk/optimization/_gepa_utils.py b/src/google/adk/optimization/_gepa_utils.py
+new file mode 100644
+index 00000000..d78d3662
+--- /dev/null
++++ b/src/google/adk/optimization/_gepa_utils.py
+@@ -0,0 +1,69 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from __future__ import annotations
++
++from typing import Any
++from typing import cast
++from typing import TypeAlias
++
++from google.genai import types as genai_types
++
++from ..agents.llm_agent import Agent
++from ..models.base_llm import BaseLlm
++from ..models.llm_request import LlmRequest
++from ..utils.context_utils import Aclosing
++
++# This is GEPA's public LanguageModel input contract.
++GEPAPrompt: TypeAlias = str | list[dict[str, Any]]
++
++
++def require_static_instruction(agent: Agent) -> str:
++  """Returns the instruction that can seed an offline GEPA optimization."""
++  instruction = agent.instruction
++  if not isinstance(instruction, str):
++    raise ValueError(
++        "GEPA optimization requires initial_agent.instruction to be a static"
++        " string; request-scoped instruction providers cannot be resolved"
++        " without an invocation context."
++    )
++  return instruction
++
++
++async def generate_reflection_response(
++    *,
++    llm: BaseLlm,
++    model: str,
++    config: genai_types.GenerateContentConfig,
++    prompt: GEPAPrompt,
++) -> str:
++  """Runs one GEPA reflection request and returns all non-thought text."""
++  request = LlmRequest(
++      model=model,
++      config=config,
++      contents=[
++          genai_types.Content(
++              parts=[genai_types.Part(text=cast(str, prompt))], role="user"
++          )
++      ],
++  )
++  async with Aclosing(llm.generate_content_async(request)) as responses:
++    # only one yield expected so no need to loop
++    response = await responses.__anext__()
++    content = response.content
++    if not content or not content.parts:
++      return ""
++    return "".join(
++        part.text for part in content.parts if part.text and not part.thought
++    )
+diff --git a/src/google/adk/optimization/gepa_root_agent_optimizer.py b/src/google/adk/optimization/gepa_root_agent_optimizer.py
+index 01d93aae..e7c83879 100644
+--- a/src/google/adk/optimization/gepa_root_agent_optimizer.py
++++ b/src/google/adk/optimization/gepa_root_agent_optimizer.py
+@@ -18,26 +18,32 @@ import asyncio
+ import contextvars
+ import logging
+ from typing import Any
+-from typing import Callable
++from typing import TYPE_CHECKING
+ 
+ from google.genai import types as genai_types
+ from pydantic import BaseModel
+ from pydantic import Field
+ 
+ from ..agents.llm_agent import Agent
++from ..agents.llm_agent import ToolUnion
+ from ..evaluation.constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
+-from ..models.llm_request import LlmRequest
+-from ..models.llm_response import LlmResponse
+ from ..models.registry import LLMRegistry
+ from ..tools.skill_toolset import SkillToolset
+-from ..utils.context_utils import Aclosing
+ from ..utils.feature_decorator import experimental
++from ._gepa_utils import generate_reflection_response
++from ._gepa_utils import GEPAPrompt
++from ._gepa_utils import require_static_instruction
+ from .agent_optimizer import AgentOptimizer
+ from .data_types import AgentWithScores
+ from .data_types import OptimizerResult
+ from .data_types import UnstructuredSamplingResult
++from .sampler import _ExampleSet
+ from .sampler import Sampler
+ 
++if TYPE_CHECKING:
++  from gepa.core.result import GEPAResult
++  from gepa.proposer.reflective_mutation.base import LanguageModel
++
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+ _AGENT_PROMPT_KEY = "agent_prompt"
+@@ -167,10 +173,12 @@ def _create_agent_from_candidate(
+     initial_agent: Agent, candidate: dict[str, str]
+ ) -> Agent:
+   """Reconstructs the agent using the provided candidate."""
+-  prompt = candidate.get(_AGENT_PROMPT_KEY, initial_agent.instruction)
++  prompt = candidate.get(
++      _AGENT_PROMPT_KEY, require_static_instruction(initial_agent)
++  )
+   new_agent = initial_agent.clone(update={"instruction": prompt})
+ 
+-  new_tools = []
++  new_tools: list[ToolUnion] = []
+   for tool in initial_agent.tools:
+     if isinstance(tool, SkillToolset):
+       new_tools.append(_update_skill_toolset(tool, candidate))
+@@ -181,13 +189,15 @@ def _create_agent_from_candidate(
+   return new_agent
+ 
+ 
+-def _create_agent_gepa_adapter_class():
++def _create_agent_gepa_adapter_class() -> type[Any]:
+   """Creates the _AgentGEPAAdapter class dynamically to avoid top-level gepa imports."""
+   from gepa.core.adapter import EvaluationBatch
+   from gepa.core.adapter import GEPAAdapter
+   from gepa.strategies.instruction_proposal import InstructionProposalSignature
+ 
+-  class _AgentGEPAAdapter(GEPAAdapter[str, dict[str, Any], dict[str, Any]]):
++  class _AgentGEPAAdapter(  # type: ignore[misc]
++      GEPAAdapter[str, dict[str, Any], dict[str, Any]]
++  ):
+     """A GEPA adapter for ADK agents."""
+ 
+     def __init__(
+@@ -195,7 +205,7 @@ def _create_agent_gepa_adapter_class():
+         initial_agent: Agent,
+         sampler: Sampler[UnstructuredSamplingResult],
+         main_loop: asyncio.AbstractEventLoop,
+-        reflection_lm: Callable[[str], str],
++        reflection_lm: LanguageModel,
+     ):
+       self._initial_agent = initial_agent
+       self._sampler = sampler
+@@ -215,7 +225,7 @@ def _create_agent_gepa_adapter_class():
+       new_agent = _create_agent_from_candidate(self._initial_agent, candidate)
+ 
+       if set(batch) <= self._train_example_ids:
+-        example_set = "train"
++        example_set: _ExampleSet = "train"
+       elif set(batch) <= self._validation_example_ids:
+         example_set = "validation"
+       else:
+@@ -256,18 +266,26 @@ def _create_agent_gepa_adapter_class():
+         components_to_update: list[str],
+     ) -> dict[str, list[dict[str, Any]]]:
+       """Selects the relevant parts of the eval data for reflection."""
++      trajectories = eval_batch.trajectories
++      if trajectories is None:
++        raise ValueError(
++            "GEPA cannot build a reflective dataset without captured"
++            " trajectories."
++        )
+       trace_instances: list[tuple[float, dict[str, Any]]] = list(
+           zip(
+               eval_batch.scores,
+-              eval_batch.trajectories,
++              trajectories,
+               strict=True,
+           )
+       )
+ 
+-      result = {comp: [] for comp in components_to_update}
++      result: dict[str, list[dict[str, Any]]] = {
++          comp: [] for comp in components_to_update
++      }
+ 
+       for score, eval_data in trace_instances:
+-        entry = {"score": score, "eval_data": eval_data}
++        entry: dict[str, Any] = {"score": score, "eval_data": eval_data}
+ 
+         eval_data_str = str(eval_data)  # to check for skill name presence
+ 
+@@ -288,7 +306,7 @@ def _create_agent_gepa_adapter_class():
+         reflective_dataset: dict[str, list[dict[str, Any]]],
+         components_to_update: list[str],
+     ) -> dict[str, str]:
+-      new_texts = {}
++      new_texts: dict[str, str] = {}
+       for component in components_to_update:
+         if component == _AGENT_PROMPT_KEY:
+           prompt_template = _AGENT_PROMPT_UPDATOR_INST_TEMPLATE
+@@ -356,7 +374,7 @@ class GEPARootAgentOptimizer(
+     try:
+       import gepa  # lazy import as gepa is not in core ADK package
+ 
+-      _AgentGEPAAdapter = _create_agent_gepa_adapter_class()
++      adapter_class = _create_agent_gepa_adapter_class()
+     except ImportError as e:
+       raise ImportError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
+ 
+@@ -364,35 +382,19 @@ class GEPARootAgentOptimizer(
+ 
+     llm = self._llm_class(model=self._config.optimizer_model)
+ 
+-    def reflection_lm(prompt: str) -> str:
+-      llm_request = LlmRequest(
+-          model=self._config.optimizer_model,
+-          config=self._config.model_configuration,
+-          contents=[
+-              genai_types.Content(
+-                  parts=[genai_types.Part(text=prompt)],
+-                  role="user",
+-              )
+-          ],
++    def reflection_lm(prompt: GEPAPrompt) -> str:
++      future = asyncio.run_coroutine_threadsafe(
++          generate_reflection_response(
++              llm=llm,
++              model=self._config.optimizer_model,
++              config=self._config.model_configuration,
++              prompt=prompt,
++          ),
++          loop,
+       )
+-
+-      async def _generate() -> str:
+-        async with Aclosing(llm.generate_content_async(llm_request)) as agen:
+-          # only one yield expected so no need to loop
+-          llm_response: LlmResponse = await agen.__anext__()
+-          generated_content = llm_response.content
+-          if not generated_content or not generated_content.parts:
+-            return ""
+-          return "".join(
+-              part.text
+-              for part in generated_content.parts
+-              if part.text and not part.thought
+-          )
+-
+-      future = asyncio.run_coroutine_threadsafe(_generate(), loop)
+       return future.result()
+ 
+-    adapter = _AgentGEPAAdapter(
++    adapter = adapter_class(
+         initial_agent=initial_agent,
+         sampler=sampler,
+         main_loop=loop,
+@@ -409,8 +411,10 @@ class GEPARootAgentOptimizer(
+           " in both sets."
+       )
+ 
+-    def run_gepa():
+-      seed_candidate = {}
++    initial_instruction = require_static_instruction(initial_agent)
++
++    def run_gepa() -> GEPAResult[dict[str, Any], int]:
++      seed_candidate: dict[str, str] = {}
+       for tool in initial_agent.tools:
+         if isinstance(tool, SkillToolset):
+           for skill in tool.skills:
+@@ -419,7 +423,7 @@ class GEPARootAgentOptimizer(
+             ] = skill.instructions
+       # added last so skills will be optimized first when components are
+       # selected by for loops (due to dict ordering)
+-      seed_candidate[_AGENT_PROMPT_KEY] = initial_agent.instruction
++      seed_candidate[_AGENT_PROMPT_KEY] = initial_instruction
+ 
+       return gepa.optimize(
+           seed_candidate=seed_candidate,
+@@ -448,7 +452,9 @@ class GEPARootAgentOptimizer(
+             ),
+             overall_score=score,
+         )
+-        for candidate, score in zip(gepa_results.candidates, scores)
++        for candidate, score in zip(
++            gepa_results.candidates, scores, strict=True
++        )
+     ]
+ 
+     return GEPARootAgentOptimizerResult(
+diff --git a/src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py b/src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py
+index e9b82cdd..c077677c 100644
+--- a/src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py
++++ b/src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py
+@@ -18,7 +18,7 @@ import asyncio
+ import contextvars
+ import logging
+ from typing import Any
+-from typing import Optional
++from typing import TYPE_CHECKING
+ 
+ from google.genai import types as genai_types
+ from pydantic import BaseModel
+@@ -26,17 +26,21 @@ from pydantic import Field
+ 
+ from ..agents.llm_agent import Agent
+ from ..evaluation.constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
+-from ..models.llm_request import LlmRequest
+-from ..models.llm_response import LlmResponse
+ from ..models.registry import LLMRegistry
+-from ..utils.context_utils import Aclosing
+ from ..utils.feature_decorator import experimental
++from ._gepa_utils import generate_reflection_response
++from ._gepa_utils import GEPAPrompt
++from ._gepa_utils import require_static_instruction
+ from .agent_optimizer import AgentOptimizer
+ from .data_types import AgentWithScores
+ from .data_types import OptimizerResult
+ from .data_types import UnstructuredSamplingResult
++from .sampler import _ExampleSet
+ from .sampler import Sampler
+ 
++if TYPE_CHECKING:
++  from gepa.core.result import GEPAResult
++
+ _logger = logging.getLogger("google_adk." + __name__)
+ 
+ _AGENT_PROMPT_NAME = "agent_prompt"
+@@ -72,7 +76,7 @@ class GEPARootAgentPromptOptimizerConfig(BaseModel):
+       description="The number of examples to use for reflection.",
+   )
+ 
+-  run_dir: Optional[str] = Field(
++  run_dir: str | None = Field(
+       default=None,
+       description=(
+           "The directory to save the intermediate/final optimization results."
+@@ -83,18 +87,20 @@ class GEPARootAgentPromptOptimizerConfig(BaseModel):
+ class GEPARootAgentPromptOptimizerResult(OptimizerResult[AgentWithScores]):
+   """The final result of the GEPARootAgentPromptOptimizer."""
+ 
+-  gepa_result: Optional[dict[str, Any]] = Field(
++  gepa_result: dict[str, Any] | None = Field(
+       default=None,
+       description="The raw result dictionary from the GEPA optimizer.",
+   )
+ 
+ 
+-def _create_agent_gepa_adapter_class():
++def _create_agent_gepa_adapter_class() -> type[Any]:
+   """Creates the _AgentGEPAAdapter class dynamically to avoid top-level gepa imports."""
+   from gepa.core.adapter import EvaluationBatch
+   from gepa.core.adapter import GEPAAdapter
+ 
+-  class _AgentGEPAAdapter(GEPAAdapter[str, dict[str, Any], dict[str, Any]]):
++  class _AgentGEPAAdapter(  # type: ignore[misc]
++      GEPAAdapter[str, dict[str, Any], dict[str, Any]]
++  ):
+     """A GEPA adapter for ADK agents."""
+ 
+     def __init__(
+@@ -124,7 +130,7 @@ def _create_agent_gepa_adapter_class():
+       new_agent = self._initial_agent.clone(update={"instruction": prompt})
+ 
+       if set(batch) <= self._train_example_ids:
+-        example_set = "train"
++        example_set: _ExampleSet = "train"
+       elif set(batch) <= self._validation_example_ids:
+         example_set = "validation"
+       else:
+@@ -164,11 +170,17 @@ def _create_agent_gepa_adapter_class():
+         eval_batch: EvaluationBatch[dict[str, Any], dict[str, Any]],
+         components_to_update: list[str],
+     ) -> dict[str, list[dict[str, Any]]]:
++      trajectories = eval_batch.trajectories
++      if trajectories is None:
++        raise ValueError(
++            "GEPA cannot build a reflective dataset without captured"
++            " trajectories."
++        )
+       dataset: list[dict[str, Any]] = []
+       trace_instances: list[tuple[float, dict[str, Any]]] = list(
+           zip(
+               eval_batch.scores,
+-              eval_batch.trajectories,
++              trajectories,
+               strict=True,
+           )
+       )
+@@ -231,13 +243,13 @@ class GEPARootAgentPromptOptimizer(
+     try:
+       import gepa  # lazy import as gepa is not in core ADK package
+ 
+-      _AgentGEPAAdapter = _create_agent_gepa_adapter_class()
++      adapter_class = _create_agent_gepa_adapter_class()
+     except ImportError as e:
+       raise ImportError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
+ 
+     loop = asyncio.get_running_loop()
+ 
+-    adapter = _AgentGEPAAdapter(
++    adapter = adapter_class(
+         initial_agent=initial_agent,
+         sampler=sampler,
+         main_loop=loop,
+@@ -245,34 +257,16 @@ class GEPARootAgentPromptOptimizer(
+ 
+     llm = self._llm_class(model=self._config.optimizer_model)
+ 
+-    def reflection_lm(prompt: str) -> str:
+-      llm_request = LlmRequest(
+-          model=self._config.optimizer_model,
+-          config=self._config.model_configuration,
+-          contents=[
+-              genai_types.Content(
+-                  parts=[genai_types.Part(text=prompt)],
+-                  role="user",
+-              )
+-          ],
++    def reflection_lm(prompt: GEPAPrompt) -> str:
++      future = asyncio.run_coroutine_threadsafe(
++          generate_reflection_response(
++              llm=llm,
++              model=self._config.optimizer_model,
++              config=self._config.model_configuration,
++              prompt=prompt,
++          ),
++          loop,
+       )
+-
+-      async def _generate():
+-        response_text = ""
+-        async with Aclosing(llm.generate_content_async(llm_request)) as agen:
+-          async for llm_response in agen:
+-            llm_response: LlmResponse
+-            generated_content: genai_types.Content = llm_response.content
+-            if not generated_content.parts:
+-              continue
+-            response_text = "".join(
+-                part.text
+-                for part in generated_content.parts
+-                if part.text and not part.thought
+-            )
+-        return response_text
+-
+-      future = asyncio.run_coroutine_threadsafe(_generate(), loop)
+       return future.result()
+ 
+     train_ids = sampler.get_train_example_ids()
+@@ -285,9 +279,11 @@ class GEPARootAgentPromptOptimizer(
+           " in both sets."
+       )
+ 
+-    def run_gepa():
++    initial_instruction = require_static_instruction(initial_agent)
++
++    def run_gepa() -> GEPAResult[dict[str, Any], int]:
+       return gepa.optimize(
+-          seed_candidate={_AGENT_PROMPT_NAME: initial_agent.instruction},
++          seed_candidate={_AGENT_PROMPT_NAME: initial_instruction},
+           trainset=train_ids,
+           valset=val_ids,
+           adapter=adapter,
+@@ -316,7 +312,9 @@ class GEPARootAgentPromptOptimizer(
+             ),
+             overall_score=score,
+         )
+-        for optimized_prompt, score in zip(optimized_prompts, scores)
++        for optimized_prompt, score in zip(
++            optimized_prompts, scores, strict=True
++        )
+     ]
+ 
+     return GEPARootAgentPromptOptimizerResult(
+diff --git a/src/google/adk/optimization/local_eval_sampler.py b/src/google/adk/optimization/local_eval_sampler.py
+index a1cd7e00..817ce0ca 100644
+--- a/src/google/adk/optimization/local_eval_sampler.py
++++ b/src/google/adk/optimization/local_eval_sampler.py
+@@ -16,7 +16,6 @@ from __future__ import annotations
+ 
+ import logging
+ from typing import Any
+-from typing import Literal
+ from typing import Optional
+ 
+ from pydantic import BaseModel
+@@ -42,16 +41,16 @@ from ..evaluation.metric_evaluator_registry import register_custom_metrics_from_
+ from ..evaluation.simulation.user_simulator_provider import UserSimulatorProvider
+ from ..utils.context_utils import Aclosing
+ from .data_types import UnstructuredSamplingResult
++from .sampler import _ExampleSet
+ from .sampler import Sampler
+ 
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+ 
+-def _log_eval_summary(eval_results: list[EvalCaseResult]):
++def _log_eval_summary(eval_results: list[EvalCaseResult]) -> None:
+   """Logs a summary of eval results."""
+   num_pass, num_fail, num_other = 0, 0, 0
+   for eval_result in eval_results:
+-    eval_result: EvalCaseResult
+     if eval_result.final_eval_status == EvalStatus.PASSED:
+       num_pass += 1
+     elif eval_result.final_eval_status == EvalStatus.FAILED:
+@@ -84,15 +83,18 @@ def extract_single_invocation_info(
+ ) -> dict[str, Any]:
+   """Extracts useful information from a single invocation."""
+   user_prompt = ""
+-  for part in invocation.user_content.parts:
++  for part in invocation.user_content.parts or []:
+     if part.text and not part.thought:
+       user_prompt += part.text
+   agent_response = ""
+   if invocation.final_response:
+-    for part in invocation.final_response.parts:
++    for part in invocation.final_response.parts or []:
+       if part.text and not part.thought:
+         agent_response += part.text
+-  result = {"user_prompt": user_prompt, "agent_response": agent_response}
++  result: dict[str, Any] = {
++      "user_prompt": user_prompt,
++      "agent_response": agent_response,
++  }
+   if invocation.intermediate_data:
+     tool_call_data = extract_tool_call_data(invocation.intermediate_data)
+     result["tool_calls"] = tool_call_data
+@@ -177,18 +179,14 @@ class LocalEvalSampler(Sampler[UnstructuredSamplingResult]):
+     else:
+       self._validation_eval_case_ids = self._train_eval_case_ids
+ 
+-  def _get_selected_example_set_id(
+-      self, example_set: Literal[Sampler.TRAIN_SET, Sampler.VALIDATION_SET]
+-  ) -> str:
++  def _get_selected_example_set_id(self, example_set: _ExampleSet) -> str:
+     """Returns the ID of the selected example set."""
+     return {
+         Sampler.TRAIN_SET: self._train_eval_set,
+         Sampler.VALIDATION_SET: self._validation_eval_set,
+     }[example_set]
+ 
+-  def _get_all_example_ids(
+-      self, example_set: Literal[Sampler.TRAIN_SET, Sampler.VALIDATION_SET]
+-  ) -> list[str]:
++  def _get_all_example_ids(self, example_set: _ExampleSet) -> list[str]:
+     """Returns the IDs of all examples in the selected example set."""
+     return {
+         Sampler.TRAIN_SET: self._train_eval_case_ids,
+@@ -273,9 +271,9 @@ class LocalEvalSampler(Sampler[UnstructuredSamplingResult]):
+       eval_results: list[EvalCaseResult],
+   ) -> dict[str, dict[str, Any]]:
+     """Extracts evaluation data from the eval results."""
+-    eval_data = {}
++    eval_data: dict[str, dict[str, Any]] = {}
+     for eval_result in eval_results:
+-      eval_result_dict = {}
++      eval_result_dict: dict[str, Any] = {}
+       eval_case = self._eval_sets_manager.get_eval_case(
+           app_name=self._config.app_name,
+           eval_set_id=eval_set_id,
+@@ -286,18 +284,19 @@ class LocalEvalSampler(Sampler[UnstructuredSamplingResult]):
+             eval_case.conversation_scenario
+         )
+ 
+-      per_invocation_results = []
++      per_invocation_results: list[dict[str, Any]] = []
+       for (
+           per_invocation_result
+       ) in eval_result.eval_metric_result_per_invocation:
+-        eval_metric_results = []
++        eval_metric_results: list[dict[str, Any]] = []
+         for eval_metric_result in per_invocation_result.eval_metric_results:
++          score = eval_metric_result.score
+           eval_metric_results.append({
+               "metric_name": eval_metric_result.metric_name,
+-              "score": round(eval_metric_result.score, 2),  # accurate enough
++              "score": round(score, 2) if score is not None else None,
+               "eval_status": eval_metric_result.eval_status.name,
+           })
+-        per_invocation_result_dict = {
++        per_invocation_result_dict: dict[str, Any] = {
+             "actual_invocation": extract_single_invocation_info(
+                 per_invocation_result.actual_invocation
+             ),
+@@ -326,9 +325,7 @@ class LocalEvalSampler(Sampler[UnstructuredSamplingResult]):
+   async def sample_and_score(
+       self,
+       candidate: Agent,
+-      example_set: Literal[
+-          Sampler.TRAIN_SET, Sampler.VALIDATION_SET
+-      ] = Sampler.VALIDATION_SET,
++      example_set: _ExampleSet = Sampler.VALIDATION_SET,
+       batch: Optional[list[str]] = None,
+       capture_full_eval_data: bool = False,
+   ) -> UnstructuredSamplingResult:
+diff --git a/src/google/adk/optimization/sampler.py b/src/google/adk/optimization/sampler.py
+index fca3383b..0d4b9740 100644
+--- a/src/google/adk/optimization/sampler.py
++++ b/src/google/adk/optimization/sampler.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ from abc import ABC
+ from abc import abstractmethod
++from typing import ClassVar
+ from typing import Generic
+ from typing import Literal
+ from typing import Optional
+@@ -23,6 +24,8 @@ from typing import Optional
+ from ..agents.llm_agent import Agent
+ from .data_types import SamplingResultT
+ 
++_ExampleSet = Literal["train", "validation"]
++
+ 
+ class Sampler(ABC, Generic[SamplingResultT]):
+   """Base class for agent optimizers to sample and score candidate agents.
+@@ -32,8 +35,8 @@ class Sampler(ABC, Generic[SamplingResultT]):
+   to get evaluation results for the candidate agent on the batch of examples.
+   """
+ 
+-  TRAIN_SET = "train"
+-  VALIDATION_SET = "validation"
++  TRAIN_SET: ClassVar[Literal["train"]] = "train"
++  VALIDATION_SET: ClassVar[Literal["validation"]] = "validation"
+ 
+   @abstractmethod
+   def get_train_example_ids(self) -> list[str]:
+@@ -49,7 +52,7 @@ class Sampler(ABC, Generic[SamplingResultT]):
+   async def sample_and_score(
+       self,
+       candidate: Agent,
+-      example_set: Literal[TRAIN_SET, VALIDATION_SET] = VALIDATION_SET,
++      example_set: _ExampleSet = VALIDATION_SET,
+       batch: Optional[list[str]] = None,
+       capture_full_eval_data: bool = False,
+   ) -> SamplingResultT:
+diff --git a/tests/unittests/optimization/gepa_root_agent_optimizer_test.py b/tests/unittests/optimization/gepa_root_agent_optimizer_test.py
+index 70c1cdea..9f143e1f 100644
+--- a/tests/unittests/optimization/gepa_root_agent_optimizer_test.py
++++ b/tests/unittests/optimization/gepa_root_agent_optimizer_test.py
+@@ -17,6 +17,7 @@ from __future__ import annotations
+ import asyncio
+ from collections.abc import Callable
+ import sys
++import types
+ from typing import Any
+ 
+ from google.adk.agents.llm_agent import Agent
+@@ -119,6 +120,8 @@ def fixture_mock_gepa(mocker):
+ 
+   mock_gepa_adapter_module.EvaluationBatch = MockEvaluationBatchSpec
+   mock_gepa_adapter_module.GEPAAdapter = MockGEPAAdapterSpec
++  mock_gepa_api = types.ModuleType("gepa.api")
++  mock_gepa_api.optimize = mock_gepa_module.optimize
+ 
+   mock_gepa_module.core = mocker.create_autospec(MockCoreSpec)
+   mock_gepa_module.core.adapter = mock_gepa_adapter_module
+@@ -134,6 +137,7 @@ def fixture_mock_gepa(mocker):
+       sys.modules,
+       {
+           "gepa": mock_gepa_module,
++          "gepa.api": mock_gepa_api,
+           "gepa.core": mock_gepa_module.core,
+           "gepa.core.adapter": mock_gepa_adapter_module,
+           "gepa.strategies": mock_gepa_module.strategies,
+@@ -345,6 +349,13 @@ def test_adapter_make_reflective_dataset(mock_adapter):
+   }
+ 
+ 
++def test_adapter_rejects_missing_trajectories(mock_adapter):
++  eval_batch = MockEvaluationBatchSpec(outputs=[], scores=[], trajectories=None)
++
++  with pytest.raises(ValueError, match="without captured trajectories"):
++    mock_adapter.make_reflective_dataset({}, eval_batch, [])
++
++
+ def test_adapter_propose_new_texts(mock_gepa, mock_adapter):
+   mock_adapter._reflection_lm.return_value = "lm output"
+ 
+diff --git a/tests/unittests/optimization/gepa_root_agent_prompt_optimizer_test.py b/tests/unittests/optimization/gepa_root_agent_prompt_optimizer_test.py
+index c3db6e99..2ff25660 100644
+--- a/tests/unittests/optimization/gepa_root_agent_prompt_optimizer_test.py
++++ b/tests/unittests/optimization/gepa_root_agent_prompt_optimizer_test.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ import asyncio
+ import sys
++import types
+ 
+ from google.adk.agents.llm_agent import Agent
+ from google.adk.optimization.data_types import UnstructuredSamplingResult
+@@ -49,6 +50,8 @@ def fixture_mock_gepa(mocker):
+ 
+   mock_gepa_adapter.EvaluationBatch = MockEvaluationBatch
+   mock_gepa_adapter.GEPAAdapter = MockGEPAAdapter
++  mock_gepa_api = types.ModuleType("gepa.api")
++  mock_gepa_api.optimize = mock_gepa_module.optimize
+ 
+   mock_gepa_module.core = mocker.MagicMock()
+   mock_gepa_module.core.adapter = mock_gepa_adapter
+@@ -57,6 +60,7 @@ def fixture_mock_gepa(mocker):
+       sys.modules,
+       {
+           "gepa": mock_gepa_module,
++          "gepa.api": mock_gepa_api,
+           "gepa.core": mock_gepa_module.core,
+           "gepa.core.adapter": mock_gepa_adapter,
+       },
+@@ -191,6 +195,22 @@ def test_adapter_make_reflective_dataset(
+   }
+ 
+ 
++def test_adapter_rejects_missing_trajectories(
++    mocker, mock_gepa, mock_sampler, mock_agent
++):
++  del mock_gepa
++  adapter_class = _create_agent_gepa_adapter_class()
++  adapter = adapter_class(
++      mock_agent,
++      mock_sampler,
++      mocker.MagicMock(spec=asyncio.AbstractEventLoop),
++  )
++  eval_batch = MockEvaluationBatch(outputs=[], scores=[], trajectories=None)
++
++  with pytest.raises(ValueError, match="without captured trajectories"):
++    adapter.make_reflective_dataset({}, eval_batch, [])
++
++
+ @pytest.mark.asyncio
+ async def test_optimize(mocker, mock_gepa, mock_sampler, mock_agent):
+   config = GEPARootAgentPromptOptimizerConfig()
+diff --git a/tests/unittests/optimization/local_eval_sampler_test.py b/tests/unittests/optimization/local_eval_sampler_test.py
+index 21124862..546b632b 100644
+--- a/tests/unittests/optimization/local_eval_sampler_test.py
++++ b/tests/unittests/optimization/local_eval_sampler_test.py
+@@ -22,6 +22,7 @@ from google.adk.evaluation.base_eval_service import InferenceConfig
+ from google.adk.evaluation.base_eval_service import InferenceRequest
+ from google.adk.evaluation.base_eval_service import InferenceResult
+ from google.adk.evaluation.custom_metric_evaluator import _CustomMetricEvaluator
++from google.adk.evaluation.eval_case import ConversationScenario
+ from google.adk.evaluation.eval_case import Invocation
+ from google.adk.evaluation.eval_case import InvocationEvent
+ from google.adk.evaluation.eval_case import InvocationEvents
+@@ -328,7 +329,10 @@ async def test_extract_eval_data(mocker):
+   # Mock components
+   mock_eval_sets_manager = mocker.MagicMock(spec=EvalSetsManager)
+   mock_eval_case = mocker.MagicMock()
+-  mock_eval_case.conversation_scenario = "test_scenario"
++  mock_eval_case.conversation_scenario = ConversationScenario(
++      starting_prompt="Start here.",
++      conversation_plan="Complete the task.",
++  )
+   mock_eval_sets_manager.get_eval_case.return_value = mock_eval_case
+ 
+   # Mock per invocation result
+@@ -338,11 +342,18 @@ async def test_extract_eval_data(mocker):
+   mock_metric_result.metric_name = "test_metric"
+   mock_metric_result.score = 0.854  # should be rounded to 0.85
+   mock_metric_result.eval_status = EvalStatus.PASSED
++  mock_missing_score = mocker.MagicMock(spec=EvalMetricResult)
++  mock_missing_score.metric_name = "not_evaluated_metric"
++  mock_missing_score.score = None
++  mock_missing_score.eval_status = EvalStatus.NOT_EVALUATED
+ 
+   mock_per_inv_result = mocker.MagicMock(spec=EvalMetricResultPerInvocation)
+   mock_per_inv_result.actual_invocation = mock_actual_invocation
+   mock_per_inv_result.expected_invocation = mock_expected_invocation
+-  mock_per_inv_result.eval_metric_results = [mock_metric_result]
++  mock_per_inv_result.eval_metric_results = [
++      mock_metric_result,
++      mock_missing_score,
++  ]
+ 
+   mock_eval_result = mocker.MagicMock(spec=EvalCaseResult)
+   mock_eval_result.eval_id = "t1"
+@@ -368,13 +379,26 @@ async def test_extract_eval_data(mocker):
+ 
+   # Assertions
+   assert "t1" in eval_data
+-  assert eval_data["t1"]["conversation_scenario"] == "test_scenario"
++  # The scenario is passed through unserialized, as it was before.
++  assert (
++      eval_data["t1"]["conversation_scenario"]
++      is mock_eval_case.conversation_scenario
++  )
+   assert len(eval_data["t1"]["invocations"]) == 1
+   inv = eval_data["t1"]["invocations"][0]
+   assert inv["actual_invocation"] == {"info": "actual"}
+   assert inv["expected_invocation"] == {"info": "expected"}
+   assert inv["eval_metric_results"] == [
+-      {"metric_name": "test_metric", "score": 0.85, "eval_status": "PASSED"}
++      {
++          "metric_name": "test_metric",
++          "score": 0.85,
++          "eval_status": "PASSED",
++      },
++      {
++          "metric_name": "not_evaluated_metric",
++          "score": None,
++          "eval_status": "NOT_EVALUATED",
++      },
+   ]
+ 
+ 

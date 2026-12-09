@@ -1,0 +1,326 @@
+diff --git a/python_modules/dagster/dagster/_core/run_coordinator/base.py b/python_modules/dagster/dagster/_core/run_coordinator/base.py
+index 8ba511d72b..672a787f7e 100644
+--- a/python_modules/dagster/dagster/_core/run_coordinator/base.py
++++ b/python_modules/dagster/dagster/_core/run_coordinator/base.py
+@@ -40,14 +40,14 @@ def submit_run(self, context: SubmitRunContext) -> DagsterRun:
+         """
+ 
+     @abstractmethod
+-    def cancel_run(self, run_id):
++    def cancel_run(self, run_id: str) -> bool:
+         """Cancels a run. The run may be queued in the coordinator, or it may have been launched.
+ 
+         Returns False is the process was already canceled. Returns true if the cancellation was
+         successful.
+         """
+ 
+-    def dispose(self):
++    def dispose(self) -> None:
+         """Do any resource cleanup that should happen when the DagsterInstance is
+         cleaning itself up.
+         """
+diff --git a/python_modules/dagster/dagster/_core/run_coordinator/default_run_coordinator.py b/python_modules/dagster/dagster/_core/run_coordinator/default_run_coordinator.py
+index 0ebad0c2d6..37703dae96 100644
+--- a/python_modules/dagster/dagster/_core/run_coordinator/default_run_coordinator.py
++++ b/python_modules/dagster/dagster/_core/run_coordinator/default_run_coordinator.py
+@@ -49,5 +49,5 @@ def submit_run(self, context: SubmitRunContext) -> DagsterRun:
+             check.failed(f"Failed to reload run {pipeline_run.run_id}")
+         return run
+ 
+-    def cancel_run(self, run_id: str) -> None:
+-        return self._instance.run_launcher.terminate(run_id)  # type: ignore
++    def cancel_run(self, run_id: str) -> bool:
++        return self._instance.run_launcher.terminate(run_id)
+diff --git a/python_modules/dagster/dagster/_core/run_coordinator/queued_run_coordinator.py b/python_modules/dagster/dagster/_core/run_coordinator/queued_run_coordinator.py
+index f7ae96d78d..74e636514c 100644
+--- a/python_modules/dagster/dagster/_core/run_coordinator/queued_run_coordinator.py
++++ b/python_modules/dagster/dagster/_core/run_coordinator/queued_run_coordinator.py
+@@ -1,6 +1,8 @@
+ import logging
+ from typing import Any, Mapping, NamedTuple, Optional, Sequence
+ 
++from typing_extensions import Self
++
+ from dagster import (
+     DagsterEvent,
+     DagsterEventType,
+@@ -10,6 +12,7 @@
+ )
+ from dagster._builtins import Bool
+ from dagster._config import Array, Field, Noneable, ScalarUnion, Shape
++from dagster._config.config_schema import UserConfigSchema
+ from dagster._core.instance import T_DagsterInstance
+ from dagster._core.storage.pipeline_run import DagsterRun, DagsterRunStatus
+ from dagster._serdes import ConfigurableClass, ConfigurableClassData
+@@ -22,7 +25,7 @@ class RunQueueConfig(
+         "_RunQueueConfig",
+         [
+             ("max_concurrent_runs", int),
+-            ("tag_concurrency_limits", Optional[Sequence[Mapping[str, Any]]]),
++            ("tag_concurrency_limits", Sequence[Mapping[str, Any]]),
+             ("max_user_code_failure_retries", int),
+             ("user_code_failure_retry_delay", int),
+         ],
+@@ -30,10 +33,10 @@ class RunQueueConfig(
+ ):
+     def __new__(
+         cls,
+-        max_concurrent_runs,
+-        tag_concurrency_limits,
+-        max_user_code_failure_retries=0,
+-        user_code_failure_retry_delay=60,
++        max_concurrent_runs: int,
++        tag_concurrency_limits: Optional[Sequence[Mapping[str, Any]]],
++        max_user_code_failure_retries: int = 0,
++        user_code_failure_retry_delay: int = 60,
+     ):
+         return super(RunQueueConfig, cls).__new__(
+             cls,
+@@ -51,17 +54,19 @@ class QueuedRunCoordinator(RunCoordinator[T_DagsterInstance], ConfigurableClass)
+ 
+     def __init__(
+         self,
+-        max_concurrent_runs=None,
+-        tag_concurrency_limits=None,
+-        dequeue_interval_seconds=None,
+-        dequeue_use_threads=None,
+-        dequeue_num_workers=None,
+-        max_user_code_failure_retries=None,
+-        user_code_failure_retry_delay=None,
++        max_concurrent_runs: Optional[int] = None,
++        tag_concurrency_limits: Optional[Sequence[Mapping[str, Any]]] = None,
++        dequeue_interval_seconds: Optional[int] = None,
++        dequeue_use_threads: Optional[bool] = None,
++        dequeue_num_workers: Optional[int] = None,
++        max_user_code_failure_retries: Optional[int] = None,
++        user_code_failure_retry_delay: Optional[int] = None,
+         inst_data: Optional[ConfigurableClassData] = None,
+     ):
+-        self._inst_data = check.opt_inst_param(inst_data, "inst_data", ConfigurableClassData)
+-        self._max_concurrent_runs = check.opt_int_param(
++        self._inst_data: Optional[ConfigurableClassData] = check.opt_inst_param(
++            inst_data, "inst_data", ConfigurableClassData
++        )
++        self._max_concurrent_runs: int = check.opt_int_param(
+             max_concurrent_runs, "max_concurrent_runs", 10
+         )
+         check.invariant(
+@@ -71,31 +76,33 @@ def __init__(
+                 " are disallowed."
+             ),
+         )
+-        self._tag_concurrency_limits = check.opt_list_param(
++        self._tag_concurrency_limits: Sequence[Mapping[str, Any]] = check.opt_list_param(
+             tag_concurrency_limits,
+             "tag_concurrency_limits",
+         )
+-        self._dequeue_interval_seconds = check.opt_int_param(
++        self._dequeue_interval_seconds: int = check.opt_int_param(
+             dequeue_interval_seconds, "dequeue_interval_seconds", 5
+         )
+-        self._dequeue_use_threads = check.opt_bool_param(
++        self._dequeue_use_threads: bool = check.opt_bool_param(
+             dequeue_use_threads, "dequeue_use_threads", False
+         )
+-        self._dequeue_num_workers = check.opt_int_param(dequeue_num_workers, "dequeue_num_workers")
+-        self._max_user_code_failure_retries = check.opt_int_param(
++        self._dequeue_num_workers: Optional[int] = check.opt_int_param(
++            dequeue_num_workers, "dequeue_num_workers"
++        )
++        self._max_user_code_failure_retries: int = check.opt_int_param(
+             max_user_code_failure_retries, "max_user_code_failure_retries", 0
+         )
+-        self._user_code_failure_retry_delay = check.opt_int_param(
++        self._user_code_failure_retry_delay: int = check.opt_int_param(
+             user_code_failure_retry_delay, "user_code_failure_retry_delay", 60
+         )
+         self._logger = logging.getLogger("dagster.run_coordinator.queued_run_coordinator")
+         super().__init__()
+ 
+     @property
+-    def inst_data(self):
++    def inst_data(self) -> Optional[ConfigurableClassData]:
+         return self._inst_data
+ 
+-    def get_run_queue_config(self):
++    def get_run_queue_config(self) -> RunQueueConfig:
+         return RunQueueConfig(
+             max_concurrent_runs=self._max_concurrent_runs,
+             tag_concurrency_limits=self._tag_concurrency_limits,
+@@ -104,7 +111,7 @@ def get_run_queue_config(self):
+         )
+ 
+     @property
+-    def dequeue_interval_seconds(self):
++    def dequeue_interval_seconds(self) -> int:
+         return self._dequeue_interval_seconds
+ 
+     @property
+@@ -116,7 +123,7 @@ def dequeue_num_workers(self) -> Optional[int]:
+         return self._dequeue_num_workers
+ 
+     @classmethod
+-    def config_type(cls):
++    def config_type(cls) -> UserConfigSchema:
+         return {
+             "max_concurrent_runs": Field(
+                 config=IntSource,
+@@ -202,7 +209,9 @@ def config_type(cls):
+         }
+ 
+     @classmethod
+-    def from_config_value(cls, inst_data, config_value):
++    def from_config_value(
++        cls, inst_data: ConfigurableClassData, config_value: Mapping[str, Any]
++    ) -> Self:
+         return cls(
+             inst_data=inst_data,
+             max_concurrent_runs=config_value.get("max_concurrent_runs"),
+@@ -235,7 +244,7 @@ def submit_run(self, context: SubmitRunContext) -> DagsterRun:
+             check.failed(f"Failed to reload run {pipeline_run.run_id}")
+         return run
+ 
+-    def cancel_run(self, run_id):
++    def cancel_run(self, run_id: str) -> bool:
+         run = self._instance.get_run_by_id(run_id)
+         if not run:
+             return False
+diff --git a/python_modules/dagster/dagster/_daemon/run_coordinator/queued_run_coordinator_daemon.py b/python_modules/dagster/dagster/_daemon/run_coordinator/queued_run_coordinator_daemon.py
+index e6a849b14c..fb1601773a 100644
+--- a/python_modules/dagster/dagster/_daemon/run_coordinator/queued_run_coordinator_daemon.py
++++ b/python_modules/dagster/dagster/_daemon/run_coordinator/queued_run_coordinator_daemon.py
+@@ -3,7 +3,7 @@
+ import time
+ from concurrent.futures import ThreadPoolExecutor, as_completed
+ from contextlib import ExitStack
+-from typing import Dict, Iterable, List, Optional, Sequence
++from typing import Dict, Iterable, Iterator, List, Optional, Sequence
+ 
+ from dagster import (
+     DagsterEvent,
+@@ -37,9 +37,9 @@ class QueuedRunCoordinatorDaemon(IntervalDaemon):
+     store and launches them.
+     """
+ 
+-    def __init__(self, interval_seconds):
++    def __init__(self, interval_seconds) -> None:
+         self._exit_stack = ExitStack()
+-        self._executor = None
++        self._executor: Optional[ThreadPoolExecutor] = None
+         self._location_timeouts_lock = threading.Lock()
+         self._location_timeouts: Dict[str, float] = {}
+         super().__init__(interval_seconds)
+@@ -61,7 +61,7 @@ def __exit__(self, _exception_type, _exception_value, _traceback):
+         super().__exit__(_exception_type, _exception_value, _traceback)
+ 
+     @classmethod
+-    def daemon_type(cls):
++    def daemon_type(cls) -> str:
+         return "QUEUED_RUN_COORDINATOR"
+ 
+     def run_iteration(
+@@ -94,7 +94,7 @@ def _dequeue_runs_iter(
+         runs_to_dequeue: List[DagsterRun],
+         run_queue_config: RunQueueConfig,
+         fixed_iteration_time: Optional[float],
+-    ):
++    ) -> Iterator[None]:
+         if run_coordinator.dequeue_use_threads:
+             yield from self._dequeue_runs_iter_threaded(
+                 workspace_process_context,
+@@ -133,7 +133,7 @@ def _dequeue_runs_iter_threaded(
+         max_workers: Optional[int],
+         run_queue_config: RunQueueConfig,
+         fixed_iteration_time: Optional[float],
+-    ):
++    ) -> Iterator[None]:
+         num_dequeued_runs = 0
+ 
+         for future in as_completed(
+@@ -160,7 +160,7 @@ def _dequeue_runs_iter_loop(
+         runs_to_dequeue: List[DagsterRun],
+         run_queue_config: RunQueueConfig,
+         fixed_iteration_time: Optional[float],
+-    ):
++    ) -> Iterator[None]:
+         num_dequeued_runs = 0
+         workspace = workspace_process_context.create_request_context()
+         for run in runs_to_dequeue:
+@@ -255,7 +255,7 @@ def _get_runs_to_dequeue(
+ 
+         return batch
+ 
+-    def _get_queued_runs(self, instance):
++    def _get_queued_runs(self, instance: DagsterInstance) -> Sequence[DagsterRun]:
+         queued_runs_filter = RunsFilter(statuses=[DagsterRunStatus.QUEUED])
+ 
+         # Reversed for fifo ordering
+@@ -266,7 +266,7 @@ def _get_in_progress_runs(self, instance: DagsterInstance) -> Sequence[DagsterRu
+         return instance.get_runs(filters=RunsFilter(statuses=IN_PROGRESS_RUN_STATUSES))
+ 
+     def _priority_sort(self, runs: Iterable[DagsterRun]) -> Sequence[DagsterRun]:
+-        def get_priority(run):
++        def get_priority(run: DagsterRun) -> int:
+             priority_tag_value = run.tags.get(PRIORITY_TAG, "0")
+             try:
+                 return int(priority_tag_value)
+@@ -276,7 +276,7 @@ def get_priority(run):
+         # sorted is stable, so fifo is maintained
+         return sorted(runs, key=get_priority, reverse=True)
+ 
+-    def _is_location_pausing_dequeues(self, location_name, now):
++    def _is_location_pausing_dequeues(self, location_name: str, now: float) -> bool:
+         with self._location_timeouts_lock:
+             return (
+                 location_name in self._location_timeouts
+diff --git a/python_modules/dagster/dagster/_utils/tags.py b/python_modules/dagster/dagster/_utils/tags.py
+index 7e7f16bff2..e5d9d5e334 100644
+--- a/python_modules/dagster/dagster/_utils/tags.py
++++ b/python_modules/dagster/dagster/_utils/tags.py
+@@ -1,8 +1,12 @@
+ from collections import defaultdict
+-from typing import Dict, Tuple
++from typing import TYPE_CHECKING, Any, Dict, Mapping, Sequence, Tuple, Union
+ 
+ from dagster import _check as check
+ 
++if TYPE_CHECKING:
++    from dagster._core.execution.plan.step import ExecutionStep
++    from dagster._core.storage.pipeline_run import DagsterRun
++
+ 
+ class TagConcurrencyLimitsCounter:
+     """Helper object that keeps track of when the tag concurrency limits are met."""
+@@ -14,7 +18,11 @@ class TagConcurrencyLimitsCounter:
+     _key_value_counts: Dict[Tuple[str, str], int]
+     _unique_value_counts: Dict[Tuple[str, str], int]
+ 
+-    def __init__(self, tag_concurrency_limits, in_progress_tagged_items):
++    def __init__(
++        self,
++        tag_concurrency_limits: Sequence[Mapping[str, Any]],
++        in_progress_tagged_items: Sequence[Union["DagsterRun", "ExecutionStep"]],
++    ):
+         check.opt_list_param(tag_concurrency_limits, "tag_concurrency_limits", of_type=dict)
+         check.list_param(in_progress_tagged_items, "in_progress_tagged_items")
+ 
+@@ -42,7 +50,7 @@ def __init__(self, tag_concurrency_limits, in_progress_tagged_items):
+         for item in in_progress_tagged_items:
+             self.update_counters_with_launched_item(item)
+ 
+-    def is_blocked(self, item):
++    def is_blocked(self, item: Union["DagsterRun", "ExecutionStep"]) -> bool:
+         """True if there are in progress item which are blocking this item based on tag limits."""
+         for key, value in item.tags.items():
+             if key in self._key_limits and self._key_counts[key] >= self._key_limits[key]:
+@@ -63,7 +71,9 @@ def is_blocked(self, item):
+ 
+         return False
+ 
+-    def update_counters_with_launched_item(self, item):
++    def update_counters_with_launched_item(
++        self, item: Union["DagsterRun", "ExecutionStep"]
++    ) -> None:
+         """Add a new in progress item to the counters."""
+         for key, value in item.tags.items():
+             if key in self._key_limits:

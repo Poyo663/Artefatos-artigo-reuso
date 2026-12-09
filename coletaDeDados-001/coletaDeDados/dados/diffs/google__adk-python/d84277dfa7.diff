@@ -1,0 +1,624 @@
+diff --git a/src/google/adk/tools/_forwarding_artifact_service.py b/src/google/adk/tools/_forwarding_artifact_service.py
+index 53a1f8fa..2fc5c2a5 100644
+--- a/src/google/adk/tools/_forwarding_artifact_service.py
++++ b/src/google/adk/tools/_forwarding_artifact_service.py
+@@ -23,6 +23,7 @@ from typing_extensions import override
+ 
+ from ..artifacts.base_artifact_service import ArtifactVersion
+ from ..artifacts.base_artifact_service import BaseArtifactService
++from ..artifacts.base_artifact_service import ensure_part
+ 
+ if TYPE_CHECKING:
+   from .tool_context import ToolContext
+@@ -42,13 +43,13 @@ class ForwardingArtifactService(BaseArtifactService):
+       app_name: str,
+       user_id: str,
+       filename: str,
+-      artifact: types.Part,
++      artifact: types.Part | dict[str, Any],
+       session_id: Optional[str] = None,
+       custom_metadata: Optional[dict[str, Any]] = None,
+   ) -> int:
+     return await self.tool_context.save_artifact(
+         filename=filename,
+-        artifact=artifact,
++        artifact=ensure_part(artifact),
+         custom_metadata=custom_metadata,
+     )
+ 
+diff --git a/src/google/adk/tools/bash_tool.py b/src/google/adk/tools/bash_tool.py
+index a0bf3497..fdb1aa17 100644
+--- a/src/google/adk/tools/bash_tool.py
++++ b/src/google/adk/tools/bash_tool.py
+@@ -25,7 +25,10 @@ import pathlib
+ import shlex
+ import signal
+ from typing import Any
++from typing import Callable
++from typing import cast
+ from typing import Optional
++from typing import Protocol
+ 
+ from google.genai import types
+ 
+@@ -34,7 +37,26 @@ from .tool_context import ToolContext
+ 
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+-_resource = importlib.import_module("resource") if os.name == "posix" else None
++
++class _ResourceModule(Protocol):
++  RLIMIT_CORE: int
++  RLIMIT_AS: int
++  RLIMIT_FSIZE: int
++  RLIMIT_NPROC: int
++
++  def setrlimit(self, resource: int, limits: tuple[int, int]) -> None:
++    ...
++
++
++def _load_resource_module() -> Optional[_ResourceModule]:
++  try:
++    module = importlib.import_module("resource")
++  except ModuleNotFoundError:
++    return None
++  return cast(_ResourceModule, module)
++
++
++_resource = _load_resource_module()
+ 
+ 
+ @dataclasses.dataclass(frozen=True)
+@@ -102,6 +124,19 @@ def _set_resource_limits(policy: BashToolPolicy) -> None:
+     logger.warning("Failed to set resource limits: %s", e)
+ 
+ 
++def _kill_process_group(process: asyncio.subprocess.Process) -> None:
++  """Kills the subprocess group on POSIX and the process elsewhere."""
++  if process.pid is None:
++    return
++  killpg_candidate: object = getattr(os, "killpg", None)
++  sigkill: object = getattr(signal, "SIGKILL", None)
++  if callable(killpg_candidate) and isinstance(sigkill, int):
++    killpg = cast(Callable[[int, int], None], killpg_candidate)
++    killpg(process.pid, sigkill)
++  else:
++    process.kill()
++
++
+ class ExecuteBashTool(BaseTool):
+   """Tool to execute a validated bash command within a workspace directory."""
+ 
+@@ -153,7 +188,7 @@ class ExecuteBashTool(BaseTool):
+       self, *, args: dict[str, Any], tool_context: ToolContext
+   ) -> Any:
+     command = args.get("command")
+-    if not command:
++    if not isinstance(command, str) or not command:
+       return {"error": "Command is required."}
+ 
+     # Static validation.
+@@ -197,7 +232,7 @@ class ExecuteBashTool(BaseTool):
+       except asyncio.TimeoutError:
+         try:
+           if process.pid:
+-            os.killpg(process.pid, signal.SIGKILL)
++            _kill_process_group(process)
+         except ProcessLookupError:
+           pass
+         stdout, stderr = await process.communicate()
+@@ -221,7 +256,7 @@ class ExecuteBashTool(BaseTool):
+       finally:
+         try:
+           if process.pid:
+-            os.killpg(process.pid, signal.SIGKILL)
++            _kill_process_group(process)
+         except ProcessLookupError:
+           pass
+       return {
+diff --git a/src/google/adk/tools/enterprise_search_tool.py b/src/google/adk/tools/enterprise_search_tool.py
+index 502c77bd..b04dd274 100644
+--- a/src/google/adk/tools/enterprise_search_tool.py
++++ b/src/google/adk/tools/enterprise_search_tool.py
+@@ -25,7 +25,7 @@ from .base_tool import BaseTool
+ from .tool_context import ToolContext
+ 
+ if TYPE_CHECKING:
+-  from ..models import LlmRequest
++  from ..models.llm_request import LlmRequest
+ 
+ 
+ class EnterpriseWebSearchTool(BaseTool):
+diff --git a/src/google/adk/tools/google_maps_grounding_tool.py b/src/google/adk/tools/google_maps_grounding_tool.py
+index 4621412e..8a5d0052 100644
+--- a/src/google/adk/tools/google_maps_grounding_tool.py
++++ b/src/google/adk/tools/google_maps_grounding_tool.py
+@@ -25,7 +25,7 @@ from .base_tool import BaseTool
+ from .tool_context import ToolContext
+ 
+ if TYPE_CHECKING:
+-  from ..models import LlmRequest
++  from ..models.llm_request import LlmRequest
+ 
+ 
+ class GoogleMapsGroundingTool(BaseTool):
+diff --git a/src/google/adk/tools/google_search_tool.py b/src/google/adk/tools/google_search_tool.py
+index 8727c823..4f4f2621 100644
+--- a/src/google/adk/tools/google_search_tool.py
++++ b/src/google/adk/tools/google_search_tool.py
+@@ -26,7 +26,7 @@ from .base_tool import BaseTool
+ from .tool_context import ToolContext
+ 
+ if TYPE_CHECKING:
+-  from ..models import LlmRequest
++  from ..models.llm_request import LlmRequest
+ 
+ 
+ class GoogleSearchTool(BaseTool):
+diff --git a/src/google/adk/tools/load_artifacts_tool.py b/src/google/adk/tools/load_artifacts_tool.py
+index c193aa28..d8b064a3 100644
+--- a/src/google/adk/tools/load_artifacts_tool.py
++++ b/src/google/adk/tools/load_artifacts_tool.py
+@@ -16,6 +16,7 @@ from __future__ import annotations
+ 
+ import base64
+ import binascii
++from collections.abc import Sequence
+ import inspect
+ import io
+ import json
+@@ -305,7 +306,7 @@ class LoadArtifactsTool(BaseTool):
+       *,
+       process_artifact: ProcessArtifactCallback | None = None,
+       enable_spreadsheet_parsing: bool = False,
+-  ):
++  ) -> None:
+     """Initializes the tool.
+ 
+     Args:
+@@ -368,7 +369,21 @@ web UI)."""),
+   async def run_async(
+       self, *, args: dict[str, Any], tool_context: ToolContext
+   ) -> Any:
+-    artifact_names: list[str] = args.get('artifact_names', [])
++    raw_artifact_names = args.get('artifact_names', [])
++    # Any sequence is accepted, because a caller that builds the args itself
++    # may pass a tuple.
++    if (
++        isinstance(raw_artifact_names, (str, bytes))
++        or not isinstance(raw_artifact_names, Sequence)
++        or not all(isinstance(name, str) for name in raw_artifact_names)
++    ):
++      return {
++          'error': "'artifact_names' must be a list of strings.",
++          'error_code': 'INVALID_ARGUMENTS',
++      }
++    artifact_names = [
++        name for name in raw_artifact_names if isinstance(name, str)
++    ]
+     return {
+         'artifact_names': artifact_names,
+         'status': (
+@@ -391,7 +406,7 @@ web UI)."""),
+ 
+   async def _append_artifacts_to_llm_request(
+       self, *, tool_context: ToolContext, llm_request: LlmRequest
+-  ):
++  ) -> None:
+     artifact_names = await tool_context.list_artifacts()
+     if not artifact_names:
+       return
+@@ -413,7 +428,19 @@ web UI)."""),
+       function_response = llm_request.contents[-1].parts[0].function_response
+       if function_response and function_response.name == 'load_artifacts':
+         response = function_response.response or {}
+-        artifact_names = response.get('artifact_names', [])
++        raw_artifact_names = response.get('artifact_names', [])
++        if (
++            isinstance(raw_artifact_names, (str, bytes))
++            or not isinstance(raw_artifact_names, Sequence)
++            or not all(isinstance(name, str) for name in raw_artifact_names)
++        ):
++          logger.warning(
++              'Ignoring invalid artifact_names in load_artifacts response.'
++          )
++          return
++        artifact_names = [
++            name for name in raw_artifact_names if isinstance(name, str)
++        ]
+         for artifact_name in artifact_names:
+           # Try session-scoped first (default behavior)
+           artifact = await tool_context.load_artifact(artifact_name)
+diff --git a/src/google/adk/tools/load_memory_tool.py b/src/google/adk/tools/load_memory_tool.py
+index 9b2c0b87..f0ce8348 100644
+--- a/src/google/adk/tools/load_memory_tool.py
++++ b/src/google/adk/tools/load_memory_tool.py
+@@ -28,7 +28,7 @@ from .function_tool import FunctionTool
+ from .tool_context import ToolContext
+ 
+ if TYPE_CHECKING:
+-  from ..models import LlmRequest
++  from ..models.llm_request import LlmRequest
+ 
+ 
+ class LoadMemoryResponse(BaseModel):
+diff --git a/src/google/adk/tools/preload_memory_tool.py b/src/google/adk/tools/preload_memory_tool.py
+index a69421f0..9f3972a4 100644
+--- a/src/google/adk/tools/preload_memory_tool.py
++++ b/src/google/adk/tools/preload_memory_tool.py
+@@ -25,7 +25,7 @@ from .base_tool import BaseTool
+ from .tool_context import ToolContext
+ 
+ if TYPE_CHECKING:
+-  from ..models import LlmRequest
++  from ..models.llm_request import LlmRequest
+ 
+ logger = logging.getLogger('google_adk.' + __name__)
+ 
+diff --git a/src/google/adk/tools/set_model_response_tool.py b/src/google/adk/tools/set_model_response_tool.py
+index 23c46f1e..c0339293 100644
+--- a/src/google/adk/tools/set_model_response_tool.py
++++ b/src/google/adk/tools/set_model_response_tool.py
+@@ -19,6 +19,7 @@ from __future__ import annotations
+ import inspect
+ import types as typing_types
+ from typing import Any
++from typing import cast
+ from typing import get_args
+ from typing import get_origin
+ from typing import Optional
+@@ -33,7 +34,6 @@ from typing_extensions import override
+ 
+ from ..utils._schema_utils import get_list_inner_type
+ from ..utils._schema_utils import is_basemodel_schema
+-from ..utils._schema_utils import is_list_of_basemodel
+ from ..utils._schema_utils import SchemaType
+ from ._automatic_function_calling_util import build_function_declaration
+ from .base_tool import BaseTool
+@@ -136,8 +136,14 @@ class SetModelResponseTool(BaseTool):
+       output_schema = output_schema.model_dump(exclude_none=True)
+ 
+     self.output_schema = output_schema
+-    self._is_basemodel = is_basemodel_schema(output_schema)
+-    self._is_list_of_basemodel = is_list_of_basemodel(output_schema)
++    self._model_type: Optional[type[BaseModel]] = (
++        cast('type[BaseModel]', output_schema)
++        if is_basemodel_schema(output_schema)
++        else None
++    )
++    self._list_model_type = get_list_inner_type(output_schema)
++    self._is_basemodel = self._model_type is not None
++    self._is_list_of_basemodel = self._list_model_type is not None
+ 
+     # Create a function that matches the output schema
+     def set_model_response() -> str:
+@@ -149,9 +155,9 @@ class SetModelResponseTool(BaseTool):
+       return 'Response set successfully.'
+ 
+     # Add the schema fields as parameters to the function dynamically
+-    if self._is_basemodel:
++    if self._model_type is not None:
+       # For regular BaseModel, use the model's fields
+-      schema_fields = output_schema.model_fields
++      schema_fields = self._model_type.model_fields
+       params = []
+       for field_name, field_info in schema_fields.items():
+         # Carry the field's default across. Without it every parameter looks
+@@ -168,14 +174,13 @@ class SetModelResponseTool(BaseTool):
+             ),
+         )
+         params.append(param)
+-    elif self._is_list_of_basemodel:
++    elif self._list_model_type is not None:
+       # For list[BaseModel], create a single 'items' parameter
+-      inner_type = get_list_inner_type(output_schema)
+       params = [
+           inspect.Parameter(
+               'items',
+               inspect.Parameter.KEYWORD_ONLY,
+-              annotation=list[inner_type],
++              annotation=typing_types.GenericAlias(list, self._list_model_type),
+           )
+       ]
+     elif isinstance(output_schema, dict):
+@@ -284,18 +289,21 @@ class SetModelResponseTool(BaseTool):
+         - raw value for other schema types (list[str], dict, etc.)
+         - dict with an error message when Pydantic validation fails
+     """
++    result: object
+     try:
+-      if self._is_basemodel:
++      if self._model_type is not None:
+         # For regular BaseModel, validate directly
+-        validated_response = self.output_schema.model_validate(args)
+-        result = validated_response.model_dump(exclude_none=True)
+-      elif self._is_list_of_basemodel:
++        validated_model = self._model_type.model_validate(args)
++        result = validated_model.model_dump(exclude_none=True)
++      elif self._list_model_type is not None:
+         # For list[BaseModel], extract and validate the 'items' field
+         items = args.get('items', [])
+-        type_adapter = TypeAdapter(self.output_schema)
+-        validated_response = type_adapter.validate_python(items)
++        type_adapter: TypeAdapter[list[BaseModel]] = TypeAdapter(
++            self.output_schema
++        )
++        validated_items = type_adapter.validate_python(items)
+         result = [
+-            item.model_dump(exclude_none=True) for item in validated_response
++            item.model_dump(exclude_none=True) for item in validated_items
+         ]
+       else:
+         # For other schema types (list[str], dict, etc.),
+diff --git a/src/google/adk/tools/toolbox_toolset.py b/src/google/adk/tools/toolbox_toolset.py
+index 672302da..960c45de 100644
+--- a/src/google/adk/tools/toolbox_toolset.py
++++ b/src/google/adk/tools/toolbox_toolset.py
+@@ -14,13 +14,13 @@
+ 
+ from __future__ import annotations
+ 
+-from typing import Any
++from typing import Awaitable
+ from typing import Callable
+-from typing import List
++from typing import cast
+ from typing import Mapping
+-from typing import Optional
++from typing import Protocol
+ from typing import TYPE_CHECKING
+-from typing import Union
++from typing import TypeAlias
+ 
+ from typing_extensions import override
+ 
+@@ -31,6 +31,45 @@ from .base_toolset import BaseToolset
+ if TYPE_CHECKING:
+   from toolbox_adk import CredentialConfig
+ 
++  from .tool_context import ToolContext
++
++
++_HeaderValue: TypeAlias = (
++    "str | Callable[[], str] | Callable[[], Awaitable[str]]"
++)
++_AuthTokenGetter: TypeAlias = (
++    "Callable[[], str] | Callable[[], Awaitable[str]] |"
++    " Callable[[ToolContext], str] | Callable[[ToolContext], Awaitable[str]]"
++)
++
++
++class _ToolboxDelegate(Protocol):
++
++  async def get_tools(
++      self, readonly_context: ReadonlyContext | None = None
++  ) -> list[BaseTool]:
++    ...
++
++  async def close(self) -> None:
++    ...
++
++
++class _ToolboxToolsetFactory(Protocol):
++
++  def __call__(
++      self,
++      *,
++      server_url: str,
++      toolset_name: str | None,
++      tool_names: list[str] | None,
++      auth_token_getters: Mapping[str, _AuthTokenGetter] | None,
++      bound_params: Mapping[str, object] | None,
++      credentials: CredentialConfig | None,
++      additional_headers: Mapping[str, _HeaderValue] | None,
++      **kwargs: object,
++  ) -> _ToolboxDelegate:
++    ...
++
+ 
+ class ToolboxToolset(BaseToolset):
+   """A class that provides access to toolbox toolsets.
+@@ -44,16 +83,14 @@ class ToolboxToolset(BaseToolset):
+   def __init__(
+       self,
+       server_url: str,
+-      toolset_name: Optional[str] = None,
+-      tool_names: Optional[List[str]] = None,
+-      auth_token_getters: Optional[Mapping[str, Callable[[], str]]] = None,
+-      bound_params: Optional[
+-          Mapping[str, Union[Callable[[], Any], Any]]
+-      ] = None,
+-      credentials: Optional[CredentialConfig] = None,
+-      additional_headers: Optional[Mapping[str, str]] = None,
+-      **kwargs,
+-  ):
++      toolset_name: str | None = None,
++      tool_names: list[str] | None = None,
++      auth_token_getters: Mapping[str, _AuthTokenGetter] | None = None,
++      bound_params: Mapping[str, object] | None = None,
++      credentials: CredentialConfig | None = None,
++      additional_headers: Mapping[str, _HeaderValue] | None = None,
++      **kwargs: object,
++  ) -> None:
+     """Initializes the ToolboxToolset.
+ 
+     Args:
+@@ -89,7 +126,8 @@ class ToolboxToolset(BaseToolset):
+ 
+     super().__init__()
+ 
+-    self._delegate = RealToolboxToolset(
++    delegate_factory = cast(_ToolboxToolsetFactory, RealToolboxToolset)
++    self._delegate = delegate_factory(
+         server_url=server_url,
+         toolset_name=toolset_name,
+         tool_names=tool_names,
+@@ -102,10 +140,10 @@ class ToolboxToolset(BaseToolset):
+ 
+   @override
+   async def get_tools(
+-      self, readonly_context: Optional[ReadonlyContext] = None
++      self, readonly_context: ReadonlyContext | None = None
+   ) -> list[BaseTool]:
+     return await self._delegate.get_tools(readonly_context)
+ 
+   @override
+-  async def close(self):
++  async def close(self) -> None:
+     await self._delegate.close()
+diff --git a/src/google/adk/tools/transfer_to_agent_tool.py b/src/google/adk/tools/transfer_to_agent_tool.py
+index fb419dd5..ef30e579 100644
+--- a/src/google/adk/tools/transfer_to_agent_tool.py
++++ b/src/google/adk/tools/transfer_to_agent_tool.py
+@@ -74,8 +74,9 @@ class TransferToAgentTool(FunctionTool):
+       return function_decl
+ 
+     # Handle parameters (types.Schema object)
+-    if function_decl.parameters:
+-      agent_name_schema = function_decl.parameters.properties.get('agent_name')
++    parameters = function_decl.parameters
++    if parameters is not None and parameters.properties is not None:
++      agent_name_schema = parameters.properties.get('agent_name')
+       if agent_name_schema:
+         agent_name_schema.enum = self._agent_names
+ 
+diff --git a/src/google/adk/tools/url_context_tool.py b/src/google/adk/tools/url_context_tool.py
+index d32f875d..ce54d80a 100644
+--- a/src/google/adk/tools/url_context_tool.py
++++ b/src/google/adk/tools/url_context_tool.py
+@@ -26,7 +26,7 @@ from .base_tool import BaseTool
+ from .tool_context import ToolContext
+ 
+ if TYPE_CHECKING:
+-  from ..models import LlmRequest
++  from ..models.llm_request import LlmRequest
+ 
+ 
+ class UrlContextTool(BaseTool):
+diff --git a/src/google/adk/tools/vertex_ai_search_tool.py b/src/google/adk/tools/vertex_ai_search_tool.py
+index b4a087f1..17895df1 100644
+--- a/src/google/adk/tools/vertex_ai_search_tool.py
++++ b/src/google/adk/tools/vertex_ai_search_tool.py
+@@ -30,7 +30,7 @@ from .tool_context import ToolContext
+ logger = logging.getLogger('google_adk.' + __name__)
+ 
+ if TYPE_CHECKING:
+-  from ..models import LlmRequest
++  from ..models.llm_request import LlmRequest
+ 
+ 
+ class VertexAiSearchTool(BaseTool):
+diff --git a/tests/unittests/tools/test_forwarding_artifact_service.py b/tests/unittests/tools/test_forwarding_artifact_service.py
+index a26c7b87..ce01b784 100644
+--- a/tests/unittests/tools/test_forwarding_artifact_service.py
++++ b/tests/unittests/tools/test_forwarding_artifact_service.py
+@@ -147,6 +147,25 @@ async def test_save_artifact_forwards_to_tool_context():
+   assert tool_context.saved_artifacts == [("test.txt", part, {"key": "val"})]
+ 
+ 
++@pytest.mark.asyncio
++async def test_save_artifact_normalizes_dictionary():
++  """Verifies dictionary artifacts honor the base-service contract."""
++  tool_context = _StubToolContext()
++  service = ForwardingArtifactService(tool_context)
++
++  version = await service.save_artifact(
++      app_name="ignored",
++      user_id="ignored",
++      filename="test.txt",
++      artifact={"text": "test"},
++  )
++
++  assert version == 0
++  _, artifact, _ = tool_context.saved_artifacts[0]
++  assert isinstance(artifact, types.Part)
++  assert artifact.text == "test"
++
++
+ @pytest.mark.asyncio
+ async def test_load_artifact_forwards_to_tool_context():
+   """Verifies load_artifact forwards to tool_context."""
+diff --git a/tests/unittests/tools/test_load_artifacts_tool.py b/tests/unittests/tools/test_load_artifacts_tool.py
+index a12675dd..7e8ee9c0 100644
+--- a/tests/unittests/tools/test_load_artifacts_tool.py
++++ b/tests/unittests/tools/test_load_artifacts_tool.py
+@@ -459,6 +459,16 @@ def test_get_declaration_with_json_schema_feature_enabled():
+   }
+ 
+ 
++@pytest.mark.asyncio
++async def test_load_artifacts_rejects_non_string_artifact_names():
++  result = await load_artifacts_tool.run_async(
++      args={'artifact_names': ['valid.txt', 123]},
++      tool_context=_StubToolContext({}),
++  )
++
++  assert result['error_code'] == 'INVALID_ARGUMENTS'
++
++
+ @pytest.mark.asyncio
+ async def test_load_artifacts_registers_dynamic_instructions():
+   """load_artifacts registers instructions in llm_request._dynamic_instructions."""
+diff --git a/tests/unittests/tools/test_toolbox_toolset.py b/tests/unittests/tools/test_toolbox_toolset.py
+new file mode 100644
+index 00000000..6fb7c1c3
+--- /dev/null
++++ b/tests/unittests/tools/test_toolbox_toolset.py
+@@ -0,0 +1,57 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from unittest import mock
++
++from google.adk.agents.readonly_context import ReadonlyContext
++from google.adk.tools.base_tool import BaseTool
++from google.adk.tools.toolbox_toolset import ToolboxToolset
++import pytest
++
++toolbox_adk = pytest.importorskip("toolbox_adk")
++
++
++@pytest.mark.asyncio
++async def test_toolbox_toolset_delegates_typed_lifecycle():
++  """get_tools and close forward to the delegate built with the ctor args."""
++  delegate = mock.MagicMock()
++  tool = mock.create_autospec(BaseTool, instance=True)
++  delegate.get_tools = mock.AsyncMock(return_value=[tool])
++  delegate.close = mock.AsyncMock()
++  factory = mock.MagicMock(return_value=delegate)
++  context = mock.create_autospec(ReadonlyContext, instance=True)
++
++  with mock.patch.object(toolbox_adk, "ToolboxToolset", factory):
++    toolset = ToolboxToolset(
++        "https://toolbox.example",
++        tool_names=["search"],
++        additional_headers={"X-Static": "value"},
++        custom_option=True,
++    )
++    tools = await toolset.get_tools(context)
++    await toolset.close()
++
++  assert tools == [tool]
++  delegate.get_tools.assert_awaited_once_with(context)
++  delegate.close.assert_awaited_once_with()
++  factory.assert_called_once_with(
++      server_url="https://toolbox.example",
++      toolset_name=None,
++      tool_names=["search"],
++      auth_token_getters=None,
++      bound_params=None,
++      credentials=None,
++      additional_headers={"X-Static": "value"},
++      custom_option=True,
++  )

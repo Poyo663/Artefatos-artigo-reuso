@@ -1,0 +1,1545 @@
+diff --git a/.agents/skills/adk-architecture/references/interface-workflow.md b/.agents/skills/adk-architecture/references/interface-workflow.md
+index ede3093d..caf8764b 100644
+--- a/.agents/skills/adk-architecture/references/interface-workflow.md
++++ b/.agents/skills/adk-architecture/references/interface-workflow.md
+@@ -141,6 +141,13 @@ When `ctx.run_node()` is called, the scheduler checks three cases:
+    - All resolved → re-execute with `resume_inputs` from the
+      resolved function responses.
+ 
++4. **Agent Transfer** — if the child node is an agent that requests an
++   agent handoff (`child_ctx.actions.transfer_to_agent`), the scheduler
++   drives the sequential transfer loop. It resolves the target agent and
++   parent context, delegates single-step execution to the target context's
++   owning scheduler, and preserves output delegation (`use_as_output`)
++   when execution returns to the invoking context.
++
+ State reconstruction is **lazy**: the scheduler scans session events
+ only on the first `ctx.run_node()` call for a given path, not
+ upfront. This avoids scanning for dynamic nodes that won't be
+diff --git a/src/google/adk/agents/context.py b/src/google/adk/agents/context.py
+index 606c974a..a6830b79 100644
+--- a/src/google/adk/agents/context.py
++++ b/src/google/adk/agents/context.py
+@@ -201,10 +201,6 @@ class Context(ReadonlyContext):
+     self._resume_inputs = resume_inputs or {}
+     self._workflow_scheduler = _derive_scheduler(parent_ctx)
+     self._node_rerun_on_resume = node.rerun_on_resume if node else True
+-    # TODO: Remove. Superseded by DynamicNodeState.run_counters, which is now
+-    # the authoritative sequential run_id allocator. Kept until the
+-    # transfer-loop refactor lands to avoid churning that change.
+-    self._child_run_counters: dict[str, int] = {}
+     self._attempt_count = attempt_count
+     self._output_delegated = False
+     self._output_value: Any = None
+diff --git a/src/google/adk/workflow/_dynamic_node_executor.py b/src/google/adk/workflow/_dynamic_node_executor.py
+index 38f4d379..5d7fc3f1 100644
+--- a/src/google/adk/workflow/_dynamic_node_executor.py
++++ b/src/google/adk/workflow/_dynamic_node_executor.py
+@@ -17,7 +17,6 @@
+ from __future__ import annotations
+ 
+ from typing import Any
+-from typing import cast
+ from typing import TYPE_CHECKING
+ 
+ from ..agents.base_agent import BaseAgent
+@@ -27,12 +26,10 @@ from ._errors import NodeInterruptedError
+ from ._graph import NodeLike
+ from ._node_runner import NodeRunner
+ from ._workflow import Workflow
+-from .utils._transfer_utils import resolve_and_derive_transfer_context
+ from .utils._workflow_graph_utils import build_node
+ 
+ if TYPE_CHECKING:
+   from ..agents.context import Context
+-  from ._schedule_dynamic_node import ScheduleDynamicNode
+ 
+ 
+ async def run_node_internal(
+@@ -81,140 +78,82 @@ async def run_node_internal(
+         )
+       ctx._output_delegated = True
+ 
+-  # Pointers to track the active execution state in the transfer loop.
+-  # These will be updated dynamically if an agent transfers execution.
+-  curr_parent_ctx = ctx
+-  curr_node = built_node
+-  curr_run_id = run_id
+-  curr_input = node_input
+-
+-  # Active Execution Loop: Handles both standard execution and sequential Agent Transfers
+-  # (e.g. Agent A transferring to Agent B). Instead of recursive execution, we use this
+-  # loop to execute the target agent in-place, updating pointers and 'continuing' the loop.
+-  while True:
+-    curr_use_as_output = use_as_output if (curr_parent_ctx is ctx) else False
+-    if ctx._workflow_scheduler:
+-      # --- Mode 1: Workflow Execution ---
+-      # The node is running as part of a Workflow graph. We must delegate execution
+-      # to the workflow scheduler to handle graph dependencies and state.
+-
+-      # Validate the caller-supplied run_id. A None run_id is passed through
+-      # unchanged: the scheduler owns sequential run_id allocation.
+-      if curr_run_id and curr_run_id.isdigit() and not skip_run_id_validation:
+-        raise ValueError(
+-            f'Explicit run_id "{curr_run_id}" for node "{curr_node.name}"'
+-            ' must contain non-numeric characters to prevent collision'
+-            ' with auto-generated IDs.'
+-        )
+-
+-      scheduler = cast(
+-          'ScheduleDynamicNode', curr_parent_ctx._workflow_scheduler
+-      )
+-      child_ctx = await scheduler(
+-          curr_parent_ctx,
+-          curr_node,
+-          curr_input,
+-          node_name=curr_node.name,
+-          use_as_output=curr_use_as_output,
+-          run_id=curr_run_id,
+-          use_sub_branch=use_sub_branch,
+-          override_branch=override_branch,
+-          override_isolation_scope=override_isolation_scope,
+-      )
+-    else:
+-      # --- Mode 2: Standalone Execution ---
+-      # The node is running independently (outside of a workflow).
+-      # We run it directly using NodeRunner.
+-      child_ctx = await run_node_standalone(
+-          curr_parent_ctx,
+-          curr_node,
+-          curr_input,
+-          use_as_output=curr_use_as_output,
+-          use_sub_branch=use_sub_branch,
+-          override_branch=override_branch,
+-          override_isolation_scope=override_isolation_scope,
+-          run_id=curr_run_id,
+-          resume_inputs=resume_inputs,
++  # Validate the caller-supplied run_id when running inside a workflow.
++  # A None run_id is passed through unchanged: the scheduler owns sequential run_id allocation.
++  # Standalone runs (outside a workflow) allow explicit numeric IDs since there is no auto-allocation collision risk.
++  if ctx._workflow_scheduler is not None:
++    if run_id and run_id.isdigit() and not skip_run_id_validation:
++      raise ValueError(
++          f'Explicit run_id "{run_id}" for node "{built_node.name}"'
++          ' must contain non-numeric characters to prevent collision'
++          ' with auto-generated IDs.'
+       )
+ 
+-    # Extract the transfer target if the node requested an agent transfer.
+-    transfer_to_agent = (
+-        child_ctx.actions.transfer_to_agent if child_ctx else None
++  scheduler = ctx._workflow_scheduler
++  if scheduler is None:
++    from ._dynamic_node_scheduler import DynamicNodeScheduler
++    from ._dynamic_node_scheduler import DynamicNodeState
++
++    # No orchestrator installed one, so this call is not part of a replayable
++    # workflow. Use a transfer-only scheduler: it drives the sequential
++    # agent transfer loop but skips session event rehydration, keeping this
++    # path a direct pass-through to NodeRunner as it was before, without
++    # attaching a scheduler to ctx._workflow_scheduler.
++    #
++    # IMPORTANT: ctx._workflow_scheduler MUST remain None for standalone runs.
++    # Across ADK, `ctx._workflow_scheduler is not None` is the canonical check
++    # for whether execution is inside a workflow graph (e.g. for numeric run_id
++    # validation and replay semantics).
++    scheduler = DynamicNodeScheduler(
++        state=DynamicNodeState(), enable_replay=False
+     )
+ 
+-    # Post-Execution Validation: If the caller expects the raw output (not the Context),
+-    # we check for errors or interrupts and raise them immediately.
+-    if not return_ctx:
+-      if child_ctx.error:
+-        raise DynamicNodeFailError(
+-            message=f'Dynamic node {curr_node.name} failed',
+-            error=child_ctx.error,
+-            error_node_path=child_ctx.error_node_path,
+-        )
+-      if child_ctx.interrupt_ids:
+-        # Propagate child's interrupt_ids to this node's ctx
+-        # so NodeRunner sees them after catching the error.
+-        curr_parent_ctx._interrupt_ids.update(child_ctx.interrupt_ids)
+-        raise NodeInterruptedError()
+-      # When the caller passes raise_on_wait=True, surface a child
+-      # execution that's WAITING (wait_for_output, no output, not transferring)
+-      # as NodeInterruptedError so the parent's NodeRunner records
+-      # the parent as WAITING instead of falsely COMPLETED.
+-      if raise_on_wait and child_ctx.output is None and not transfer_to_agent:
+-        if isinstance(curr_node, Workflow) or getattr(
+-            curr_node, 'wait_for_output', False
+-        ):
+-          raise NodeInterruptedError()
+-
+-    # Handle Agent Transfer: If a transfer was requested, we resolve the target agent
+-    # and its parent context, update loop pointers, and continue to the next iteration.
+-    if isinstance(transfer_to_agent, str):
+-      if not isinstance(curr_node, BaseAgent):
+-        raise ValueError('Only agents can request an agent transfer.')
+-      target_name = transfer_to_agent
+-      root_agent = getattr(curr_node, 'root_agent', None)
+-      if not root_agent:
+-        raise ValueError(f'Cannot find root_agent on node {curr_node.name}')
+-
+-      target_agent, next_parent_ctx = resolve_and_derive_transfer_context(
+-          target_name=target_name,
+-          current_agent=curr_node,
+-          root_agent=root_agent,
+-          curr_ctx=child_ctx,
+-          curr_parent_ctx=curr_parent_ctx,
+-      )
+-      if not target_agent:
+-        raise ValueError(f"Transfer target agent '{target_name}' not found.")
+-      if not next_parent_ctx:
+-        available = []
+-        if hasattr(curr_node, '_get_available_agent_names'):
+-          available = curr_node._get_available_agent_names()
+-        available_str = (
+-            f"\nAvailable agents: {', '.join(available)}" if available else ''
+-        )
+-        raise ValueError(
+-            f"Cannot transfer from '{curr_node.name}' to unrelated agent"
+-            f" '{target_name}'.{available_str}"
+-        )
+-      curr_parent_ctx = next_parent_ctx
+-
+-      # Set up parameters for next iteration (the transfer target).
+-      curr_node = target_agent
+-      curr_run_id = None
+-      curr_input = None  # Input for transfer target is usually empty.
+-      resume_inputs = None
+-
+-      if not curr_parent_ctx:
+-        raise AssertionError(
+-            'curr_parent_ctx cannot be None during active workflow execution'
+-        )
++  child_ctx = await scheduler(
++      ctx,
++      built_node,
++      node_input,
++      node_name=built_node.name,
++      use_as_output=use_as_output,
++      run_id=run_id,
++      use_sub_branch=use_sub_branch,
++      override_branch=override_branch,
++      override_isolation_scope=override_isolation_scope,
++      resume_inputs=resume_inputs,
++  )
+ 
+-      continue
++  transfer_to_agent = child_ctx.actions.transfer_to_agent if child_ctx else None
++
++  # Post-Execution Validation: If the caller expects the raw output (not the Context),
++  # we check for errors or interrupts and raise them immediately.
++  if not return_ctx:
++    if child_ctx.error:
++      executed_name = child_ctx.node.name if child_ctx.node else built_node.name
++      raise DynamicNodeFailError(
++          message=f'Dynamic node {executed_name} failed',
++          error=child_ctx.error,
++          error_node_path=child_ctx.error_node_path,
++      )
++    if child_ctx.interrupt_ids:
++      # Propagate child's interrupt_ids to this node's ctx
++      # so NodeRunner sees them after catching the error.
++      ctx._interrupt_ids.update(child_ctx.interrupt_ids)
++      raise NodeInterruptedError()
++    # When the caller passes raise_on_wait=True, surface a child
++    # execution that's WAITING (wait_for_output, no output, not transferring)
++    # as NodeInterruptedError so the parent's NodeRunner records
++    # the parent as WAITING instead of falsely COMPLETED.
++    if raise_on_wait and child_ctx.output is None and not transfer_to_agent:
++      # After a transfer chain, child_ctx belongs to the last agent that ran,
++      # not to built_node, so the wait decision must follow child_ctx.node.
++      executed_node = child_ctx.node
++      if isinstance(executed_node, Workflow) or getattr(
++          executed_node, 'wait_for_output', False
++      ):
++        raise NodeInterruptedError()
+ 
+-    # If no transfer occurred, execution of the branch is complete.
+-    if return_ctx:
+-      return child_ctx
+-    return child_ctx.output
++  if return_ctx:
++    return child_ctx
++  return child_ctx.output
+ 
+ 
+ async def run_node_standalone(
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index daa63280..01476619 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
+ 
+ from pydantic import ValidationError
+ 
++from ..agents.base_agent import BaseAgent
+ from ..events._node_path_builder import _NodePathBuilder
+ from ._errors import WorkflowConfigurationError
+ from ._errors import WorkflowInvariantError
+@@ -41,6 +42,7 @@ from .utils._rehydration_utils import _reconstruct_node_states
+ from .utils._replay_interceptor import check_interception
+ from .utils._replay_interceptor import create_mock_context
+ from .utils._replay_manager import ReplayManager
++from .utils._transfer_utils import resolve_and_derive_transfer_context
+ 
+ if TYPE_CHECKING:
+   from ..agents.context import Context
+@@ -124,21 +126,42 @@ class DynamicNodeState:
+ 
+ 
+ class DynamicNodeScheduler(ScheduleDynamicNode):
+-  """Handles ctx.run_node() calls for a Workflow.
+-
+-  Implements ScheduleDynamicNode protocol via __call__. Tracks
+-  dynamic nodes in loop_state, handles dedup via lazy event
+-  scanning, and manages resume/interrupt propagation.
+-
+-  Three cases:
+-  1. Fresh: no prior events → execute normally.
+-  2. Completed: prior events show output → return cached.
+-  3. Waiting: prior events show interrupt → resolve or propagate.
++  """Handles dynamic node scheduling and sequential agent transfers.
++
++  Implements the ScheduleDynamicNode protocol via __call__. Serves as the
++  single runtime driver for both workflow-integrated dynamic execution
++  (with state tracking, deduplication, and replay) and standalone sequential
++  agent transfers.
++
++  The scheduler manages four core execution concerns:
++  1. Fresh Execution: Runs a node for the first time via NodeRunner.
++  2. Deduplication: Replays cached output from prior turn events without
++     re-execution.
++  3. Resumption: Rehydrates state from session events after an interrupt,
++     re-executing with resolved resume_inputs or propagating pending interrupts.
++  4. Agent Transfer: Drives sequential agent handoffs (transfer_to_agent)
++     in-place within a loop until a terminal result or interrupt is reached.
++
++  When enable_replay=False (used for standalone executions outside a workflow),
++  the scheduler operates in pass-through mode: it drives agent transfers while
++  skipping event scanning, defaulting run_id to '1', and bypassing run caching.
+   """
+ 
+-  def __init__(self, *, state: DynamicNodeState) -> None:
++  def __init__(
++      self, *, state: DynamicNodeState, enable_replay: bool = True
++  ) -> None:
++    """Initialize the scheduler.
++
++    Args:
++      state: The shared dynamic node state.
++      enable_replay: Whether to reconstruct prior runs from session events.
++        Set to False when the scheduler is installed only to drive sequential
++        agent transfers, so scheduling stays a direct pass-through to
++        NodeRunner without session event scanning.
++    """
+     self._state = state
+     self._replay_manager = state.replay_manager
++    self._enable_replay = enable_replay
+ 
+   async def __call__(
+       self,
+@@ -152,31 +175,177 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+       use_sub_branch: bool = False,
+       override_branch: str | None = None,
+       override_isolation_scope: str | None = None,
++      resume_inputs: dict[str, Any] | None = None,
+   ) -> Context:
+-    """Schedule a dynamic node: dedup, resume, or fresh run.
++    """Schedule a dynamic node, executing any sequential agent transfers.
+ 
+     Args:
+       ctx: The calling node's Context.
+       node: The BaseNode to execute (original, before renaming).
+       node_input: Input data for the node.
+-      node_name: Deterministic tracking name from ctx.run_node().
+-        Always provided (user-specified or auto-generated).
+-      use_as_output: If True, the child's output replaces the
+-        calling node's output.
+-      run_id: Custom run ID for the child node execution.
+-        If None, the scheduler assigns a sequential run ID.
++      node_name: Deterministic tracking name from ctx.run_node(). Always
++        provided (user-specified or auto-generated).
++      use_as_output: If True, the child's output replaces the calling node's
++        output.
++      run_id: Custom run ID for the child node execution. If None, the scheduler
++        assigns a sequential run ID.
+       use_sub_branch: Whether the node should use a sub-branch.
+       override_branch: Optional branch to use instead of parent's branch.
++      override_isolation_scope: Optional isolation scope override.
++      resume_inputs: Optional inputs to pass when resuming an interrupted node.
+ 
+     Returns:
+       Child Context with output, route, and interrupt_ids set.
+     """
++    curr_parent_ctx = ctx
++    curr_node = node
++    curr_input = node_input
++    curr_name = node_name
++    curr_run_id = run_id
++    curr_resume_inputs = resume_inputs
++
++    while True:
++      curr_use_as_output = use_as_output if (curr_parent_ctx is ctx) else False
++
++      active_scheduler = curr_parent_ctx._workflow_scheduler
++      if active_scheduler is not None and active_scheduler is not self:
++        # The transfer target's parent context is owned by a different
++        # scheduler (and therefore a different DynamicNodeState).
++        # We delegate only the single step (_execute_step) to that scheduler so
++        # that run IDs, replay barriers, and session rehydration are governed
++        # by its state.
++        #
++        # Crucially, the transfer *loop* remains under the control of `self`
++        # (the initiating scheduler). If we handed over the entire loop
++        # (via `await active_scheduler(...)`), the foreign scheduler would only
++        # know its own context, causing `use_as_output` to remain False for the
++        # rest of the chain even if execution later transfers back to `ctx`.
++        if isinstance(active_scheduler, DynamicNodeScheduler):
++          child_ctx = await active_scheduler._execute_step(
++              curr_parent_ctx,
++              curr_node,
++              curr_input,
++              node_name=curr_name,
++              use_as_output=curr_use_as_output,
++              run_id=curr_run_id,
++              use_sub_branch=use_sub_branch,
++              override_branch=override_branch,
++              override_isolation_scope=override_isolation_scope,
++              resume_inputs=curr_resume_inputs,
++          )
++        else:
++          child_ctx = await active_scheduler(
++              curr_parent_ctx,
++              curr_node,
++              curr_input,
++              node_name=curr_name,
++              use_as_output=curr_use_as_output,
++              run_id=curr_run_id,
++              use_sub_branch=use_sub_branch,
++              override_branch=override_branch,
++              override_isolation_scope=override_isolation_scope,
++              resume_inputs=curr_resume_inputs,
++          )
++      else:
++        child_ctx = await self._execute_step(
++            curr_parent_ctx,
++            curr_node,
++            curr_input,
++            node_name=curr_name,
++            use_as_output=curr_use_as_output,
++            run_id=curr_run_id,
++            use_sub_branch=use_sub_branch,
++            override_branch=override_branch,
++            override_isolation_scope=override_isolation_scope,
++            resume_inputs=curr_resume_inputs,
++        )
++
++      if child_ctx.error or child_ctx.interrupt_ids:
++        if self._enable_replay and child_ctx.interrupt_ids:
++          self._state.interrupt_ids.update(child_ctx.interrupt_ids)
++        return child_ctx
++
++      transfer_to_agent = (
++          child_ctx.actions.transfer_to_agent if child_ctx else None
++      )
++
++      if not isinstance(transfer_to_agent, str):
++        return child_ctx
++
++      if not isinstance(curr_node, BaseAgent):
++        raise ValueError('Only agents can request an agent transfer.')
++      target_name = transfer_to_agent
++      root_agent = getattr(curr_node, 'root_agent', None)
++      if not root_agent:
++        raise ValueError(f'Cannot find root_agent on node {curr_node.name}')
++
++      target_agent, next_parent_ctx = resolve_and_derive_transfer_context(
++          target_name=target_name,
++          current_agent=curr_node,
++          root_agent=root_agent,
++          curr_ctx=child_ctx,
++          curr_parent_ctx=curr_parent_ctx,
++      )
++      if not target_agent:
++        raise ValueError(f"Transfer target agent '{target_name}' not found.")
++      if not next_parent_ctx:
++        available = []
++        if hasattr(curr_node, '_get_available_agent_names'):
++          available = curr_node._get_available_agent_names()
++        available_str = (
++            f"\nAvailable agents: {', '.join(available)}" if available else ''
++        )
++        raise ValueError(
++            f"Cannot transfer from '{curr_node.name}' to unrelated agent"
++            f" '{target_name}'.{available_str}"
++        )
++
++      curr_parent_ctx = next_parent_ctx
++      if not curr_parent_ctx:
++        raise AssertionError(
++            'curr_parent_ctx cannot be None during active workflow execution'
++        )
++      curr_node = target_agent
++      curr_name = target_agent.name
++      curr_run_id = None
++      curr_input = None
++      curr_resume_inputs = None
++
++  async def _execute_step(
++      self,
++      ctx: Context,
++      node: BaseNode,
++      node_input: Any,
++      *,
++      node_name: str | None = None,
++      use_as_output: bool = False,
++      run_id: str | None = None,
++      use_sub_branch: bool = False,
++      override_branch: str | None = None,
++      override_isolation_scope: str | None = None,
++      resume_inputs: dict[str, Any] | None = None,
++  ) -> Context:
++    """Execute a single dynamic node step: dedup, resume, or fresh run.
++
++    In workflow mode (enable_replay=True):
++      - Allocates auto-incrementing sequential run IDs (_state.next_run_id).
++      - Rehydrates and deduplicates executions from session events.
++      - Sets up chronological sequence barriers and registers runs in _state.runs.
++
++    In standalone mode (enable_replay=False):
++      - Defaults run_id to '1' to keep node paths stable across repeat runs.
++      - Skips event rehydration and bypasses run caching, operating as a direct
++        pass-through to NodeRunner.
++    """
+     curr_parent_path = ctx.node_path if ctx else ''
+     target_node_name = node_name or node.name
+     if not run_id:
+-      run_id = self._state.next_run_id(
+-          target_node_name, parent_path=curr_parent_path
+-      )
++      if self._enable_replay:
++        run_id = self._state.next_run_id(
++            target_node_name, parent_path=curr_parent_path
++        )
++      else:
++        run_id = '1'
+ 
+     base_path_builder = (
+         _NodePathBuilder.from_string(curr_parent_path)
+@@ -186,13 +355,13 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+     node_path = str(base_path_builder.append(target_node_name, run_id))
+ 
+     # Rehydration chronological sequence barrier setup for the parent path
+-    if curr_parent_path:
++    if self._enable_replay and curr_parent_path:
+       self._replay_manager.prepare_parent_sequence_barrier(
+           ctx, curr_parent_path
+       )
+ 
+     # Runtime schema validation.
+-    if node_input is not None:
++    if self._enable_replay and node_input is not None:
+       try:
+         node_input = node._validate_input_data(node_input)
+       except ValidationError as e:
+@@ -203,23 +372,26 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+ 
+     logger.debug('node %s schedule start.', node_path)
+ 
+-    # Phase 1: Lazy rehydration from session events.
+-    if node_path not in self._state.runs:
+-      self._rehydrate_from_events(ctx, node_path)
+-
+-    # Check existing run and determine if fresh execution is needed.
+-    child_ctx, run_completed = await self._check_existing_run(
+-        ctx,
+-        node,
+-        node_name or node.name,
+-        node_path,
+-        run_id,
+-        node_input,
+-        use_as_output,
+-        use_sub_branch,
+-        override_branch,
+-        override_isolation_scope=override_isolation_scope,
+-    )
++    child_ctx: Context | None = None
++    run_completed = False
++    if self._enable_replay:
++      # Phase 1: Lazy rehydration from session events.
++      if node_path not in self._state.runs:
++        self._rehydrate_from_events(ctx, node_path)
++
++      # Check existing run and determine if fresh execution is needed.
++      child_ctx, run_completed = await self._check_existing_run(
++          ctx,
++          node,
++          target_node_name,
++          node_path,
++          run_id,
++          node_input,
++          use_as_output,
++          use_sub_branch,
++          override_branch,
++          override_isolation_scope=override_isolation_scope,
++      )
+ 
+     if not run_completed:
+       # Phase 3: Fresh execution.
+@@ -227,7 +399,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+       child_ctx = await self._run_node_internal(
+           ctx,
+           node,
+-          node_name or node.name,
++          target_node_name,
+           node_path,
+           run_id,
+           node_input,
+@@ -236,6 +408,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+           use_sub_branch=use_sub_branch,
+           override_branch=override_branch,
+           override_isolation_scope=override_isolation_scope,
++          resume_inputs=resume_inputs,
+       )
+ 
+     if child_ctx is None:
+@@ -246,8 +419,9 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+     logger.debug('node %s schedule end.', node_path)
+ 
+     # Advance chronological sequence for this parent path and key
+-    key = f'{target_node_name}@{run_id}'
+-    await self._replay_manager.advance_sequence(curr_parent_path, key)
++    if self._enable_replay:
++      key = f'{target_node_name}@{run_id}'
++      await self._replay_manager.advance_sequence(curr_parent_path, key)
+ 
+     return child_ctx
+ 
+@@ -392,6 +566,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+       use_sub_branch: bool = False,
+       override_branch: str | None = None,
+       override_isolation_scope: str | None = None,
++      resume_inputs: dict[str, Any] | None = None,
+   ) -> Context:
+     """Unified runner for both fresh and resume executions."""
+     if is_fresh:
+@@ -402,15 +577,37 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+           parent_run_id=ctx.run_id,
+       )
+       run = DynamicNodeRun(state=state)
+-      self._state.runs[node_path] = run
+-      resume_inputs = None
++      if self._enable_replay:
++        # With replay off nothing reads this map back, and the throwaway
++        # state is unreachable from outside, so registering the run would
++        # only pin the task and its child Context for the life of the ctx.
++        self._state.runs[node_path] = run
++      actual_resume_inputs = resume_inputs
+     else:
+       run = self._state.runs[node_path]
+       run.state.status = NodeStatus.RUNNING
+-      resume_inputs = (
++      # The rerun path is only reached from _check_existing_run, which does
++      # not forward resume_inputs; the recovered state is the only source.
++      actual_resume_inputs = (
+           dict(run.state.resume_inputs) if run.state.resume_inputs else None
+       )
+ 
++    if not self._enable_replay:
++      # Standalone mode: pass node straight through without cloning, and execute
++      # directly without creating a new asyncio task, preserving the caller's
++      # contextvars and cancellation scope.
++      child_ctx = await ctx._run_node_standalone(
++          node,
++          node_input=node_input,
++          use_as_output=use_as_output,
++          run_id=run_id,
++          use_sub_branch=use_sub_branch,
++          override_branch=override_branch,
++          override_isolation_scope=override_isolation_scope,
++          resume_inputs=actual_resume_inputs,
++      )
++      return child_ctx
++
+     if hasattr(node, 'clone'):
+       target_node = node.clone(update={'name': name})
+       parent_agent = getattr(node, 'parent_agent', None)
+@@ -421,6 +618,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+         target_node.parent_agent = parent_agent
+     else:
+       target_node = node.model_copy(update={'name': name})
++
+     run.task = asyncio.create_task(
+         ctx._run_node_standalone(
+             target_node,
+@@ -430,7 +628,7 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+             use_sub_branch=use_sub_branch,
+             override_branch=override_branch,
+             override_isolation_scope=override_isolation_scope,
+-            resume_inputs=resume_inputs,
++            resume_inputs=actual_resume_inputs,
+         )
+     )
+     try:
+diff --git a/src/google/adk/workflow/_schedule_dynamic_node.py b/src/google/adk/workflow/_schedule_dynamic_node.py
+index a2f63512..10ed737c 100644
+--- a/src/google/adk/workflow/_schedule_dynamic_node.py
++++ b/src/google/adk/workflow/_schedule_dynamic_node.py
+@@ -36,6 +36,8 @@ class ScheduleDynamicNode(Protocol):
+   3. Resumption: Rehydrating state from session events when execution is
+      resumed after an interrupt, and resolving or propagating remaining
+      interrupts.
++  4. Agent Transfer: Following `transfer_to_agent` requests, running each
++     target agent in turn until one produces a terminal result.
+ 
+   Args:
+     ctx: The calling node's Context.
+@@ -53,6 +55,8 @@ class ScheduleDynamicNode(Protocol):
+     override_branch: Optional specific branch name to use, overriding defaults.
+     override_isolation_scope: Optional scope tag for the node's conversation
+       view, overriding the scope that would otherwise be computed for it.
++    resume_inputs: Optional inputs resolving interrupts raised by a previous
++      execution of the node.
+ 
+   Returns:
+     Awaitable[Context]: A future that resolves to the child node's Context,
+@@ -78,5 +82,6 @@ class ScheduleDynamicNode(Protocol):
+       use_sub_branch: bool = False,
+       override_branch: str | None = None,
+       override_isolation_scope: str | None = None,
++      resume_inputs: dict[str, Any] | None = None,
+   ) -> Awaitable[Context]:
+     ...
+diff --git a/tests/unittests/workflow/test_dynamic_node_executor.py b/tests/unittests/workflow/test_dynamic_node_executor.py
+index 32fdc3aa..2ffad079 100644
+--- a/tests/unittests/workflow/test_dynamic_node_executor.py
++++ b/tests/unittests/workflow/test_dynamic_node_executor.py
+@@ -32,8 +32,11 @@ from google.adk.workflow import FunctionNode
+ from google.adk.workflow import Workflow
+ from google.adk.workflow._dynamic_node_executor import run_node_internal
+ from google.adk.workflow._dynamic_node_executor import run_node_standalone
++from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler
+ from google.adk.workflow._errors import DynamicNodeFailError
+ from google.adk.workflow._errors import NodeInterruptedError
++from pydantic import BaseModel
++from pydantic import ValidationError
+ import pytest
+ 
+ 
+@@ -71,7 +74,6 @@ def _make_context(
+   )
+   ctx._node_rerun_on_resume = rerun_on_resume
+   ctx._workflow_scheduler = workflow_scheduler
+-  ctx._child_run_counters = {}
+   return ctx
+ 
+ 
+@@ -220,6 +222,42 @@ async def test_run_node_internal_workflow_scheduler_validates_numeric_run_id():
+   assert res == 'bypassed'
+ 
+ 
++async def test_run_node_internal_standalone_allows_numeric_run_id():
++  """Standalone dynamic runs allow explicit numeric run_ids across repeated calls."""
++  # Arrange
++  parent_ctx = _make_context(workflow_scheduler=None)
++  child_node = FunctionNode(
++      func=lambda: 'standalone_numeric_ok', name='child', rerun_on_resume=True
++  )
++
++  # Act - first call installs standalone scheduler with enable_replay=False
++  res1 = await run_node_internal(parent_ctx, child_node, run_id='123')
++  # Act - subsequent call on same parent_ctx still permits numeric run_id
++  res2 = await run_node_internal(parent_ctx, child_node, run_id='456')
++
++  # Assert
++  assert res1 == 'standalone_numeric_ok'
++  assert res2 == 'standalone_numeric_ok'
++
++
++async def test_run_node_internal_standalone_repeat_runs_default_run_id_to_1():
++  """Standalone dynamic runs always default run_id to '1' across repeated runs."""
++  # Arrange
++  parent_ctx = _make_context(workflow_scheduler=None)
++  child_node = FunctionNode(
++      func=lambda: 'ok', name='child', rerun_on_resume=True
++  )
++
++  # Act
++  child_ctx1 = await run_node_internal(parent_ctx, child_node, return_ctx=True)
++  child_ctx2 = await run_node_internal(parent_ctx, child_node, return_ctx=True)
++
++  # Assert: both runs default to '1', keeping node path identical to pre-refactor
++  assert child_ctx1.run_id == '1'
++  assert child_ctx2.run_id == '1'
++  assert child_ctx1.node_path == child_ctx2.node_path
++
++
+ async def test_run_node_internal_delegates_run_id_allocation_to_scheduler():
+   """Executor forwards run_id=None so the scheduler allocates sequential IDs.
+ 
+@@ -273,6 +311,51 @@ async def test_run_node_internal_propagates_child_error():
+     await run_node_internal(parent_ctx, child_node)
+ 
+ 
++async def test_run_node_internal_standalone_validation_error_surfaces_as_ctx_error():
++  """Standalone runs with bad input return a child Context with .error set when return_ctx=True."""
++
++  class _InputModel(BaseModel):
++    required_field: int
++
++  parent_ctx = _make_context()
++  child_node = FunctionNode(
++      func=lambda node_input: node_input,
++      name='schema_node',
++      rerun_on_resume=True,
++  )
++  child_node.input_schema = _InputModel
++
++  child_ctx = await run_node_internal(
++      parent_ctx, child_node, node_input='invalid_input', return_ctx=True
++  )
++
++  assert child_ctx.error is not None
++  assert isinstance(child_ctx.error, ValidationError)
++
++
++async def test_run_node_internal_standalone_validation_error_raises_fail_error():
++  """Standalone runs with bad input raise DynamicNodeFailError when return_ctx=False."""
++
++  class _InputModel(BaseModel):
++    required_field: int
++
++  parent_ctx = _make_context()
++  child_node = FunctionNode(
++      func=lambda node_input: node_input,
++      name='schema_node',
++      rerun_on_resume=True,
++  )
++  child_node.input_schema = _InputModel
++
++  with pytest.raises(
++      DynamicNodeFailError, match='Dynamic node schema_node failed'
++  ) as exc_info:
++    await run_node_internal(
++        parent_ctx, child_node, node_input='invalid_input', return_ctx=False
++    )
++  assert isinstance(exc_info.value.error, ValidationError)
++
++
+ async def test_run_node_internal_merges_interrupt_ids_and_raises(mocker):
+   """Interrupted child merges interrupt_ids into parent and raises NodeInterruptedError."""
+   # Arrange
+@@ -353,7 +436,7 @@ async def test_run_node_internal_raise_on_wait_raises_when_child_waiting(
+     )
+ 
+ 
+-async def test_run_node_internal_executes_sequential_agent_transfers():
++async def test_run_node_internal_executes_sequential_agent_transfers(mocker):
+   """run_node_internal loops through sequential agent transfers until terminal output."""
+   # Arrange
+   agent_b = LlmAgent(name='agent_b', rerun_on_resume=True)
+@@ -383,15 +466,17 @@ async def test_run_node_internal_executes_sequential_agent_transfers():
+   )
+   child_ctx_b.output = 'terminal_output'
+ 
+-  mock_scheduler = AsyncMock(side_effect=[child_ctx_a, child_ctx_b])
+-  root_ctx._workflow_scheduler = mock_scheduler
++  mock_run_standalone = mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[child_ctx_a, child_ctx_b],
++  )
+ 
+   # Act
+   result = await run_node_internal(root_ctx, agent_a, node_input='init')
+ 
+   # Assert
+   assert result == 'terminal_output'
+-  assert mock_scheduler.call_count == 2
++  assert mock_run_standalone.call_count == 2
+ 
+ 
+ async def test_run_node_standalone_runs_node_directly():
+@@ -436,7 +521,9 @@ async def test_run_node_standalone_passes_resume_inputs_to_node_runner():
+   assert result_ctx.resume_inputs == {'intr_key': 'intr_val'}
+ 
+ 
+-async def test_run_node_internal_parent_transfer_routes_to_parent_agent():
++async def test_run_node_internal_parent_transfer_routes_to_parent_agent(
++    mocker,
++):
+   """Parent transfer routes execution to parent agent climbing up the context tree."""
+   # Arrange
+   child = LlmAgent(name='child', rerun_on_resume=True)
+@@ -446,7 +533,6 @@ async def test_run_node_internal_parent_transfer_routes_to_parent_agent():
+   parent.parent_agent = root
+ 
+   root_ctx = _make_context(node=root)
+-  root_ctx._child_run_counters = {'parent': 1}
+ 
+   parent_ctx = Context(
+       root_ctx._invocation_context,
+@@ -454,11 +540,6 @@ async def test_run_node_internal_parent_transfer_routes_to_parent_agent():
+       node=parent,
+       run_id='1',
+   )
+-  parent_ctx._child_run_counters = {'child': 1}
+-
+-  mock_scheduler = AsyncMock()
+-  root_ctx._workflow_scheduler = mock_scheduler
+-  parent_ctx._workflow_scheduler = mock_scheduler
+ 
+   child_ctx = Context(
+       root_ctx._invocation_context,
+@@ -477,7 +558,10 @@ async def test_run_node_internal_parent_transfer_routes_to_parent_agent():
+   )
+   parent_ctx2.output = 'parent_output'
+ 
+-  mock_scheduler.side_effect = [child_ctx, parent_ctx2]
++  mock_standalone = mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[child_ctx, parent_ctx2],
++  )
+ 
+   # Act
+   result = await run_node_internal(
+@@ -486,15 +570,15 @@ async def test_run_node_internal_parent_transfer_routes_to_parent_agent():
+ 
+   # Assert
+   assert result == 'parent_output'
+-  assert mock_scheduler.call_count == 2
+-  calls = mock_scheduler.call_args_list
+-  assert calls[0][0][0] is parent_ctx
+-  assert calls[0][0][1].name == child.name
+-  assert calls[0][1].get('use_as_output') is True
++  assert mock_standalone.call_count == 2
++  calls = mock_standalone.call_args_list
++  assert calls[0].args[0] is parent_ctx
++  assert calls[0].args[1].name == child.name
++  assert calls[0].kwargs.get('use_as_output') is True
+ 
+-  assert calls[1][0][0] is root_ctx
+-  assert calls[1][0][1].name == parent.name
+-  assert calls[1][1].get('use_as_output') is False
++  assert calls[1].args[0] is root_ctx
++  assert calls[1].args[1].name == parent.name
++  assert calls[1].kwargs.get('use_as_output') is False
+ 
+ 
+ async def test_run_node_internal_standalone_sibling_transfer(mocker):
+@@ -509,7 +593,6 @@ async def test_run_node_internal_standalone_sibling_transfer(mocker):
+   agent_b.parent_agent = root
+ 
+   root_ctx = _make_context(node=root)
+-  root_ctx._child_run_counters = {}
+   root_ctx._workflow_scheduler = None
+ 
+   child_ctx_a = Context(
+@@ -542,7 +625,7 @@ async def test_run_node_internal_standalone_sibling_transfer(mocker):
+   assert mock_run_standalone.call_count == 2
+ 
+ 
+-async def test_run_node_internal_child_transfer_routes_downward():
++async def test_run_node_internal_child_transfer_routes_downward(mocker):
+   """Child transfer routes execution to a sub-agent downward in the agent hierarchy."""
+   # Arrange
+   child = LlmAgent(name='child', rerun_on_resume=True)
+@@ -550,8 +633,6 @@ async def test_run_node_internal_child_transfer_routes_downward():
+   child.parent_agent = parent
+ 
+   parent_ctx = _make_context(node=None)
+-  mock_scheduler = AsyncMock()
+-  parent_ctx._workflow_scheduler = mock_scheduler
+ 
+   parent_run_ctx = Context(
+       parent_ctx._invocation_context,
+@@ -570,7 +651,10 @@ async def test_run_node_internal_child_transfer_routes_downward():
+   )
+   child_run_ctx.output = 'child_output'
+ 
+-  mock_scheduler.side_effect = [parent_run_ctx, child_run_ctx]
++  mock_standalone = mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[parent_run_ctx, child_run_ctx],
++  )
+ 
+   # Act
+   result = await run_node_internal(
+@@ -579,15 +663,15 @@ async def test_run_node_internal_child_transfer_routes_downward():
+ 
+   # Assert
+   assert result == 'child_output'
+-  assert mock_scheduler.call_count == 2
+-  calls = mock_scheduler.call_args_list
+-  assert calls[0][0][0] is parent_ctx
+-  assert calls[0][0][1].name == parent.name
+-  assert calls[1][0][0] is parent_run_ctx
+-  assert calls[1][0][1].name == child.name
++  assert mock_standalone.call_count == 2
++  calls = mock_standalone.call_args_list
++  assert calls[0].args[0] is parent_ctx
++  assert calls[0].args[1].name == parent.name
++  assert calls[1].args[0] is parent_run_ctx
++  assert calls[1].args[1].name == child.name
+ 
+ 
+-async def test_run_node_internal_three_layer_transfer_round_trip():
++async def test_run_node_internal_three_layer_transfer_round_trip(mocker):
+   """Verifies 3-layer round trip transfer (Root -> Child -> Grandchild -> Child -> Root)."""
+   # Arrange
+   grandchild = LlmAgent(name='grandchild', rerun_on_resume=True)
+@@ -597,8 +681,6 @@ async def test_run_node_internal_three_layer_transfer_round_trip():
+   child.parent_agent = root
+ 
+   root_ctx = _make_context(node=None)
+-  mock_scheduler = AsyncMock()
+-  root_ctx._workflow_scheduler = mock_scheduler
+ 
+   root_run_ctx = Context(
+       root_ctx._invocation_context,
+@@ -637,29 +719,34 @@ async def test_run_node_internal_three_layer_transfer_round_trip():
+   )
+   root_run_ctx2.output = 'final_root_output'
+ 
+-  mock_scheduler.side_effect = [
+-      root_run_ctx,
+-      child_run_ctx,
+-      grandchild_run_ctx,
+-      child_run_ctx2,
+-      root_run_ctx2,
+-  ]
++  mock_standalone = mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[
++          root_run_ctx,
++          child_run_ctx,
++          grandchild_run_ctx,
++          child_run_ctx2,
++          root_run_ctx2,
++      ],
++  )
+ 
+   # Act
+   result = await run_node_internal(root_ctx, root, node_input='start')
+ 
+   # Assert
+   assert result == 'final_root_output'
+-  assert mock_scheduler.call_count == 5
+-  calls = mock_scheduler.call_args_list
+-  assert calls[0][0][0] is root_ctx
+-  assert calls[1][0][0] is root_run_ctx
+-  assert calls[2][0][0] is child_run_ctx
+-  assert calls[3][0][0] is root_run_ctx
+-  assert calls[4][0][0] is root_ctx
++  assert mock_standalone.call_count == 5
++  calls = mock_standalone.call_args_list
++  assert calls[0].args[0] is root_ctx
++  assert calls[1].args[0] is root_run_ctx
++  assert calls[2].args[0] is child_run_ctx
++  assert calls[3].args[0] is root_run_ctx
++  assert calls[4].args[0] is root_ctx
+ 
+ 
+-async def test_run_node_internal_transfer_preserves_use_as_output_for_original_context():
++async def test_run_node_internal_transfer_preserves_use_as_output_for_original_context(
++    mocker,
++):
+   """Verifies use_as_output is preserved when transferring back to the initial context."""
+   # Arrange
+   child = LlmAgent(name='child', rerun_on_resume=True)
+@@ -667,8 +754,6 @@ async def test_run_node_internal_transfer_preserves_use_as_output_for_original_c
+   child.parent_agent = root
+ 
+   root_ctx = _make_context(node=None)
+-  mock_scheduler = AsyncMock()
+-  root_ctx._workflow_scheduler = mock_scheduler
+ 
+   root_run_ctx1 = Context(
+       root_ctx._invocation_context,
+@@ -693,11 +778,14 @@ async def test_run_node_internal_transfer_preserves_use_as_output_for_original_c
+   )
+   root_run_ctx2.output = 'final_output'
+ 
+-  mock_scheduler.side_effect = [
+-      root_run_ctx1,
+-      child_run_ctx,
+-      root_run_ctx2,
+-  ]
++  mock_standalone = mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[
++          root_run_ctx1,
++          child_run_ctx,
++          root_run_ctx2,
++      ],
++  )
+ 
+   # Act
+   result = await run_node_internal(
+@@ -706,8 +794,264 @@ async def test_run_node_internal_transfer_preserves_use_as_output_for_original_c
+ 
+   # Assert
+   assert result == 'final_output'
+-  assert mock_scheduler.call_count == 3
+-  calls = mock_scheduler.call_args_list
+-  assert calls[0][1].get('use_as_output') is True
+-  assert calls[1][1].get('use_as_output') is False
+-  assert calls[2][1].get('use_as_output') is True
++  assert mock_standalone.call_count == 3
++  calls = mock_standalone.call_args_list
++  assert calls[0].kwargs.get('use_as_output') is True
++  assert calls[1].kwargs.get('use_as_output') is False
++  assert calls[2].kwargs.get('use_as_output') is True
++
++
++async def test_run_node_internal_raise_on_wait_follows_transfer_target(mocker):
++  """raise_on_wait inspects the agent that actually ran, not the first one."""
++  # Arrange
++  agent_b = LlmAgent(name='agent_b', rerun_on_resume=True)
++  agent_b.wait_for_output = True
++  agent_a = LlmAgent(name='agent_a', rerun_on_resume=True)
++  root = LlmAgent(
++      name='root', sub_agents=[agent_a, agent_b], rerun_on_resume=True
++  )
++  agent_a.parent_agent = root
++  agent_b.parent_agent = root
++
++  root_ctx = _make_context(node=root)
++
++  child_ctx_a = Context(
++      invocation_context=root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=agent_a,
++      run_id='1',
++      event_actions=EventActions(transfer_to_agent='agent_b'),
++  )
++  # agent_b is waiting: it produced no output and requested no further
++  # transfer. agent_a, the originally requested node, is not waiting.
++  child_ctx_b = Context(
++      invocation_context=root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=agent_b,
++      run_id='1',
++      event_actions=EventActions(),
++  )
++  child_ctx_b.output = None
++
++  mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[child_ctx_a, child_ctx_b],
++  )
++
++  # Act & Assert
++  with pytest.raises(NodeInterruptedError):
++    await run_node_internal(
++        root_ctx, agent_a, node_input='init', raise_on_wait=True
++    )
++
++
++async def test_run_node_internal_default_scheduler_skips_event_replay(mocker):
++  """The scheduler used by the executor does not scan session events and leaves ctx untouched."""
++  # Arrange
++  parent_ctx = _make_context()
++  assert parent_ctx._workflow_scheduler is None
++  child_node = FunctionNode(
++      func=lambda node_input: f'hello {node_input}',
++      name='greeter',
++      rerun_on_resume=True,
++  )
++  mock_rehydrate = mocker.patch(
++      'google.adk.workflow._dynamic_node_scheduler.DynamicNodeScheduler'
++      '._rehydrate_from_events'
++  )
++
++  # Act
++  result = await run_node_internal(parent_ctx, child_node, node_input='world')
++
++  # Assert
++  assert result == 'hello world'
++  mock_rehydrate.assert_not_called()
++  # The executor uses a throwaway scheduler without attaching it to the context,
++  # keeping parent_ctx._workflow_scheduler strictly None outside of workflows.
++  assert parent_ctx._workflow_scheduler is None
++
++
++async def test_run_node_internal_transfer_defers_to_target_parent_scheduler(
++    mocker,
++):
++  """A transfer hands the chain to the scheduler owning the target's parent."""
++  # Arrange
++  child = LlmAgent(name='child', rerun_on_resume=True)
++  parent = LlmAgent(name='parent', sub_agents=[child], rerun_on_resume=True)
++  root = LlmAgent(name='root', sub_agents=[parent], rerun_on_resume=True)
++  child.parent_agent = parent
++  parent.parent_agent = root
++
++  root_ctx = _make_context(node=root)
++  parent_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=parent,
++      run_id='1',
++  )
++
++  child_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=parent_ctx,
++      node=child,
++      run_id='1',
++      event_actions=EventActions(transfer_to_agent='parent'),
++  )
++  parent_ctx2 = Context(
++      root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=parent,
++      run_id='2',
++      event_actions=EventActions(),
++  )
++  parent_ctx2.output = 'parent_output'
++
++  # root_ctx owns a different scheduler; installed after parent_ctx is built
++  # so parent_ctx does not inherit it and gets the transfer-only default.
++  root_scheduler = MagicMock(spec=DynamicNodeScheduler)
++  root_scheduler._execute_step = AsyncMock(return_value=parent_ctx2)
++  root_ctx._workflow_scheduler = root_scheduler
++
++  mock_standalone = mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      return_value=child_ctx,
++  )
++
++  # Act
++  result = await run_node_internal(parent_ctx, child, node_input='child_input')
++
++  # Assert
++  assert result == 'parent_output'
++  # The hop after the transfer went through root_ctx's scheduler, not the
++  # one installed on parent_ctx.
++  assert mock_standalone.call_count == 1
++  root_scheduler._execute_step.assert_awaited_once()
++  assert root_scheduler._execute_step.await_args.args[0] is root_ctx
++  assert root_scheduler._execute_step.await_args.args[1] is parent
++
++
++async def test_run_node_internal_transfer_restores_use_as_output_on_hop_back_to_calling_ctx(
++    mocker,
++):
++  """A transfer chain that leaves the calling context and hops back restores use_as_output."""
++  # Arrange: root -> parent -> [child1, child2]
++  child1 = LlmAgent(name='child1', rerun_on_resume=True)
++  child2 = LlmAgent(name='child2', rerun_on_resume=True)
++  parent = LlmAgent(
++      name='parent', sub_agents=[child1, child2], rerun_on_resume=True
++  )
++  root = LlmAgent(name='root', sub_agents=[parent], rerun_on_resume=True)
++  child1.parent_agent = parent
++  child2.parent_agent = parent
++  parent.parent_agent = root
++
++  root_ctx = _make_context(node=root)
++  parent_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=parent,
++      run_id='1',
++      event_actions=EventActions(transfer_to_agent='child2'),
++  )
++
++  child1_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=parent_ctx,
++      node=child1,
++      run_id='1',
++      event_actions=EventActions(transfer_to_agent='parent'),
++  )
++  child2_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=parent_ctx,
++      node=child2,
++      run_id='1',
++      event_actions=EventActions(),
++  )
++  child2_ctx.output = 'final_output'
++
++  # root_ctx has a different scheduler
++  root_scheduler = MagicMock(spec=DynamicNodeScheduler)
++  root_scheduler._execute_step = AsyncMock(return_value=parent_ctx)
++  root_ctx._workflow_scheduler = root_scheduler
++
++  # parent_ctx's standalone runs: child1 then child2
++  mock_standalone = mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[child1_ctx, child2_ctx],
++  )
++
++  # Act
++  result = await run_node_internal(
++      parent_ctx, child1, node_input='init', use_as_output=True
++  )
++
++  # Assert
++  assert result == 'final_output'
++  # Hop 1 (child1 on parent_ctx): use_as_output=True
++  assert mock_standalone.call_args_list[0].kwargs['use_as_output'] is True
++  # Hop 2 (parent on root_ctx via root_scheduler): use_as_output=False
++  root_scheduler._execute_step.assert_awaited_once()
++  assert (
++      root_scheduler._execute_step.await_args.kwargs['use_as_output'] is False
++  )
++  # Hop 3 (child2 hopped back to parent_ctx): use_as_output restored to True!
++  assert mock_standalone.call_args_list[1].kwargs['use_as_output'] is True
++
++
++async def test_run_node_internal_transfer_interrupt_lands_on_calling_ctx(
++    mocker,
++):
++  """Interrupts after an upward transfer reach the ctx the caller reads.
++
++  NodeRunner swallows NodeInterruptedError and relies on the calling node's
++  own Context already carrying the IDs, so they must land there rather than
++  on the transfer target's parent context.
++  """
++  # Arrange
++  child = LlmAgent(name='child', rerun_on_resume=True)
++  parent = LlmAgent(name='parent', sub_agents=[child], rerun_on_resume=True)
++  root = LlmAgent(name='root', sub_agents=[parent], rerun_on_resume=True)
++  child.parent_agent = parent
++  parent.parent_agent = root
++
++  root_ctx = _make_context(node=root)
++  parent_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=parent,
++      run_id='1',
++  )
++
++  child_ctx = Context(
++      root_ctx._invocation_context,
++      parent_ctx=parent_ctx,
++      node=child,
++      run_id='1',
++      event_actions=EventActions(transfer_to_agent='parent'),
++  )
++  # The transfer target interrupts, e.g. it asked the user a question.
++  parent_ctx2 = Context(
++      root_ctx._invocation_context,
++      parent_ctx=root_ctx,
++      node=parent,
++      run_id='2',
++      event_actions=EventActions(),
++  )
++  parent_ctx2._interrupt_ids.add('ask_user')
++
++  mocker.patch(
++      'google.adk.workflow._dynamic_node_executor.run_node_standalone',
++      side_effect=[child_ctx, parent_ctx2],
++  )
++
++  # Act & Assert
++  with pytest.raises(NodeInterruptedError):
++    await run_node_internal(parent_ctx, child, node_input='child_input')
++
++  # The calling node's ctx carries the interrupt, so its NodeRunner reports
++  # it as WAITING instead of falsely COMPLETED.
++  assert 'ask_user' in parent_ctx.interrupt_ids
++  # root_ctx is the transfer target's parent, not the caller; nothing reads
++  # its interrupt IDs on this path.
++  assert 'ask_user' not in root_ctx.interrupt_ids
+diff --git a/tests/unittests/workflow/test_dynamic_node_scheduler.py b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+index a1f5dc52..2a1da97f 100644
+--- a/tests/unittests/workflow/test_dynamic_node_scheduler.py
++++ b/tests/unittests/workflow/test_dynamic_node_scheduler.py
+@@ -22,8 +22,10 @@ from unittest.mock import AsyncMock
+ from unittest.mock import MagicMock
+ 
+ from google.adk.agents.context import Context
++from google.adk.agents.llm_agent import LlmAgent
+ from google.adk.events.event import Event
+ from google.adk.events.event import NodeInfo
++from google.adk.events.event_actions import EventActions
+ from google.adk.workflow._base_node import BaseNode
+ from google.adk.workflow._dynamic_node_scheduler import DynamicNodeRun
+ from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler
+@@ -62,7 +64,6 @@ def _make_parent_ctx(events=None):
+   ctx._workflow_scheduler = None
+   ctx._output_for_ancestors = []
+   ctx._output_delegated = False
+-  ctx._child_run_counters = {}
+ 
+   return ctx, collected
+ 
+@@ -987,6 +988,57 @@ async def test_dynamic_node_scheduler_auto_generates_sequential_run_id():
+   assert state.get_run_counter('worker', parent_path=ctx.node_path) == 2
+ 
+ 
++@pytest.mark.asyncio
++async def test_dynamic_node_scheduler_standalone_defaults_run_id_to_1():
++  """When enable_replay=False, DynamicNodeScheduler defaults run_id to '1' without incrementing state."""
++
++  class SimpleNode(BaseNode):
++
++    async def _run_impl(self, *, ctx, node_input):
++      yield f'out: {node_input}'
++
++  ctx, _ = _make_parent_ctx()
++  state = DynamicNodeState()
++  scheduler = DynamicNodeScheduler(state=state, enable_replay=False)
++
++  mock_child_ctx1 = MagicMock(spec=Context)
++  mock_child_ctx1.error = None
++  mock_child_ctx1.interrupt_ids = set()
++  mock_child_ctx1.output = 'out: 1'
++  mock_child_ctx1.actions = MagicMock()
++  mock_child_ctx1.actions.transfer_to_agent = None
++
++  mock_child_ctx2 = MagicMock(spec=Context)
++  mock_child_ctx2.error = None
++  mock_child_ctx2.interrupt_ids = set()
++  mock_child_ctx2.output = 'out: 2'
++  mock_child_ctx2.actions = MagicMock()
++  mock_child_ctx2.actions.transfer_to_agent = None
++
++  ctx._run_node_standalone = AsyncMock(
++      side_effect=[mock_child_ctx1, mock_child_ctx2]
++  )
++
++  node = SimpleNode(name='worker')
++
++  # First execution without run_id -> defaults to '1'
++  await scheduler(ctx, node, 'task1', node_name='worker')
++  assert ctx._run_node_standalone.call_count == 1
++  assert ctx._run_node_standalone.call_args_list[0].kwargs.get('run_id') == '1'
++  # Node is passed through directly without cloning
++  assert ctx._run_node_standalone.call_args_list[0].args[0] is node
++
++  # Second execution of same node without run_id -> still '1'
++  await scheduler(ctx, node, 'task2', node_name='worker')
++  assert ctx._run_node_standalone.call_count == 2
++  assert ctx._run_node_standalone.call_args_list[1].kwargs.get('run_id') == '1'
++  assert ctx._run_node_standalone.call_args_list[1].args[0] is node
++
++  # State counters and runs remain empty with replay off
++  assert not state.run_counters
++  assert not state.runs
++
++
+ @pytest.mark.asyncio
+ async def test_dynamic_node_state_maintains_independent_run_counters():
+   """DynamicNodeState maintains independent counters for different nodes and parent paths."""
+@@ -1055,3 +1107,113 @@ async def test_static_and_dynamic_node_sharing_a_name_do_not_collide():
+       == '3'
+   )
+   assert loop_state.run_counters[ctx.node_path] == {'worker': 3}
++
++
++@pytest.mark.asyncio
++async def test_dynamic_node_scheduler_handles_agent_transfer_loop():
++  """DynamicNodeScheduler loops through sequential agent transfers natively."""
++  agent_b = LlmAgent(name='agent_b', rerun_on_resume=True)
++  agent_a = LlmAgent(name='agent_a', rerun_on_resume=True)
++  root = LlmAgent(
++      name='root', sub_agents=[agent_a, agent_b], rerun_on_resume=True
++  )
++  agent_a.parent_agent = root
++  agent_b.parent_agent = root
++
++  ctx, _ = _make_parent_ctx()
++  ctx.node = root
++  state = DynamicNodeState()
++  scheduler = DynamicNodeScheduler(state=state)
++
++  child_ctx_a = MagicMock(spec=Context)
++  child_ctx_a.error = None
++  child_ctx_a.interrupt_ids = set()
++  child_ctx_a.actions = EventActions(transfer_to_agent='agent_b')
++  child_ctx_a.output = None
++
++  child_ctx_b = MagicMock(spec=Context)
++  child_ctx_b.error = None
++  child_ctx_b.interrupt_ids = set()
++  child_ctx_b.actions = EventActions()
++  child_ctx_b.output = 'transferred_result'
++
++  ctx._run_node_standalone = AsyncMock(side_effect=[child_ctx_a, child_ctx_b])
++
++  final_ctx = await scheduler(
++      ctx, agent_a, 'initial_input', node_name='agent_a'
++  )
++
++  assert final_ctx is child_ctx_b
++  assert final_ctx.output == 'transferred_result'
++  assert ctx._run_node_standalone.call_count == 2
++  # First hop
++  assert ctx._run_node_standalone.call_args_list[0].kwargs.get('run_id') == '1'
++  # Second hop
++  assert ctx._run_node_standalone.call_args_list[1].kwargs.get('run_id') == '1'
++  assert state.get_run_counter('agent_a', parent_path=ctx.node_path) == 1
++  assert state.get_run_counter('agent_b', parent_path=ctx.node_path) == 1
++
++
++@pytest.mark.asyncio
++async def test_dynamic_node_scheduler_transfer_stops_on_interrupt():
++  """DynamicNodeScheduler stops transferring and returns context if target interrupts."""
++  agent_b = LlmAgent(name='agent_b', rerun_on_resume=True)
++  agent_a = LlmAgent(name='agent_a', rerun_on_resume=True)
++  root = LlmAgent(
++      name='root', sub_agents=[agent_a, agent_b], rerun_on_resume=True
++  )
++  agent_a.parent_agent = root
++  agent_b.parent_agent = root
++
++  ctx, _ = _make_parent_ctx()
++  ctx.node = root
++  state = DynamicNodeState()
++  scheduler = DynamicNodeScheduler(state=state)
++
++  child_ctx_a = MagicMock(spec=Context)
++  child_ctx_a.error = None
++  child_ctx_a.interrupt_ids = set()
++  child_ctx_a.actions = EventActions(transfer_to_agent='agent_b')
++  child_ctx_a.output = None
++
++  child_ctx_b = MagicMock(spec=Context)
++  child_ctx_b.error = None
++  child_ctx_b.interrupt_ids = {'hitl_1'}
++  child_ctx_b.actions = EventActions()
++  child_ctx_b.output = None
++
++  ctx._run_node_standalone = AsyncMock(side_effect=[child_ctx_a, child_ctx_b])
++
++  final_ctx = await scheduler(
++      ctx, agent_a, 'initial_input', node_name='agent_a'
++  )
++
++  assert final_ctx is child_ctx_b
++  assert 'hitl_1' in final_ctx.interrupt_ids
++  assert 'hitl_1' in state.interrupt_ids
++
++
++@pytest.mark.asyncio
++async def test_dynamic_node_scheduler_transfer_raises_on_invalid_target():
++  """DynamicNodeScheduler raises ValueError when transferring to an unknown agent."""
++  agent_a = LlmAgent(name='agent_a', rerun_on_resume=True)
++  root = LlmAgent(name='root', sub_agents=[agent_a], rerun_on_resume=True)
++  agent_a.parent_agent = root
++
++  ctx, _ = _make_parent_ctx()
++  ctx.node = root
++  state = DynamicNodeState()
++  scheduler = DynamicNodeScheduler(state=state)
++
++  child_ctx_a = MagicMock(spec=Context)
++  child_ctx_a.error = None
++  child_ctx_a.interrupt_ids = set()
++  child_ctx_a.actions = EventActions(transfer_to_agent='nonexistent_agent')
++  child_ctx_a.output = None
++
++  ctx._run_node_standalone = AsyncMock(return_value=child_ctx_a)
++
++  with pytest.raises(
++      ValueError, match="Transfer target agent 'nonexistent_agent' not found."
++  ):
++    await scheduler(ctx, agent_a, 'input', node_name='agent_a')

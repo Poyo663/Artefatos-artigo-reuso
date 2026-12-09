@@ -1,0 +1,215 @@
+diff --git a/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.json b/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.json
+index 30cfa9c9d6..1e0c115d6c 100644
+--- a/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.json
++++ b/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.json
+@@ -7,6 +7,9 @@
+  "engine": "InnoDB",
+  "field_order": [
+   "doc_type",
++  "column_break_mylv",
++  "filename",
++  "section_break_ohzq",
+   "db_tables",
+   "amended_from"
+  ],
+@@ -33,13 +36,26 @@
+    "print_hide": 1,
+    "read_only": 1,
+    "search_index": 1
++  },
++  {
++   "fieldname": "column_break_mylv",
++   "fieldtype": "Column Break"
++  },
++  {
++   "fieldname": "filename",
++   "fieldtype": "Data",
++   "label": "Filename"
++  },
++  {
++   "fieldname": "section_break_ohzq",
++   "fieldtype": "Section Break"
+   }
+  ],
+  "grid_page_length": 50,
+  "index_web_pages_for_search": 1,
+  "is_submittable": 1,
+  "links": [],
+- "modified": "2026-06-04 13:39:17.446980",
++ "modified": "2026-06-04 15:58:58.280726",
+  "modified_by": "Administrator",
+  "module": "Core",
+  "name": "DuckDB Sync Log",
+diff --git a/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.py b/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.py
+index 6ba9aa3809..cea63c9f57 100644
+--- a/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.py
++++ b/frappe/core/doctype/duckdb_sync_log/duckdb_sync_log.py
+@@ -3,6 +3,8 @@
+ 
+ import frappe
+ from frappe import qb
++from frappe.database.duckdb.database import get_duckdb
++from frappe.database.duckdb.schema import DuckDBTable
+ from frappe.model.document import Document
+ 
+ 
+@@ -19,12 +21,16 @@ class DuckDBSyncLog(Document):
+ 		amended_from: DF.Link | None
+ 		db_tables: DF.Table[DuckDBSyncLogItem]
+ 		doc_type: DF.Link | None
++		filename: DF.Data | None
+ 	# end: auto-generated types
+ 
+ 	_DOCTYPE_NAME = "DuckDB Sync Log"
+ 
+ 	def before_save(self):
+-		self.append("db_tables", {"table": f"tab{self.doc_type}"})
++		filename = self.doc_type.lower().replace(" ", "_")
++		self.filename = f"{frappe.conf.db_name}_{filename}.duckdb"
++
++		self.append("db_tables", {"table": self.doc_type})
+ 		df = qb.DocType("DocField")
+ 		if (
+ 			res := qb.from_(df)
+@@ -33,4 +39,28 @@ class DuckDBSyncLog(Document):
+ 			.run()
+ 		):
+ 			for tb in res:
+-				self.append("db_tables", {"table": f"tab{tb[0]}"})
++				self.append("db_tables", {"table": tb[0]})
++
++	def on_submit(self):
++		self.sync()
++
++	def get_duckdb_conn(self):
++		return get_duckdb(False, frappe.conf.db_name, self.filename)
++
++	def sync(self):
++		duck_conn = self.get_duckdb_conn()
++		# create non-existent tables
++		existing = set([x[0] for x in duck_conn.sql("show tables").fetchall()])
++
++		for x in self.db_tables:
++			ddbt = DuckDBTable(x.table)
++			if ddbt.table_name not in existing:
++				ddbt.sync(duck_conn)
++		duck_conn.close()
++		# frappe.enqueue(
++		# 	method="frappe.database.duckdb.database.sync_data",
++		# 	timeout="300",
++		# 	is_async=True,
++		# 	enqueue_after_commit=True,
++		# )
++		# frappe.toast("Data sync started")
+diff --git a/frappe/database/__init__.py b/frappe/database/__init__.py
+index 7cf146f575..8eafeeed34 100644
+--- a/frappe/database/__init__.py
++++ b/frappe/database/__init__.py
+@@ -90,20 +90,13 @@ def get_db(socket=None, host=None, user=None, password=None, port=None, cur_db_n
+ 		)
+ 
+ 
+-def get_duckdb(read_only=True):
++def get_duckdb(read_only=True, db_name=None, filename=None):
+ 	import duckdb
+ 
+-	import frappe
+-
+-	db_name = frappe.conf.db_name
+-	duckdb_conn = duckdb.connect(f"{db_name}.duckdb", read_only=read_only)
++	if not filename or not db_name:
++		return
+ 
+-	# Initialize
+-	databases = [x[0] for x in duckdb_conn.sql("show databases;").fetchall()]
+-	if db_name not in databases:
+-		duckdb_conn.sql(f"create database {db_name}")
+-	duckdb_conn.sql(f"use {db_name}")
+-	return duckdb_conn
++	return duckdb.connect(f"{filename}", read_only=read_only)
+ 
+ 
+ def get_command(
+diff --git a/frappe/database/duckdb/schema.py b/frappe/database/duckdb/schema.py
+index 1a51d98a07..ea5bdf2fbe 100644
+--- a/frappe/database/duckdb/schema.py
++++ b/frappe/database/duckdb/schema.py
+@@ -61,20 +61,31 @@ class DuckDBColumn(DbColumn):
+ 
+ 
+ class DuckDBTable(DBTable):
+-	def is_new(self):
+-		tables = [x[0] for x in frappe.duckdb.sql("show tables").fetchall()]
++	def is_new(self, conn):
++		tables = [x[0] for x in conn.sql("show tables").fetchall()]
+ 		return self.table_name not in tables
+ 
+-	def sync(self):
++	def sync(self, conn):
+ 		if self.meta.get("is_virtual"):
+ 			# no schema to sync for virtual doctypes
+ 			return
+-		if self.is_new():
+-			self.create()
++		if self.is_new(conn):
++			self.create(conn)
+ 		else:
+ 			frappe.client_cache.delete_value(f"table_columns::{self.table_name}")
+ 			self.alter()
+ 
++	def get_column_definitions(self):
++		column_list = [*frappe.db.DEFAULT_COLUMNS]
++		ret = []
++		for k in list(self.columns):
++			if k not in column_list:
++				d = self.columns[k].get_definition()
++				if d:
++					ret.append('"' + k + '" ' + d)
++					column_list.append(k)
++		return ret
++
+ 	def get_columns_from_docfields(self):
+ 		"""
+ 		get columns from docfields and custom fields
+@@ -109,26 +120,7 @@ class DuckDBTable(DBTable):
+ 				not_nullable=field.get("not_nullable"),
+ 			)
+ 
+-	def get_column_definitions(self):
+-		column_list = [*frappe.db.DEFAULT_COLUMNS]
+-
+-		ret = []
+-
+-		# maintain field order from mariadb
+-		column_order_in_db = frappe.db.sql(
+-			f"select column_name from information_schema.columns where table_schema = '{frappe.conf.db_name}' and table_name ='{self.table_name}' order by ordinal_position;",
+-			pluck="column_name",
+-		)[7:]
+-
+-		for k in column_order_in_db:
+-			if k not in column_list:
+-				d = self.columns[k].get_definition()
+-				if d:
+-					ret.append(k + " " + d)
+-					column_list.append(k)
+-		return ret
+-
+-	def create(self):
++	def create(self, conn):
+ 		additional_definitions = []
+ 		varchar_len = frappe.db.VARCHAR_LEN
+ 		name_column = f"name varchar({varchar_len}) primary key"
+@@ -144,7 +136,6 @@ class DuckDBTable(DBTable):
+ 				f"parent varchar({varchar_len})",
+ 				f"parentfield varchar({varchar_len})",
+ 				f"parenttype varchar({varchar_len})",
+-				"index parent(parent)",
+ 			]
+ 		additional_definitions = ",\n".join(additional_definitions)
+ 
+@@ -160,4 +151,4 @@ class DuckDBTable(DBTable):
+ 			{additional_definitions})
+ 			"""
+ 
+-		frappe.duckdb.sql(query)
++		conn.sql(query)

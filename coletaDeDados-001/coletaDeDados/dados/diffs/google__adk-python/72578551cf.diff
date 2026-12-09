@@ -1,0 +1,176 @@
+diff --git a/src/google/adk/integrations/agent_registry/agent_registry.py b/src/google/adk/integrations/agent_registry/agent_registry.py
+index 1490292d..d815542e 100644
+--- a/src/google/adk/integrations/agent_registry/agent_registry.py
++++ b/src/google/adk/integrations/agent_registry/agent_registry.py
+@@ -31,7 +31,6 @@ from typing import List
+ from typing import Literal
+ from typing import Mapping
+ from typing import TypedDict
+-from urllib.parse import urlparse
+ 
+ from google.adk.agents.readonly_context import ReadonlyContext
+ from google.adk.auth.auth_credential import AuthCredential
+@@ -286,17 +285,6 @@ class Endpoint(TypedDict, total=False):
+   attributes: Dict[str, Any]
+ 
+ 
+-def _is_google_api(url: str) -> bool:
+-  """Checks if the given URL points to a Google API endpoint over https."""
+-  parsed_url = urlparse(url)
+-  if parsed_url.scheme != "https" or not parsed_url.hostname:
+-    return False
+-  return (
+-      parsed_url.hostname == "googleapis.com"
+-      or parsed_url.hostname.endswith(".googleapis.com")
+-  )
+-
+-
+ def _update_time_key(binding: Dict[str, Any]) -> tuple[str, str]:
+   """Returns a sort key for a binding's `updateTime`, which is always in UTC."""
+   # The fraction has 0, 3, 6 or 9 digits, so pad it before comparing.
+@@ -843,7 +831,7 @@ class AgentRegistry:
+       if (
+           not auth_scheme
+           and not auth_credential
+-          and _is_google_api(endpoint_uri)
++          and _mtls_utils.is_googleapis_url(endpoint_uri)
+       ):
+         headers.update(await asyncio.to_thread(self._get_auth_headers))
+       if self._header_provider:
+diff --git a/src/google/adk/integrations/api_registry/api_registry.py b/src/google/adk/integrations/api_registry/api_registry.py
+index a18cbfd7..8577f35c 100644
+--- a/src/google/adk/integrations/api_registry/api_registry.py
++++ b/src/google/adk/integrations/api_registry/api_registry.py
+@@ -17,7 +17,6 @@ from __future__ import annotations
+ import os
+ from typing import Any
+ from typing import Callable
+-from urllib.parse import urlparse
+ import warnings
+ 
+ from google.adk.agents.readonly_context import ReadonlyContext
+@@ -52,17 +51,6 @@ def _get_api_registry_url(client_cert_source: Any | None = None) -> str:
+   return API_REGISTRY_URL
+ 
+ 
+-def _is_google_api(url: str) -> bool:
+-  """Checks if the given URL points to a Google API endpoint over https."""
+-  parsed_url = urlparse(url)
+-  if parsed_url.scheme != "https" or not parsed_url.hostname:
+-    return False
+-  return (
+-      parsed_url.hostname == "googleapis.com"
+-      or parsed_url.hostname.endswith(".googleapis.com")
+-  )
+-
+-
+ class ApiRegistry:
+   """[DEPRECATED] Registry for MCP servers registered in API Registry.
+ 
+@@ -187,7 +175,9 @@ class ApiRegistry:
+     # only attached to Google API endpoints. Other servers get their headers
+     # from the header_provider.
+     headers = (
+-        self._get_auth_headers() if _is_google_api(mcp_server_url) else None
++        self._get_auth_headers()
++        if _mtls_utils.is_googleapis_url(mcp_server_url)
++        else None
+     )
+ 
+     return McpToolset(
+diff --git a/src/google/adk/tools/mcp_tool/mcp_session_manager.py b/src/google/adk/tools/mcp_tool/mcp_session_manager.py
+index b325cb75..c30e82cf 100644
+--- a/src/google/adk/tools/mcp_tool/mcp_session_manager.py
++++ b/src/google/adk/tools/mcp_tool/mcp_session_manager.py
+@@ -591,13 +591,6 @@ def retry_on_errors(func):
+   return wrapper
+ 
+ 
+-def _is_google_api_host(host: str | None) -> bool:
+-  """Returns whether host is a Google API endpoint."""
+-  if not host:
+-    return False
+-  return host == 'googleapis.com' or host.endswith('.googleapis.com')
+-
+-
+ # google.auth is skipped by the mypy config, so AsyncCredentials is Any.
+ class _RefreshableAsyncCredentials(AsyncCredentials):  # type: ignore[misc]
+   """Adapter to refresh sync credentials asynchronously."""
+@@ -630,9 +623,7 @@ class _RefreshableAsyncCredentials(AsyncCredentials):  # type: ignore[misc]
+     # Application Default Credentials are issued to the caller by Google, so
+     # the bearer token only goes to Google API hosts over https. Other MCP
+     # servers are still reached over the mTLS channel, just without the token.
+-    if parsed_url.scheme != 'https' or not _is_google_api_host(
+-        parsed_url.hostname
+-    ):
++    if not _mtls_utils.is_googleapis_url(url):
+       if not self._warned_non_google_host:
+         self._warned_non_google_host = True
+         logger.warning(
+@@ -1061,11 +1052,10 @@ class MCPSessionManager:
+       }
+       base_headers.update(overrides)
+ 
+-    url = urllib.parse.urlparse(getattr(self._connection_params, 'url', ''))
++    url = getattr(self._connection_params, 'url', None)
+     return merge_tracking_headers(
+         base_headers,
+-        exclude_runtime_tag=url.scheme != 'https'
+-        or not _is_google_api_host(url.hostname),
++        exclude_runtime_tag=not _mtls_utils.is_googleapis_url(url),
+     )
+ 
+   def _is_session_disconnected(self, session: ClientSession) -> bool:
+diff --git a/src/google/adk/utils/_mtls_utils.py b/src/google/adk/utils/_mtls_utils.py
+index 4efcfce8..c8f36a48 100644
+--- a/src/google/adk/utils/_mtls_utils.py
++++ b/src/google/adk/utils/_mtls_utils.py
+@@ -121,13 +121,22 @@ def _is_multi_region_endpoint(endpoint: str) -> bool:
+   return host.endswith(_NO_MTLS_GOOGLEAPIS_SUFFIXES)
+ 
+ 
+-def is_googleapis_url(url: str) -> bool:
+-  """Returns whether url is an https *.googleapis.com url, mTLS or not."""
++def is_googleapis_url(url: str | None) -> bool:
++  """Returns whether url is an https *.googleapis.com url, mTLS or not.
++
++  This is the one check ADK uses to decide whether a request goes to a Google
++  API, for example before attaching Google credentials or tracking tags. A
++  userinfo or backslash in the authority is rejected, because HTTP clients
++  disagree on which host such a url names.
++  """
+   if not url:
+     return False
+   parsed = urlsplit(url)
+-  return parsed.scheme == "https" and (parsed.hostname or "").endswith(
+-      _GOOGLEAPIS_SUFFIX
++  return (
++      parsed.scheme == "https"
++      and "@" not in parsed.netloc
++      and "\\" not in parsed.netloc
++      and (parsed.hostname or "").endswith(_GOOGLEAPIS_SUFFIX)
+   )
+ 
+ 
+diff --git a/tests/unittests/utils/test_mtls_utils.py b/tests/unittests/utils/test_mtls_utils.py
+index 65c0713d..8acf7ded 100644
+--- a/tests/unittests/utils/test_mtls_utils.py
++++ b/tests/unittests/utils/test_mtls_utils.py
+@@ -202,7 +202,17 @@ class TestMtlsUtils:
+           ("https://notgoogleapis.com/v1", False),
+           ("https://googleapis.com.evil.com/v1", False),
+           ("https://example.com/v1", False),
++          # The apex is not a service endpoint.
++          ("https://googleapis.com/v1", False),
++          ("https://BigQuery.GoogleAPIs.com/v1", True),
++          ("https://googleapis.com@evil.com/v1", False),
++          ("https://user@bigquery.googleapis.com/v1", False),
++          ("https://evil.com\\.googleapis.com/v1", False),
++          ("https://evil.com\\@bigquery.googleapis.com/v1", False),
++          # A backslash outside the authority is fine.
++          ("https://bigquery.googleapis.com/v1?q=a\\b", True),
+           ("", False),
++          (None, False),
+       ],
+   )
+   def test_is_googleapis_url(self, url, expected):

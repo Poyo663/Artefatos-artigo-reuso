@@ -1,0 +1,193 @@
+diff --git a/frappe/studio/doctype/studio_app/studio_app.py b/frappe/studio/doctype/studio_app/studio_app.py
+index 201a5d71c7..70ba90613c 100644
+--- a/frappe/studio/doctype/studio_app/studio_app.py
++++ b/frappe/studio/doctype/studio_app/studio_app.py
+@@ -158,8 +158,10 @@ class StudioApp(WebsiteGenerator):
+ 			return {}
+ 
+ 	def autoname(self):
+-		if not self.name:
+-			self.name = self.app_name or self.app_title.lower().replace(" ", "-")
++		if self.name:
++			return
++		self.name = self.app_name or re.sub(r"[^a-z0-9_-]+", "-", self.app_title.lower()).strip("-_")
++		validate_app_name(self.name)
+ 
+ 	@property
+ 	def is_published(self):
+@@ -200,17 +202,8 @@ class StudioApp(WebsiteGenerator):
+ 		path = self.get_folder_path()
+ 		delete_folder(path)
+ 
+-	@frappe.whitelist()
+-	def rename_app(self, new_name: str) -> dict:
+-		"""Rename the app (its docname and app_name). Built assets carry the old name in their
+-		URLs, so `stale_build` tells the caller the app needs a rebuild to serve the build again."""
+-		if not APP_NAME_RE.match(new_name or ""):
+-			frappe.throw(_("App Name can only have lowercase letters, numbers, hyphens and underscores."))
+-		had_build = bool(self.get_assets_from_manifest())
+-		new_name = frappe.rename_doc("Studio App", self.name, new_name)
+-		return {"name": new_name, "stale_build": had_build}
+-
+ 	def before_rename(self, old, new, merge=False):
++		validate_app_name(new)
+ 		if self.is_standard and not can_export(self):
+ 			frappe.throw(_("Exported apps can only be renamed in developer mode."))
+ 		moves_folder = frappe.scrub(old) != frappe.scrub(new)
+@@ -598,6 +591,12 @@ class StudioApp(WebsiteGenerator):
+ 		return frappe.get_app_source_path(frappe_app or self.frappe_app, "studio", name or self.name)
+ 
+ 
++def validate_app_name(name: str):
++	"""The name is used in the editor's URL, the export folder and studio_apps.txt"""
++	if not APP_NAME_RE.match(name or ""):
++		frappe.throw(_("App Name can only have lowercase letters, numbers, hyphens and underscores."))
++
++
+ def move_folder(source: str, destination: str):
+ 	if not os.path.exists(source) or os.path.exists(destination):
+ 		return
+diff --git a/frappe/studio/doctype/studio_app/test_studio_app.py b/frappe/studio/doctype/studio_app/test_studio_app.py
+index ae23adc582..cb182588b5 100644
+--- a/frappe/studio/doctype/studio_app/test_studio_app.py
++++ b/frappe/studio/doctype/studio_app/test_studio_app.py
+@@ -66,11 +66,10 @@ class TestStudioApp(FrappeTestCase):
+ 			app, page = make_exported_app_with_files("rename-me")
+ 			old_folder = app.get_folder_path()
+ 
+-			result = app.rename_app("renamed-app")
++			frappe.rename_doc("Studio App", app.name, "renamed-app")
+ 
+ 			app = frappe.get_doc("Studio App", "renamed-app")
+ 			page.reload()
+-			self.assertEqual(result, {"name": "renamed-app", "stale_build": False})
+ 			self.assertEqual(app.app_name, "renamed-app")
+ 			self.assertFalse(os.path.exists(old_folder))
+ 			self.assert_exported_files_kept(app, page)
+@@ -101,7 +100,7 @@ class TestStudioApp(FrappeTestCase):
+ 			app = make_studio_app(app_title="Dashed App", app_name="dashed-app")
+ 			app.enable_app_export("studio")
+ 
+-			app.rename_app("dashed_app")
++			frappe.rename_doc("Studio App", app.name, "dashed_app")
+ 
+ 			app = frappe.get_doc("Studio App", "dashed_app")
+ 			self.assertTrue(os.path.exists(os.path.join(app.get_folder_path(), "dashed_app.json")))
+@@ -126,7 +125,7 @@ class TestStudioApp(FrappeTestCase):
+ 			old_folder = app.get_folder_path()
+ 
+ 			with patch.object(StudioApp, "export_studio_pages", side_effect=OSError("disk full")):
+-				self.assertRaises(OSError, app.rename_app, "renamed-twice")
++				self.assertRaises(OSError, frappe.rename_doc, "Studio App", app.name, "renamed-twice")
+ 
+ 			self.assertTrue(os.path.exists(os.path.join(old_folder, "unrenamed_app.json")))
+ 			self.assertFalse(os.path.exists(os.path.join(old_folder, "renamed_twice.json")))
+@@ -136,13 +135,15 @@ class TestStudioApp(FrappeTestCase):
+ 		app = make_studio_app(app_title="Deployed App", app_name="deployed-app")
+ 		app.db_set({"is_standard": 1, "frappe_app": "studio"})
+ 		with patch.dict(frappe.conf, {"developer_mode": 0}):
+-			self.assertRaises(frappe.ValidationError, app.rename_app, "deployed-renamed")
++			self.assertRaises(frappe.ValidationError, frappe.rename_doc, "Studio App", app.name, "deployed-renamed")
+ 
+-	def test_rename_rejects_invalid_names(self):
++	def test_validate_app_name(self):
+ 		app = make_studio_app(app_title="Valid App", app_name="valid-app")
+-		for name in ("", "Has Space", "UPPER", "-leading"):
+-			with self.assertRaises(frappe.ValidationError):
+-				app.rename_app(name)
++		for name in ("Has Space", "UPPER", "-leading", "a/b"):
++			self.assertRaises(frappe.ValidationError, make_studio_app, app_title="Invalid", app_name=name)
++			self.assertRaises(frappe.ValidationError, frappe.rename_doc, "Studio App", app.name, name)
++
++		self.assertEqual(make_studio_app(app_title="My App! (v2)", app_name=None).name, "my-app-v2")
+ 
+ 	def test_studio_app_boot(self):
+ 		app = unsaved_studio_app("boot-app")
+diff --git a/studio/cypress/component/settings-dialog.cy.ts b/studio/cypress/component/settings-dialog.cy.ts
+index 3d0855767c..bdc2d9545e 100644
+--- a/studio/cypress/component/settings-dialog.cy.ts
++++ b/studio/cypress/component/settings-dialog.cy.ts
+@@ -49,6 +49,7 @@ describe("settings dialog", () => {
+ 		cy.login()
+ 		cy.intercept("/api/method/frappe.client.set_value").as("save")
+ 		cy.intercept("/api/method/run_doc_method").as("docMethod")
++		cy.intercept("/api/method/frappe.client.rename_doc").as("rename")
+ 		cy.remove_doc("Studio App", APP_NAME, true)
+ 		cy.remove_doc("Studio App", RENAMED_APP, true)
+ 		cy.insert_doc("Studio App", { app_name: APP_NAME, app_title: "Cypress Settings" })
+@@ -187,7 +188,7 @@ describe("settings dialog", () => {
+ 		cy.contains("button", "Rename").click()
+ 		cy.contains("[role=dialog]", "Rename App").find("input").clear().type(RENAMED_APP)
+ 		cy.contains("[role=dialog]", "Rename App").contains("button", "Rename").click()
+-		cy.wait("@docMethod")
++		cy.wait("@rename")
+ 		// the dialog closes once the renamed app has fully loaded
+ 		cy.contains("[role=dialog]", "Rename App").should("not.exist")
+ 		cy.get_doc("Studio App", RENAMED_APP).its("data.app_name").should("eq", RENAMED_APP)
+diff --git a/studio/src/components/Settings/AppRenameDialog.vue b/studio/src/components/Settings/AppRenameDialog.vue
+index 27087113ee..8d020d42fd 100644
+--- a/studio/src/components/Settings/AppRenameDialog.vue
++++ b/studio/src/components/Settings/AppRenameDialog.vue
+@@ -18,9 +18,10 @@
+ 						description="Lowercase letters, numbers, hyphens and underscores"
+ 					/>
+ 					<p class="text-p-sm text-ink-gray-6">
+-						The editor's URL changes to the new name. The app's route stays the same.
++						The editor's URL changes to the new name. The app's route stays the same. If the app is
++						published, publish it again to rebuild it under the new name.
+ 						<template v-if="store.activeApp?.is_standard">
+-							Its export folder moves to {{ store.activeApp.frappe_app }}/studio/{{ newName || "…" }}.
++							Its export folder moves to {{ store.activeApp.frappe_app }}/studio/{{ scrub(newName) || "…" }}.
+ 						</template>
+ 					</p>
+ 				</div>
+@@ -45,9 +46,10 @@
+ <script setup lang="ts">
+ import { computed, ref } from "vue"
+ import { useRoute, useRouter } from "vue-router"
+-import { Button, Dialog, ErrorMessage, FormControl, Tooltip, toast } from "frappe-ui"
++import { Button, Dialog, ErrorMessage, FormControl, Tooltip, call, toast } from "frappe-ui"
+ import useStudioStore from "@/stores/studioStore"
+ import { studioApps } from "@/data/studioApps"
++import { scrub } from "@/utils/helpers"
+ 
+ const store = useStudioStore()
+ const route = useRoute()
+@@ -75,15 +77,14 @@ async function rename() {
+ 	renaming.value = true
+ 	error.value = ""
+ 	try {
+-		const response = await studioApps.runDocMethod.submit({
+-			name: appName.value,
+-			method: "rename_app",
++		const name = (await call("frappe.client.rename_doc", {
++			doctype: "Studio App",
++			old_name: appName.value,
+ 			new_name: newName.value.trim(),
+-		})
+-		const { name, stale_build } = response.message
++		})) as string
+ 		await openRenamedApp(name)
+ 		showDialog.value = false
+-		notifyRenamed(stale_build)
++		toast.success("App renamed")
+ 	} catch (renameError: any) {
+ 		error.value = renameError?.messages?.join(", ") || renameError?.message || "Failed to rename the app"
+ 	} finally {
+@@ -96,16 +97,4 @@ async function openRenamedApp(name: string) {
+ 	await store.setApp(name)
+ 	studioApps.reload()
+ }
+-
+-function notifyRenamed(staleBuild: boolean) {
+-	if (!staleBuild) {
+-		toast.success("App renamed")
+-		return
+-	}
+-	toast.warning("App renamed. Publish it again to rebuild it", {
+-		description:
+-			"The app's build still uses the old name, so the published app runs on the default renderer until it is rebuilt.",
+-		duration: Infinity,
+-	})
+-}
+ </script>

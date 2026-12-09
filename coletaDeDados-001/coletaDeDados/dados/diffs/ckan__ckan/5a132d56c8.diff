@@ -1,0 +1,168 @@
+diff --git a/CHANGELOG.rst b/CHANGELOG.rst
+index 494662d2e..b3e101c49 100644
+--- a/CHANGELOG.rst
++++ b/CHANGELOG.rst
+@@ -26,6 +26,9 @@ Minor changes
+ -------------
+ 
+ - Remove helper ``get_site_statistics()`` (#8705)
++- ``ckan db clean`` now automatically clears the search index to prevent orphaned entries (#8347)
++- ``ckan search-index rebuild`` now automatically clears orphaned packages after rebuilding (#8347)
++- Removed ``--clear`` option from ``ckan search-index rebuild`` command (#8347)
+ 
+ v.2.11.3 2025-05-07
+ ===================
+diff --git a/ckan/cli/db.py b/ckan/cli/db.py
+index 348d64edd..41cf8f908 100644
+--- a/ckan/cli/db.py
++++ b/ckan/cli/db.py
+@@ -58,7 +58,8 @@ def create_from_model():
+             with _repo_for_plugin(plugin) as repo:
+                 print(plugin, repo)
+                 repo.stamp_alembic_head()
+-    except Exception:
++    except Exception as e:
++        error_shout(f"Failed to create database from model: {e}")
+         raise
+     else:
+         click.secho('Create DB from model: SUCCESS', fg='green', bold=True)
+@@ -75,7 +76,6 @@ def clean():
+     try:
+         model.repo.clean_db()
+ 
+-        # Clear search index to remove orphaned entries (issue #8347)
+         try:
+             from ckan.lib.search import clear_all
+             clear_all()
+@@ -104,13 +104,17 @@ def upgrade(
+ ):
+     """Upgrade or initialize the database.
+     """
+-    if not skip_core:
+-        _run_migrations(plugin, version)
++    try:
++        if not skip_core:
++            _run_migrations(plugin, version)
+ 
+-    if not skip_plugins and not plugin:
+-        _migrate_plugins(apply=True)
++        if not skip_plugins and not plugin:
++            _migrate_plugins(apply=True)
+ 
+-    click.secho('Upgrading DB: SUCCESS', fg='green', bold=True)
++        click.secho('Upgrading DB: SUCCESS', fg='green', bold=True)
++    except Exception as e:
++        error_shout(f"Database upgrade failed: {e}")
++        raise
+ 
+ 
+ def _migrate_plugins(apply: bool):
+diff --git a/ckan/cli/search_index.py b/ckan/cli/search_index.py
+index 96c24da2d..6ca1839ac 100644
+--- a/ckan/cli/search_index.py
++++ b/ckan/cli/search_index.py
+@@ -52,7 +52,6 @@ def rebuild(
+                 quiet=quiet and not verbose,
+                 clear=False)  # Never clear before rebuild
+ 
+-        # Clear orphans after rebuild unless --keep-orphans is specified (issue #8347)
+         if not keep_orphans:
+             try:
+                 if verbose:
+@@ -60,12 +59,12 @@ def rebuild(
+                         "Clearing orphaned packages from search index...")
+                 orphaned_package_ids = get_orphans()
+                 if orphaned_package_ids:
+-                    from ckan.lib.search import clear as clear_package
++                    from ckan.lib.search import clear
+                     for orphaned_id in orphaned_package_ids:
+                         if verbose:
+                             click.echo(
+                                 f"Clearing orphaned package: {orphaned_id}")
+-                        clear_package(orphaned_id)
++                        clear(orphaned_id)
+                     click.secho(f'Cleared {len(orphaned_package_ids)} orphaned package(s) from search index',
+                                 fg='green')
+                 elif verbose:
+@@ -75,6 +74,7 @@ def rebuild(
+                     f'Warning: Failed to clear orphaned packages: {orphan_e}',
+                     fg='yellow'
+                 )
++                # Don't fail the whole rebuild just because orphan clearing failed
+ 
+     except logic.NotFound:
+         error_shout("Couldn't find package %s" % package_id)
+diff --git a/ckan/tests/cli/test_db.py b/ckan/tests/cli/test_db.py
+index dd487487c..ab60a74a8 100644
+--- a/ckan/tests/cli/test_db.py
++++ b/ckan/tests/cli/test_db.py
+@@ -162,7 +162,7 @@ class TestDuplicateEmails:
+ 
+ 
+ @pytest.mark.usefixtures("clean_db", "clean_index")
+-class TestDbCleanSearchIndex:
++class TestDBCleanSearchIndex:
+     """Tests for issue #8347: db clean should clear search index"""
+ 
+     def test_db_clean_clears_search_index(self, cli):
+diff --git a/ckan/tests/cli/test_search_index.py b/ckan/tests/cli/test_search_index.py
+index b1718026c..1a99c2992 100644
+--- a/ckan/tests/cli/test_search_index.py
++++ b/ckan/tests/cli/test_search_index.py
+@@ -225,7 +225,7 @@ class TestSearchIndex(object):
+             search_result = helpers.call_action('package_search', q="Test")
+             assert search_result['count'] == 1
+ 
+-        except Exception as e:
++        except (ImportError, AttributeError, ConnectionError) as e:
+             # If search backend not available, skip test
+             pytest.skip(f"Search backend not available: {e}")
+ 
+@@ -268,7 +268,7 @@ class TestSearchIndex(object):
+             search_result = helpers.call_action('package_search', q="Test")
+             assert search_result['count'] == 1
+ 
+-        except Exception as e:
++        except (ImportError, AttributeError, ConnectionError) as e:
+             # If search backend not available, skip test
+             pytest.skip(f"Search backend not available: {e}")
+ 
+diff --git a/doc/maintaining/cli.rst b/doc/maintaining/cli.rst
+index 89ccce225..15c7e282a 100644
+--- a/doc/maintaining/cli.rst
++++ b/doc/maintaining/cli.rst
+@@ -360,12 +360,6 @@ db: Manage databases
+  ckan db upgrade             - Upgrade the database
+  ckan db version             - Returns current version of data schema
+ 
+-.. note::
+-
+-   As of CKAN 2.12, the ``ckan db clean`` command automatically clears 
+-   the search index to prevent orphaned entries. This ensures better 
+-   performance and data consistency.
+-
+ See :doc:`database-management`.
+ 
+ 
+@@ -645,20 +639,11 @@ computer to reindex faster
+ 
+  ckan -c |ckan.ini| search-index rebuild-fast
+ 
+-By default, ``search-index rebuild`` automatically removes orphaned packages 
+-from the search index after rebuilding. If you want to preserve orphaned 
+-packages (e.g., for debugging), use the ``--keep-orphans`` option:
+-
+-.. parsed-literal::
+-
+- ckan -c |ckan.ini| search-index rebuild --keep-orphans
+-
+ .. note::
+ 
+    As of CKAN 2.12, the ``--clear`` option has been removed from 
+    ``search-index rebuild``. The command now automatically clears orphaned 
+-   packages after rebuilding instead of clearing the entire index beforehand,
+-   which is more efficient for production sites.
++   packages after rebuilding instead of clearing the entire index beforehand.
+ 
+ There are other search related commands, mostly useful for debugging purposes
+ 

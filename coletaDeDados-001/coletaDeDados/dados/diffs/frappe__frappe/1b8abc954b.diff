@@ -1,0 +1,2757 @@
+diff --git a/frappe/app.py b/frappe/app.py
+index 62683996f5..e1741efbd0 100644
+--- a/frappe/app.py
++++ b/frappe/app.py
+@@ -231,9 +231,7 @@ def init_request(request):
+ 	streaming_request = is_streaming_request(request)
+ 	if streaming_request:
+ 		request.max_content_length = None
+-		args = {}
+-		args.update(request.args or {})
+-		frappe.local.form_dict = frappe._dict(args)
++		frappe.local.form_dict = frappe._dict(request.args)
+ 		# Keep query handling consistent with make_form_dict without reading the body.
+ 		frappe.local.form_dict.pop("_", None)
+ 	elif request.path.startswith(UPLOAD_FILE_PATHS):
+diff --git a/frappe/core/doctype/file/file.py b/frappe/core/doctype/file/file.py
+index 45df56961f..9af0964be4 100755
+--- a/frappe/core/doctype/file/file.py
++++ b/frappe/core/doctype/file/file.py
+@@ -2,24 +2,8 @@
+ # License: MIT. See LICENSE
+ """Storage-agnostic ``File`` base class.
+ 
+-``File`` owns everything that does not depend on where the bytes live:
+-naming, the folder tree, attachment links and their validation,
+-permissions, attachment comments and shared orchestration (content
+-preparation, exif stripping, size checks, optimize/thumbnail flows).
+-
+-The byte handling lives in one of two concrete classes:
+-
+-- ``FileV1`` (``file_v1.py``): the legacy disk layout. Deleted when
+-  storage v1 is removed.
+-- ``FileV2`` (``file_v2.py``): blob-native storage through
+-  ``frappe.storage``.
+-
+-``resolve_controller`` picks the concrete class per site, based on the
+-``storage_v2`` site config flag. The result is cached by
+-``frappe.get_controller``, so every ``frappe.get_doc("File", ...)``
+-returns the right implementation and ``isinstance(doc, File)`` holds for
+-both.
+-"""
++Byte handling lives in ``FileV1`` (legacy disk layout) or ``FileV2`` (``frappe.storage``);
++``File.resolve_controller`` picks one per site from the ``storage_v2`` flag."""
+ 
+ import copyreg
+ import io
+@@ -68,9 +52,7 @@ OLE_FILE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+ class _ResolvedFileMeta(type(Document)):
+ 	"""Metaclass of the spliced classes built by ``File.resolve_controller``.
+ 
+-	A spliced class is created at runtime, so it has no importable home.
+-	The ``copyreg`` registration below makes it pickle (document cache,
+-	background jobs) as "the class this site resolves File to"."""
++	A spliced class has no importable home; ``copyreg`` pickles it as "this site's File class"."""
+ 
+ 
+ def _restore_resolved_file_class(doctype):
+@@ -117,13 +99,9 @@ class File(Document):
+ 
+ 	@classmethod
+ 	def resolve_controller(cls) -> type["File"]:
+-		"""Pick the storage implementation for this site.
++		"""Pick the storage implementation for this site. ``get_controller`` caches the result.
+ 
+-		Called once per site by ``import_controller``; ``get_controller``
+-		caches the result. An app that replaces File through
+-		``override_doctype_class`` keeps its class on top: the site's
+-		storage implementation is spliced in under it, so the override's
+-		method resolution order stays override -> storage -> File."""
++		An ``override_doctype_class`` override stays on top: its MRO is override -> storage -> File."""
+ 		import frappe.storage
+ 
+ 		from .file_v1 import FileV1
+@@ -846,7 +824,6 @@ class File(Document):
+ 		return os.path.splitext(self.file_name)
+ 
+ 	def create_attachment_record(self):
+-		self.flags.attachment_record_created = True
+ 		icon = ' <i class="fa fa-lock text-warning"></i>' if self.is_private else ""
+ 		file_url = quote(frappe.safe_encode(self.file_url), safe="/:") if self.file_url else self.file_name
+ 		file_name = escape_html(self.file_name or self.file_url)
+diff --git a/frappe/core/doctype/file/file_v2.py b/frappe/core/doctype/file/file_v2.py
+index 9e0c39e063..937759fa89 100644
+--- a/frappe/core/doctype/file/file_v2.py
++++ b/frappe/core/doctype/file/file_v2.py
+@@ -1,25 +1,9 @@
+ # Copyright (c) 2026, Frappe Technologies Pvt. Ltd. and Contributors
+ # License: MIT. See LICENSE
+-"""Blob-native (storage v2) File implementation.
+-
+-Design (see ``frappe/storage/SPEC.md``):
+-
+-- A File row links to an immutable ``File Blob``; ``put_blob`` owns the
+-  best-effort dedup on ``(checksum, is_private, driver)``.
+-- Every byte access goes through the storage driver.
+-- ``file_url`` derives from the blob: ``/files/<blob>/<filename>`` or
+-  ``/private/files/<blob>/<filename>``. A public local blob sits on disk
+-  at that path, so nginx serves it.
+-- A privacy flip re-puts the bytes into the other namespace and repoints
+-  the row; bytes are never moved or rewritten in place.
+-- Deleting a File row never deletes bytes synchronously. Garbage
+-  collection (``frappe.storage.gc``) owns the bytes of orphan blobs.
+-
+-Compat shim: a site can enable ``storage_v2`` while legacy rows are
+-still unbackfilled (``blob`` is NULL). Those rows are read through
+-``FileV1``'s disk path — reads only. The shim is deleted together with
+-``file_v1.py`` once the backfill is mandatory.
+-"""
++"""Blob-native (storage v2) File implementation. See ``frappe/storage/SPEC.md``.
++
++Compat shim: unbackfilled legacy rows (``blob`` is NULL) are read through
++``FileV1``'s disk path. The shim goes with ``file_v1.py``."""
+ 
+ import io
+ 
+@@ -50,14 +34,9 @@ class FileV2(File):
+ 			return
+ 
+ 		self.save_file(content=self.get_content())
+-		self.flags.new_file = True
+-		frappe.db.after_rollback.add(self.on_rollback)
+ 
+ 	def _store_content(self, ignore_existing_file_check=False, overwrite=False):
+-		"""Write ``self._content`` through the active driver.
+-
+-		``put_blob`` dedups on content, so ``ignore_existing_file_check``
+-		and ``overwrite`` have no meaning here."""
++		"""Write ``self._content`` through the active driver. ``put_blob`` dedups, so the arguments are unused."""
+ 		from frappe.storage.blob import validate_upload
+ 
+ 		if isinstance(self._content, str):
+@@ -68,8 +47,7 @@ class FileV2(File):
+ 			is_private=bool(self.is_private),
+ 			filename=self.file_name,
+ 		)
+-		# reject active content hidden under a mismatched extension on the
+-		# standard write path too, not only in finish_upload
++		# reject active content hidden under a mismatched extension, as upload sessions do
+ 		validate_upload(blob, self.file_name)
+ 		self.blob = blob.name
+ 		self.flags.stored_blob = blob.name
+@@ -77,11 +55,6 @@ class FileV2(File):
+ 		self.set_blob_file_url(blob)
+ 		return {"file_name": self.file_name, "file_url": self.file_url}
+ 
+-	def on_rollback(self):
+-		# Nothing to undo: blobs are immutable, and a blob whose File row
+-		# was rolled back is an orphan that garbage collection sweeps.
+-		self.flags.pop("new_file", None)
+-
+ 	def before_save(self):
+ 		super().before_save()
+ 		self.enforce_blob_privacy()
+@@ -89,17 +62,13 @@ class FileV2(File):
+ 	def enforce_blob_privacy(self):
+ 		"""Point a blob-backed File at a blob in its own privacy namespace.
+ 
+-		A File subclass may override validate() without calling super()
+-		for existing rows (Drive's override does), so this runs from
+-		before_save."""
++		Runs from before_save: a File subclass may override validate() without super()."""
+ 		if self.is_folder or self.is_new() or not self.get("blob"):
+ 			return
+ 		blob_is_private = frappe.db.get_value("File Blob", self.blob, "is_private")
+ 		if blob_is_private is None or cint(blob_is_private) == cint(self.is_private):
+ 			return
+-		old_file_url = self.file_url
+ 		self.flip_blob_privacy()
+-		self.update_attached_to_field(old_file_url)
+ 
+ 	def handle_is_private_changed(self):
+ 		# enforce_blob_privacy repoints a blob-backed row in before_save,
+@@ -113,17 +82,14 @@ class FileV2(File):
+ 		if self.name and cint(self.is_private) == cint(frappe.db.get_value("File", self.name, "is_private")):
+ 			return
+ 
+-		old_file_url = self.file_url
+ 		self.flip_blob_privacy()
+-		self.update_attached_to_field(old_file_url)
+ 
+ 	def flip_blob_privacy(self):
+-		"""Re-put the bytes into the other privacy namespace and repoint.
++		"""Re-put the bytes into the other privacy namespace, repoint the row and its attachment field.
+ 
+-		Blobs are immutable, so a privacy change never moves bytes in
+-		place. The old blob is left for garbage collection. An unbackfilled
+-		legacy row is adopted into blob storage by the same move; its old
+-		disk file stays behind for other rows that share the URL."""
++		The old blob is left for GC. An unbackfilled legacy row is adopted into
++		blob storage; its disk file stays for other rows that share the URL."""
++		old_file_url = self.file_url
+ 		with self._open_stored_bytes() as stream:
+ 			new_blob = frappe.storage.put_blob(
+ 				stream,
+@@ -133,16 +99,13 @@ class FileV2(File):
+ 		self.blob = new_blob.name
+ 		self.flags.stored_blob = new_blob.name
+ 		self.set_blob_file_url(new_blob)
++		self.update_attached_to_field(old_file_url)
+ 
+ 	def adopt_blob_from_file_url(self):
+-		"""Set ``blob`` from the blob behind file_url.
+-
+-		Rows rebuilt from a bare file_url (amend of a submittable doc,
+-		attachment copies) reference an existing blob; no bytes to write.
+-		The URL is a blob URL, or a v1 URL whose bytes moved into a blob,
+-		which keeps its v1 URL. A private blob is adopted only when the
+-		user can already download it, so knowing a URL does not grant
+-		access to the file."""
++		"""Set ``blob`` from the blob behind file_url: a blob URL, or a relocated v1 URL.
++
++		A private blob is adopted only when the user can already download it,
++		so knowing a URL does not grant access to the file."""
+ 		from frappe.storage.serve import has_file_permission
+ 		from frappe.storage.url import PRIVATE_PREFIX, parse_blob_url
+ 
+@@ -253,8 +216,7 @@ class FileV2(File):
+ 		return driver.get_path(blob.key, bool(blob.is_private))
+ 
+ 	def _delete_file_on_disk(self):
+-		"""Leave blob bytes to garbage collection; delete an unbackfilled legacy file
+-		once no other row uses its URL, since collection never sees it."""
++		"""Leave blob bytes to GC; delete an unbackfilled legacy file once no row uses its URL."""
+ 		if self.get("blob"):
+ 			return
+ 		if frappe.db.exists("File", {"file_url": self.file_url, "name": ("!=", self.name)}):
+@@ -268,54 +230,3 @@ class FileV2(File):
+ 			if frappe.db.exists("File Blob", {"driver": "local", "key": rel_path, "is_private": is_private}):
+ 				return
+ 		FileV1.delete_file_from_filesystem(self)  # compat shim: unbackfilled legacy row
+-
+-
+-def create_file_from_blob(
+-	blob,
+-	file_name: str,
+-	*,
+-	attached_to_doctype: str | None = None,
+-	attached_to_name: str | None = None,
+-	attached_to_field: str | None = None,
+-	is_private: bool = False,
+-	ignore_permissions: bool = False,
+-) -> "File":
+-	"""Create a File row for an existing Ready blob without re-writing bytes.
+-
+-	``blob`` is a File Blob doc or name. The row goes through the normal
+-	insert lifecycle (permissions, attachment limits, attachment comment),
+-	but skips save_file: the bytes are already stored."""
+-	if isinstance(blob, str):
+-		blob = frappe.get_doc("File Blob", blob)
+-
+-	if blob.status != "Ready":
+-		frappe.throw(_("Blob {0} is not ready").format(blob.name))
+-
+-	if cint(blob.is_private) != cint(is_private):
+-		frappe.throw(_("Blob {0} privacy does not match the requested file privacy").format(blob.name))
+-
+-	file = frappe.new_doc("File")
+-	file.update(
+-		{
+-			"file_name": file_name,
+-			"is_private": cint(is_private),
+-			"attached_to_doctype": attached_to_doctype,
+-			"attached_to_name": attached_to_name,
+-			"attached_to_field": attached_to_field,
+-			"blob": blob.name,
+-			"file_size": blob.file_size,
+-		}
+-	)
+-	file.flags.from_existing_blob = True
+-	# the caller supplied these bytes, like a fresh upload
+-	file.flags.stored_blob = blob.name
+-	for hook in frappe.get_hooks("after_file_upload"):
+-		# hook paths come from installed apps' hooks.py, as in frappe.handler.upload_file
+-		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-codeinjection-eval
+-		file = frappe.call(hook, doc=file)
+-	file.insert(ignore_permissions=ignore_permissions)
+-	if not file.flags.attachment_record_created and not file.is_folder:
+-		# a File subclass may override after_insert() without calling
+-		# super(); keep attachment-comment parity with the upload path
+-		file.create_attachment_record()
+-	return file
+diff --git a/frappe/hooks.py b/frappe/hooks.py
+index 2be203bbbe..c11d4265c8 100644
+--- a/frappe/hooks.py
++++ b/frappe/hooks.py
+@@ -507,17 +507,10 @@ after_request = [
+ ]
+ 
+ # Routes whose PUT body init_request must not buffer through make_form_dict or
+-# cap at the generic upload size: frappe.storage.upload.upload_chunk reads and
+-# bounds its own body against the session's declared size (frappe.storage.upload
+-# .get_request_bytes), so double-buffering it here would only waste memory, and
+-# the generic cap does not know that per-session size.
+-#
+-# Paths match as written, so list every API mount a route is reached on.
+-streaming_request_paths = [
+-	"/api/method/frappe.storage.upload.upload_chunk",
+-	"/api/v1/method/frappe.storage.upload.upload_chunk",
+-	"/api/v2/method/frappe.storage.upload.upload_chunk",
+-]
++# cap at the generic upload size. The route reads request.stream itself and must
++# bound the body on its own. Paths match as written, so list every API mount a
++# route is reached on.
++streaming_request_paths = []
+ 
+ # Background Job Hooks
+ before_job = [
+diff --git a/frappe/storage/SPEC.md b/frappe/storage/SPEC.md
+index d20a02465b..85d04bca43 100644
+--- a/frappe/storage/SPEC.md
++++ b/frappe/storage/SPEC.md
+@@ -157,7 +157,7 @@ class StorageDriver(ABC):
+ 
+ 	def upload_target(self, key, size, *, is_private=False) -> dict | None:
+ 		"""Native direct-upload target (e.g. S3 presigned POST).
+-		None means: client must use the framework upload endpoint."""
++		None means: the client sends chunks through the upload session."""
+ 		return None
+ ```
+ 
+@@ -317,42 +317,33 @@ redirect; pass `allow_native_redirect=True` to allow the 302.
+ 
+ ### Upload
+ 
+-Three-step flow. Fixes the temp-file collision, the
+-size-check-after-write gap, and the missing resumability.
++`frappe/storage/upload.py` holds upload sessions. It is a trusted
++Python API for server code that authorizes the destination itself, such
++as Drive. Nothing in it is whitelisted. Fixes the temp-file collision,
++the size-check-after-write gap, and the missing resumability.
+ 
+ ```python
+-# 1. client asks for an upload session
+-@frappe.whitelist(allow_guest=True, methods=["POST"])
+-def create_upload(filename, size, is_private=0, doctype=None, docname=None):
+-	check_upload_permission(doctype, docname)   # upload_file's rules
+-	check_restricted_mimetypes(filename)
+-	check_declared_size(size)                   # before any byte lands
+-	native = driver.upload_target(upload_key(upload_id), size, is_private=...)
+-	if native:
+-		return {"mode": "direct", "upload_id": upload_id, **native}  # browser -> S3
+-	return {"mode": "chunked", "upload_id": upload_id}
+-
+-# 2. chunked fallback: PUT /api/method/frappe.storage.upload.upload_chunk?upload_id=&offset=
+-#    temp path is keyed by upload_id, not by client filename.
+-#    Cumulative size is enforced per chunk. Sessions expire after 24h (GC).
+-
+-# 3. finish: put_blob, size and checksum checks, validate_upload,
+-#    then create_file_from_blob
+-@frappe.whitelist(allow_guest=True, methods=["POST"])
+-def finish_upload(upload_id, checksum=None, file_name=None, doctype=None,
+-		docname=None, fieldname=None, is_private=None): ...
++# 1. open: size check before any byte lands; the session is bound to its owner
++create_blob_upload(filename, size, *, is_private=True)
++# -> {"mode": "direct", "upload_id", **driver.upload_target(...)}  browser -> bucket
++# -> {"mode": "chunked", "upload_id"}
++
++# 2. chunked mode: write at an offset; a retried chunk is fine, a hole is not.
++#    Cumulative size is enforced per chunk; an oversize write drops the session.
++upload_blob_chunk(upload_id, offset, data)
++
++# 3. finish: claim the session (one winner), put_blob, size and checksum
++#    checks, validate_upload. Creates no File row.
++finish_upload_to_blob(upload_id, *, checksum=None) -> FileBlob
+ ```
+ 
+-`create_blob_upload`, `upload_blob_chunk` and `finish_upload_to_blob`
+-are the same flow without a File row, for server code that authorizes
+-the destination itself (Drive). They are not whitelisted. Each session
+-records a required `session_policy` (`file` or `blob`), and a finish
+-call rejects a session of the other kind.
+-
+-`upload_chunk` is listed in the `streaming_request_paths` hook, so
+-`init_request` does not buffer its body. Paths match as written, so the
+-hook lists the `/api/method/`, `/api/v1/method/` and `/api/v2/method/`
+-forms.
++Sessions live in `sites/<site>/private/files/.uploads/` as
++`<upload_id>.meta` (json) and `<upload_id>.part`, keyed by
++`upload_id`, not by client filename. A direct upload lands at
++`upload_key(upload_id)` and is deleted once its blob is stored. The
++caller exposes its own HTTP route; a route that reads a raw chunk body
++lists itself in the `streaming_request_paths` hook, so `init_request`
++does not buffer it. Paths match as written, so list every API mount.
+ 
+ ### Validation
+ 
+diff --git a/frappe/storage/backfill.py b/frappe/storage/backfill.py
+index c84a8cbcdc..f53d46103e 100644
+--- a/frappe/storage/backfill.py
++++ b/frappe/storage/backfill.py
+@@ -1,22 +1,9 @@
+ # Copyright (c) 2026, Frappe Technologies and contributors
+ # License: MIT. See LICENSE
+-"""Backfill File Blob rows for legacy File rows.
+-
+-Groups legacy rows (no blob, non-folder, non-remote, local ``file_url``)
+-by ``(path, is_private)`` and creates one Ready ``local`` blob per
+-group. Bytes are NOT moved: the blob key points at the legacy path,
+-and ``file_url`` stays unchanged. Rows link to the blob through plain
+-``db.set_value`` (no doc events). Missing or unreadable disk files are
+-logged and skipped. Each path gets its own blob, even when two paths
+-hold identical bytes, so every disk file has exactly one owner and GC
+-or relocation can free it. Idempotent: linked rows are not refetched
+-and a blob already keyed at a path is reused.
+-
+-Legacy keys: ``LocalDriver`` resolves keys relative to
+-``{public,private}/files/``, so a legacy blob's key is its path there,
+-e.g. ``logo.png`` for ``public/files/logo.png``. The driver confines
+-resolved paths to the files root, so these keys stay inside the site.
+-"""
++"""Backfill File Blob rows for legacy File rows. See "Backfill and compatibility" in SPEC.md.
++
++One ``local`` blob per disk path, keyed at that path under the files root
++(``logo.png`` for ``public/files/logo.png``). Bytes and ``file_url`` stay put."""
+ 
+ import os
+ 
+@@ -27,11 +14,9 @@ from frappe.utils import cint, get_files_path
+ 
+ 
+ def run(batch_size: int = 500, filters: list | None = None) -> dict:
+-	"""Backfill blobs for legacy File rows. Safe to re-run.
++	"""Backfill blobs for legacy File rows. Safe to re-run. Return counts and skipped rows.
+ 
+-	``filters`` (a list of filter conditions) narrows the File query (tests use it to stay off real
+-	site rows). Returns ``{"linked": int, "blobs_created": int,
+-	"skipped": [{"name", "file_url", "reason"}]}``."""
++	``filters`` narrows the File query."""
+ 	stats = {"linked": 0, "blobs_created": 0, "skipped": []}
+ 	logger = frappe.logger("storage")
+ 	blob_cache: dict[tuple, str] = {}
+@@ -85,11 +70,8 @@ def process_row(row, blob_cache: dict, stats: dict, logger) -> None:
+ 		return
+ 	is_private, rel_path = located
+ 
+-	# Cache by resolved path, never by the legacy content_hash: that hash
+-	# is MD5 and may be stale, so two rows can share it while their bytes
+-	# differ. Rows that share a path share bytes by definition. Distinct
+-	# paths never share a blob, even with identical bytes: the blob owns
+-	# its key, and a path no blob owns is never deleted.
++	# by path, never by the legacy content_hash: it may be stale. Distinct
++	# paths never share a blob, so each disk file has one owner to free it.
+ 	group = (rel_path, is_private)
+ 	blob_name = blob_cache.get(group)
+ 	if not blob_name:
+diff --git a/frappe/storage/blob.py b/frappe/storage/blob.py
+index 9229483cd2..79a5bc2512 100644
+--- a/frappe/storage/blob.py
++++ b/frappe/storage/blob.py
+@@ -58,11 +58,8 @@ _HTML_MARKERS = (b"<!doctype html", b"<html", b"<head", b"<body", b"<script", b"
+ def served_type(filename: str, mime_type: str | None, *, as_attachment: bool = False) -> tuple[str, bool]:
+ 	"""Return the Content-Type to serve a blob with, and whether it must download.
+ 
+-	Every byte path asks this: the Python stream, nginx, and a driver's
+-	native signed URL. So a file shows inline or downloads the same way on
+-	every driver. A blob stored as ``application/octet-stream`` takes the type
+-	its filename suggests, because magic-number sniffing cannot recognise text
+-	formats. Active content always downloads, whatever the caller asked."""
++	Every byte path asks this, so a file behaves the same on every driver.
++	``application/octet-stream`` takes the filename's type: sniffing cannot recognise text."""
+ 	mime_type = mime_type or "application/octet-stream"
+ 	if mime_type == "application/octet-stream":
+ 		mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+@@ -80,10 +77,7 @@ MAX_KEY_FILENAME_BYTES = 200
+ 
+ 
+ def key_filename(filename: str | None) -> str:
+-	"""Filename as it appears in a blob key and URL.
+-
+-	Path separators and URL delimiters are replaced, and a long name is cut
+-	while its extension is kept."""
++	"""Filename as it appears in a blob key and URL: no path or URL delimiters, length-capped."""
+ 	from frappe.core.doctype.file.utils import get_safe_file_name
+ 
+ 	name = "".join(char for char in (filename or "") if char.isprintable())
+@@ -98,10 +92,7 @@ def key_filename(filename: str | None) -> str:
+ 
+ 
+ def make_key(driver: "StorageDriver", blob_name: str, filename: str | None) -> str:
+-	"""Object key for a blob: ``[<site prefix>/]<blob>/<filename>``.
+-
+-	The local driver stores the file at this path under ``public/files`` or
+-	``private/files``, so the file's URL and its path on disk match."""
++	"""Object key for a blob: ``[<site prefix>/]<blob>/<filename>``, also its local path under the files root."""
+ 	return f"{driver.key_prefix}{blob_name}/{key_filename(filename)}"
+ 
+ 
+@@ -132,12 +123,7 @@ def sniff_mime(stream: IO[bytes]) -> str:
+ 
+ 
+ def validate_upload(blob: "FileBlob", claimed_filename: str) -> None:
+-	"""Reject active content hidden under a mismatched extension.
+-
+-	Raises frappe.ValidationError when the sniffed MIME type is active
+-	content (html, svg, xhtml, pdf, javascript) and does not match the
+-	MIME type implied by the claimed filename's extension. PDFs are also
+-	scanned for embedded JavaScript, like the legacy ``check_content``."""
++	"""Reject active content hidden under a mismatched extension, and PDFs with JavaScript."""
+ 	if blob.mime_type not in ACTIVE_CONTENT_MIME_TYPES:
+ 		return
+ 	ext_mime = mimetypes.guess_type(claimed_filename or "")[0]
+@@ -147,24 +133,15 @@ def validate_upload(blob: "FileBlob", claimed_filename: str) -> None:
+ 			frappe.ValidationError,
+ 		)
+ 	if blob.mime_type == "application/pdf":
+-		validate_pdf_content(blob)
+-
++		from frappe.utils.pdf import pdf_contains_js
+ 
+-def validate_pdf_content(blob: "FileBlob") -> None:
+-	"""Reject PDFs with embedded JavaScript (legacy ``File.check_content`` parity)."""
+-	from frappe.utils.pdf import pdf_contains_js
+-
+-	driver = get_driver(blob.driver)
+-	with driver.read(blob.key, is_private=bool(blob.is_private)) as f:
+-		content = f.read()
+-	if pdf_contains_js(content):
+-		frappe.throw(_("This PDF cannot be uploaded as it contains unsafe content."))
++		with get_driver(blob.driver).read(blob.key, is_private=bool(blob.is_private)) as f:
++			if pdf_contains_js(f.read()):
++				frappe.throw(_("This PDF cannot be uploaded as it contains unsafe content."))
+ 
+ 
+ def spool_to_tempfile(stream: IO[bytes]) -> tuple[IO[bytes], int]:
+-	"""Copy stream into a spooled tempfile. Return (spool, size in bytes).
+-
+-	Never holds the full content in RAM past ``SPOOL_MAX_MEMORY``."""
++	"""Copy stream into a spooled tempfile. Return (spool, size in bytes)."""
+ 	spool = tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_MEMORY)
+ 	size = 0
+ 	while chunk := stream.read(CHUNK_SIZE):
+@@ -176,23 +153,16 @@ def spool_to_tempfile(stream: IO[bytes]) -> tuple[IO[bytes], int]:
+ 
+ def sha256_of(stream: IO[bytes]) -> str:
+ 	stream.seek(0)
+-	digest = hashlib.sha256()
+-	while chunk := stream.read(CHUNK_SIZE):
+-		digest.update(chunk)
++	digest = hashlib.file_digest(stream, "sha256").hexdigest()
+ 	stream.seek(0)
+-	return digest.hexdigest()
++	return digest
+ 
+ 
+ def put_blob(stream: IO[bytes], *, is_private: bool = False, filename: str | None = None) -> "FileBlob":
+ 	"""Store the stream through the active driver. Return its File Blob.
+ 
+-	Deduplicates on ``(checksum, is_private, driver)`` as a best effort:
+-	identical content usually returns the existing blob with no write,
+-	keeping the existing blob's filename. Concurrent identical uploads may
+-	each store their own blob; duplicates are allowed. Blobs are immutable.
+-
+-	The key is ``<blob>/<filename>`` (see ``make_key``), so a public local
+-	blob sits on disk at its URL path and nginx serves it."""
++	Best-effort dedup on ``(checksum, is_private, driver)``: identical content
++	usually returns the existing blob, with its filename. Concurrent uploads may duplicate."""
+ 	driver = get_driver()
+ 	spool, size = spool_to_tempfile(stream)
+ 	with spool:
+@@ -228,12 +198,9 @@ def put_blob(stream: IO[bytes], *, is_private: bool = False, filename: str | Non
+ 
+ 
+ def revive_blob(blob_name: str) -> bool:
+-	"""Lock an existing blob before linking it and pull it out of the GC orphan window.
++	"""Lock an existing blob before linking it. False when GC deleted it first.
+ 
+-	Returns False when the row vanished between the lookup and the lock
+-	(a concurrent GC pass deleted it); the caller then stores the content
+-	again or fails. The ``modified`` bump keeps GC's cutoff away from a
+-	blob that is being linked in an uncommitted transaction."""
++	The ``modified`` bump keeps GC away from a blob linked in an uncommitted transaction."""
+ 	locked = frappe.db.get_value("File Blob", blob_name, "name", for_update=True)
+ 	if not locked:
+ 		return False
+@@ -244,9 +211,7 @@ def revive_blob(blob_name: str) -> bool:
+ def delete_bytes_on_rollback(driver, key: str, is_private: bool):
+ 	"""after_rollback callback: remove bytes whose File Blob row was rolled back.
+ 
+-	Without this, a rolled-back ``put_blob`` (failed validation, explicit
+-	rollback) leaves bytes on disk that GC can never find, because GC only
+-	sees File Blob rows."""
++	GC only sees File Blob rows, so it could never find these bytes."""
+ 
+ 	def callback():
+ 		if frappe.db.get_value(
+diff --git a/frappe/storage/driver.py b/frappe/storage/driver.py
+index 52b9afa6ac..158d6898a7 100644
+--- a/frappe/storage/driver.py
++++ b/frappe/storage/driver.py
+@@ -20,11 +20,7 @@ DEFAULT_DRIVER = "local"
+ class StorageDriver(ABC):
+ 	"""Read, write, delete and check bytes by key.
+ 
+-	Every byte access in Storage v2 goes through a driver. Keys are
+-	``<blob>/<filename>`` (see ``frappe.storage.blob.make_key``) and carry no
+-	privacy information, so each method takes ``is_private`` to pick the
+-	public or private namespace.
+-	"""
++	Keys carry no privacy, so each method takes ``is_private`` to pick the namespace."""
+ 
+ 	name: str
+ 
+@@ -46,12 +42,7 @@ class StorageDriver(ABC):
+ 	def exists(self, key: str, *, is_private: bool = False) -> bool: ...
+ 
+ 	def read_range(self, key: str, start: int, end: int | None, *, is_private: bool = False) -> IO[bytes]:
+-		"""Return bytes from *start* through inclusive *end*.
+-
+-		Drivers with native ranged reads should override this. The default keeps
+-		other drivers compatible by reading once and returning the requested
+-		slice as a stream.
+-		"""
++		"""Return bytes from *start* through inclusive *end*. The default reads the whole object."""
+ 		stream = self.read(key, is_private=is_private)
+ 		try:
+ 			content = stream.read()
+@@ -69,27 +60,20 @@ class StorageDriver(ABC):
+ 		mime_type: str | None = None,
+ 		as_attachment: bool = False,
+ 	) -> str | None:
+-		"""Native signed URL (e.g. S3 presigned GET).
+-
+-		*mime_type* is the blob's stored type. A driver that returns a URL
+-		must serve the type and disposition that
+-		``frappe.storage.blob.served_type`` gives, so a file shows inline or
+-		downloads the same way as when Frappe serves it.
++		"""Native signed URL (e.g. S3 presigned GET), else None and Frappe serves the bytes.
+ 
+-		None means: the framework serves the bytes itself."""
++		The URL must serve the type and disposition ``frappe.storage.blob.served_type`` gives."""
+ 		return None
+ 
+ 	def upload_target(self, key: str, size: int, *, is_private: bool = False) -> dict | None:
+ 		"""Native direct-upload target (e.g. S3 presigned POST).
+ 
+-		None means: client must use the framework upload endpoint."""
++		None means: the client sends chunks through the upload session."""
+ 		return None
+ 
+ 
+ def get_driver_classes() -> dict[str, str]:
+-	"""Return the driver registry: name -> dotted class path.
+-
+-	Built-in drivers, overridable through the ``storage_drivers`` hook."""
++	"""Return the driver registry, name -> dotted class path, with ``storage_drivers`` hook overrides."""
+ 	drivers = dict(BUILTIN_DRIVERS)
+ 	hooked = frappe.get_hooks("storage_drivers") or {}
+ 	for name, path in hooked.items():
+@@ -99,11 +83,9 @@ def get_driver_classes() -> dict[str, str]:
+ 
+ 
+ def get_driver(name: str | None = None) -> StorageDriver:
+-	"""Return a driver instance by name.
++	"""Return a driver instance by name, cached per request.
+ 
+-	With no name, return the active driver for the site: the ``fake()``
+-	override if set, else the ``storage_driver`` site config (default
+-	``local``). Instances are cached per request/site context."""
++	With no name, the active driver: the ``fake()`` override, else the ``storage_driver`` site config."""
+ 	override = getattr(frappe.local, "storage_driver_override", None)
+ 	if override is not None and (name is None or name == override.name):
+ 		return override
+diff --git a/frappe/storage/gc.py b/frappe/storage/gc.py
+index 59e5a17b2d..0496cedd25 100644
+--- a/frappe/storage/gc.py
++++ b/frappe/storage/gc.py
+@@ -1,14 +1,6 @@
+ # Copyright (c) 2026, Frappe Technologies and contributors
+ # License: MIT. See LICENSE
+-"""Garbage collection for Storage v2.
+-
+-Deleting a File row never touches bytes synchronously; this daily job
+-does. A blob is garbage when no Link field pointing to File Blob references
+-it and it is older than ``MIN_AGE_HOURS``. ``revive_blob`` bumps
+-``modified`` on a blob being reused, so GC skips it until the new link
+-commits. Stale upload sessions are swept through
+-``frappe.storage.upload.expire_stale_upload_sessions``.
+-"""
++"""Daily garbage collection of unreferenced blobs and stale upload sessions. See "Lifecycle" in SPEC.md."""
+ 
+ from pypika.queries import QueryBuilder, Table
+ from pypika.terms import Criterion, ExistsCriterion
+@@ -24,13 +16,9 @@ MIN_AGE_HOURS = 24
+ 
+ 
+ def collect_garbage(batch_size: int = BATCH_SIZE) -> dict:
+-	"""Delete unreferenced File Blob rows older than 24h, and their bytes.
++	"""Delete unreferenced File Blob rows older than 24h, and their bytes. Return counts.
+ 
+-	Batched and defensive: one bad blob is logged and skipped, never
+-	aborting the sweep. Runs whether or not the ``storage_v2`` flag is on:
+-	blobs created while the flag was on must still be collected after it
+-	is turned off. Returns ``{"blobs_deleted": int, "bytes_delete_errors":
+-	int, "upload_sessions_expired": int}``."""
++	Runs with the ``storage_v2`` flag off too: blobs created while it was on still need collecting."""
+ 	stats = {"blobs_deleted": 0, "bytes_delete_errors": 0, "upload_sessions_expired": 0}
+ 	if not frappe.db.table_exists("File Blob"):
+ 		return stats
+@@ -41,7 +29,7 @@ def collect_garbage(batch_size: int = BATCH_SIZE) -> dict:
+ 	try:
+ 		columns = blob_reference_columns()
+ 		_warn_unindexed_reference_columns(columns, logger)
+-		orphans = get_orphan_blobs(cutoff, batch_size, columns=columns)
++		orphans = get_orphan_blobs(cutoff, batch_size, columns)
+ 	except Exception:
+ 		# An incomplete set of references must fail closed. Upload expiry is
+ 		# independent and remains useful even when blob collection cannot run.
+@@ -60,7 +48,7 @@ def collect_garbage(batch_size: int = BATCH_SIZE) -> dict:
+ 			frappe.db.commit()  # nosemgrep
+ 		if deleted == 0 or len(orphans) < batch_size:
+ 			break
+-		orphans = get_orphan_blobs(cutoff, batch_size, columns=columns)
++		orphans = get_orphan_blobs(cutoff, batch_size, columns)
+ 
+ 	stats["upload_sessions_expired"] = expire_upload_sessions(logger)
+ 
+@@ -75,15 +63,14 @@ def collect_garbage(batch_size: int = BATCH_SIZE) -> dict:
+ 
+ def blob_reference_columns() -> list[dict]:
+ 	"""Return every persisted Link column pointing to File Blob."""
+-	columns = []
+-	seen = set()
+-	for field in get_link_fields("File Blob"):
+-		key = (field["parent"], field["fieldname"])
+-		if key in seen:
+-			continue
+-		seen.add(key)
+-		columns.append({"doctype": key[0], "fieldname": key[1], "issingle": int(field.get("issingle") or 0)})
+-	return columns
++	columns = {
++		(field["parent"], field["fieldname"]): int(field.get("issingle") or 0)
++		for field in get_link_fields("File Blob")
++	}
++	return [
++		{"doctype": doctype, "fieldname": fieldname, "issingle": issingle}
++		for (doctype, fieldname), issingle in columns.items()
++	]
+ 
+ 
+ def orphan_criterion(blob: Table, columns: list[dict]) -> Criterion:
+@@ -122,9 +109,8 @@ def _warn_unindexed_reference_columns(columns: list[dict], logger) -> None:
+ 			)
+ 
+ 
+-def get_orphan_blobs(cutoff, limit: int, *, columns: list[dict] | None = None) -> list[dict]:
++def get_orphan_blobs(cutoff, limit: int, columns: list[dict]) -> list[dict]:
+ 	"""Blobs no discovered Link column references, untouched since ``cutoff``."""
+-	columns = blob_reference_columns() if columns is None else columns
+ 	blob = frappe.qb.DocType("File Blob").as_("blob")
+ 	return (
+ 		frappe.qb.from_(blob)
+@@ -139,18 +125,9 @@ def get_orphan_blobs(cutoff, limit: int, *, columns: list[dict] | None = None) -
+ def delete_blob(blob, cutoff, logger, stats: dict, *, columns: list[dict] | None = None) -> bool:
+ 	"""Delete one blob's bytes, then its row. Return True when the row is gone.
+ 
+-	Re-verifies the orphan status under a row lock first, and re-reads
+-	``key``/``driver``/``is_private`` under that same lock rather than trusting
+-	``blob``'s scan-time values: a concurrent ``relocate_blobs()`` run can move
+-	the blob to a new location between ``get_orphan_blobs`` and this call.
+-	Deleting bytes at the stale location would leave the blob's *current*
+-	bytes behind with no row left to ever find them, once this deletes the
+-	row. ``revive_blob`` (``put_blob`` dedup, ``File.revive_linked_blob``) can
+-	revive a selected orphan concurrently (it locks the row and bumps
+-	``modified``), and a new File row may have appeared since
+-	``get_orphan_blobs`` ran. Drivers treat a missing object as
+-	a no-op delete. On a driver error the row is kept so the next run
+-	retries."""
++	Re-checks the blob under a row lock and deletes at its locked location: since
++	the scan, a reference may have appeared or relocation may have moved it.
++	On a driver error the row is kept, so the next run retries."""
+ 	current = is_still_orphan(blob.name, cutoff, columns=columns)
+ 	if not current:
+ 		return False
+@@ -175,13 +152,7 @@ def delete_blob(blob, cutoff, logger, stats: dict, *, columns: list[dict] | None
+ 
+ 
+ def is_still_orphan(blob_name: str, cutoff, *, columns: list[dict] | None = None):
+-	"""Lock the blob row; return its current fields if still unreferenced and stale.
+-
+-	Returns ``None`` when the row is gone, was touched since ``cutoff``, or is
+-	referenced again. Otherwise returns a ``_dict`` with the row's current
+-	``key``, ``driver``, and ``is_private``, read under the same lock, so a
+-	caller always deletes bytes at the blob's up-to-date location even when a
+-	concurrent ``relocate_blobs()`` run moved it after the candidate scan."""
++	"""Lock the blob row; return its current location if still unreferenced and stale, else None."""
+ 	row = frappe.db.get_value(
+ 		"File Blob", blob_name, ["modified", "key", "driver", "is_private"], for_update=True, as_dict=True
+ 	)
+diff --git a/frappe/storage/relocate.py b/frappe/storage/relocate.py
+index e7a912e726..72798be4ef 100644
+--- a/frappe/storage/relocate.py
++++ b/frappe/storage/relocate.py
+@@ -16,15 +16,10 @@ BATCH_SIZE = 100
+ 
+ 
+ def relocate_blobs(batch_size: int = BATCH_SIZE, target_driver: str | None = None) -> dict:
+-	"""Move blobs to a driver's canonical ``<blob>/<filename>`` keys.
+-
+-	The configured storage driver is the default target. ``File.file_url``
+-	never changes: a blob URL keeps its blob name and filename, and a v1 URL
+-	of a backfilled blob is served from the blob wherever it now lives. Rows are scanned in
+-	bounded, keyset-paginated batches, so a stopped run can safely be started
+-	again. The blob name never changes. Source objects are deleted only from an
+-	``after_commit`` callback once the row points at the copied object.
+-	"""
++	"""Move blobs to a driver's canonical ``<blob>/<filename>`` keys. Safe to re-run.
++
++	The target defaults to the configured driver. ``File.file_url`` never changes.
++	A source object is deleted only after the commit that repoints its row."""
+ 	if batch_size <= 0:
+ 		frappe.throw(_("batch_size must be greater than zero"), frappe.ValidationError)
+ 
+@@ -58,10 +53,9 @@ def relocate_blobs(batch_size: int = BATCH_SIZE, target_driver: str | None = Non
+ 			# before the failed commit are harmless and make the next run cheaper.
+ 			frappe.db.rollback()
+ 			stats["errors"] += len(moved_in_batch)
+-			for blob_name, _size in moved_in_batch:
+-				logger.warning(
+-					f"storage relocation: could not commit move of blob {blob_name}", exc_info=True
+-				)
++			logger.warning(
++				f"storage relocation: could not commit the move of {len(moved_in_batch)} blobs", exc_info=True
++			)
+ 		else:
+ 			stats["moved"] += len(moved_in_batch)
+ 			stats["bytes"] += sum(size for _blob_name, size in moved_in_batch)
+@@ -130,16 +124,7 @@ def relocate_blob(row, target: StorageDriver, stats: dict, logger) -> int | None
+ 		frappe.db.rollback(save_point=savepoint)
+ 		raise
+ 
+-	frappe.db.after_commit.add(
+-		delete_source_after_commit(
+-			source,
+-			row.key,
+-			is_private,
+-			blob_name=row.name,
+-			stats=stats,
+-			logger=logger,
+-		)
+-	)
++	frappe.db.after_commit.add(delete_source_after_commit(source, row, stats, logger))
+ 	return int(row.file_size or 0)
+ 
+ 
+@@ -154,31 +139,23 @@ def lock_blob(blob_name: str) -> dict | None:
+ 	)
+ 
+ 
+-def delete_source_after_commit(
+-	source: StorageDriver,
+-	key: str,
+-	is_private: bool,
+-	*,
+-	blob_name: str,
+-	stats: dict,
+-	logger,
+-) -> Callable[[], None]:
+-	"""Build a defensive commit callback for one old object."""
++def delete_source_after_commit(source: StorageDriver, row, stats: dict, logger) -> Callable[[], None]:
++	"""Build a commit callback that deletes a moved blob's old object."""
++	is_private = bool(row.is_private)
+ 
+ 	def delete_source() -> None:
+ 		try:
+-			# A malformed or historical duplicate row may still own this object.
+-			# Keep the shared bytes rather than deleting another blob's location.
++			# a historical duplicate row may still own this object; keep its bytes
+ 			if frappe.db.exists(
+ 				"File Blob",
+-				{"driver": source.name, "key": key, "is_private": cint(is_private)},
++				{"driver": source.name, "key": row.key, "is_private": cint(is_private)},
+ 			):
+ 				return
+-			source.delete(key, is_private=is_private)
++			source.delete(row.key, is_private=is_private)
+ 		except Exception:
+ 			stats["errors"] += 1
+ 			logger.warning(
+-				f"storage relocation: could not delete source bytes of blob {blob_name} (key {key})",
++				f"storage relocation: could not delete source bytes of blob {row.name} (key {row.key})",
+ 				exc_info=True,
+ 			)
+ 
+diff --git a/frappe/storage/s3_driver.py b/frappe/storage/s3_driver.py
+index c8792c257e..01b68e15fe 100644
+--- a/frappe/storage/s3_driver.py
++++ b/frappe/storage/s3_driver.py
+@@ -20,11 +20,9 @@ MISSING_KEY_CODES = ("404", "NoSuchKey", "NotFound")
+ 
+ 
+ def get_site_prefix(config: dict) -> str:
+-	"""The site's folder in the bucket: ``storage_driver_config.prefix``, or
+-	12 hex characters of the SHA-256 of the database name.
++	"""The site's folder in the bucket: ``storage_driver_config.prefix``, else a hash of the database name.
+ 
+-	A database name is set once and is unique on a server, and a hash keeps
+-	it out of the presigned URLs users see."""
++	The hash keeps the database name out of the presigned URLs users see."""
+ 	prefix = (config.get("prefix") or "").strip("/")
+ 	if not prefix:
+ 		return hashlib.sha256(frappe.conf.db_name.encode()).hexdigest()[:12]
+@@ -34,26 +32,10 @@ def get_site_prefix(config: dict) -> str:
+ 
+ 
+ class S3Driver(StorageDriver):
+-	"""Store blobs in an S3 (or S3-compatible) bucket.
++	"""Store blobs in an S3 (or S3-compatible) bucket, configured by ``storage_driver_config``.
+ 
+-	``boto3`` is an optional dependency, imported lazily on instantiation.
+-
+-	Site config, under ``storage_driver_config``:
+-
+-	- ``bucket`` (required): bucket name.
+-	- ``region``: AWS region name.
+-	- ``endpoint_url``: for S3-compatible stores (MinIO, R2, ...).
+-	- ``access_key_id`` / ``secret_access_key``: static credentials.
+-	  When absent, the default boto3 credential chain applies.
+-
+-	- ``prefix``: the site's folder in the bucket. Defaults to a hash of
+-	  the site's database name, so sites can share a bucket.
+-
+-	Object keys are the blob key under a ``private/`` or ``public/``
+-	prefix, picked by the ``is_private`` kwarg. New blob keys start with
+-	the site prefix, and the driver deletes only keys under it. A site
+-	restored from another site's backup can still read the other site's
+-	objects, but never deletes them."""
++	It deletes only keys under the site prefix, so a site restored from
++	another site's backup can read that site's objects but never deletes them."""
+ 
+ 	name = "s3"
+ 
+@@ -141,14 +123,7 @@ class S3Driver(StorageDriver):
+ 		mime_type: str | None = None,
+ 		as_attachment: bool = False,
+ 	) -> str | None:
+-		"""Presigned GET that serves the blob the way Frappe would.
+-
+-		S3 answers with the Content-Type and Content-Disposition the URL
+-		carries, so a PDF shows in an ``<iframe>`` and active content still
+-		downloads (``served_type`` decides both).
+-
+-		``is_private`` must be the blob's real privacy flag; it picks the
+-		``private/`` or ``public/`` object prefix."""
++		"""Presigned GET that serves the blob's ``served_type`` Content-Type and disposition."""
+ 		content_type, must_download = served_type(filename, mime_type, as_attachment=as_attachment)
+ 		# the quoted-string fallback keeps printable ASCII only; filename*
+ 		# carries the real name, percent-encoded per RFC 5987
+@@ -171,10 +146,7 @@ class S3Driver(StorageDriver):
+ 		)
+ 
+ 	def upload_target(self, key: str, size: int, *, is_private: bool = False) -> dict | None:
+-		"""Presigned POST for direct browser-to-bucket upload.
+-
+-		The content-length-range condition pins the upload to the declared
+-		size, so the size check done at session creation cannot be bypassed."""
++		"""Presigned POST for direct browser-to-bucket upload, pinned to the declared size."""
+ 		post = self.client.generate_presigned_post(
+ 			Bucket=self.bucket,
+ 			Key=self.object_key(key, is_private),
+diff --git a/frappe/storage/serve.py b/frappe/storage/serve.py
+index 9c4dc71897..a886d68c99 100644
+--- a/frappe/storage/serve.py
++++ b/frappe/storage/serve.py
+@@ -2,33 +2,10 @@
+ # License: MIT. See LICENSE
+ """Serve ``/files/`` and ``/private/files/`` URLs through Storage v2.
+ 
+-A blob URL is ``/files/<blob>/<filename>`` or
+-``/private/files/<blob>/<filename>`` (see ``frappe/storage/url.py``). The
+-filename in the URL is the download name. Any other path under these
+-prefixes is a v1 URL.
+-
+-``/files/``: nginx serves a file it finds on disk, so Python sees only the
+-rest: a public blob on another driver, or a v1 URL whose bytes moved into a
+-blob (relocation keeps ``File.file_url``). Both are public; nothing is
+-checked.
+-
+-``/private/files/``: a private blob is granted by a valid signature
+-(``?e=<epoch>&s=<sig>``), or by a non-Guest session that can download some
+-File row linked to the blob (mirrors ``find_file_by_url``'s any-row rule).
+-A v1 URL goes through ``download_private_file``, which reads a linked blob
+-the same way.
+-
+-A file shows inline unless it is active content (see
+-``frappe.storage.blob.served_type``) or the URL asks for ``?download=1``.
+-
+-Response modes, in order: driver-native signed URL (302 redirect),
+-X-Accel-Redirect (nginx sends the bytes), streamed ``send_file`` with
+-Range support. Mirrors ``frappe.utils.response.send_private_file``.
+-"""
++See "Serving /files/ and /private/files/" in ``frappe/storage/SPEC.md``."""
+ 
+ import os
+ from typing import TYPE_CHECKING
+-from urllib.parse import quote
+ 
+ import werkzeug.utils
+ from werkzeug.exceptions import Forbidden, NotFound
+@@ -41,8 +18,9 @@ from frappe import _
+ from frappe.core.doctype.access_log.access_log import make_access_log
+ from frappe.storage.blob import served_type
+ from frappe.storage.driver import get_driver
+-from frappe.storage.url import PRIVATE_PREFIX, parse_blob_url, verify_signature
++from frappe.storage.url import PRIVATE_PREFIX, native_download_url, parse_blob_url, verify_signature
+ from frappe.utils import cint
++from frappe.utils.response import x_accel_response
+ 
+ if TYPE_CHECKING:
+ 	from frappe.core.doctype.file_blob.file_blob import FileBlob
+@@ -86,16 +64,9 @@ def serve_private_file(path: str) -> Response:
+ def blob_response(blob: "str | FileBlob", filename: str) -> Response:
+ 	"""Serve an authorized blob: a native URL redirect, else the bytes.
+ 
+-	A download is only ever more restrictive than inline, so ``?download=1``
+-	needs no signature of its own."""
+-	if isinstance(blob, str):
+-		blob = frappe.get_doc("File Blob", blob)
++	``?download=1`` needs no signature: a download is never less safe than inline."""
+ 	as_attachment = bool(cint(frappe.form_dict.get("download")))
+-	if response := _native_url_response(blob, filename, as_attachment=as_attachment):
+-		if not blob.is_private:
+-			response.headers["Cache-Control"] = f"public, max-age={PUBLIC_NATIVE_URL_TTL // 2}"
+-		return response
+-	return stream_blob(blob, filename, as_attachment=as_attachment)
++	return stream_blob(blob, filename, as_attachment=as_attachment, allow_native_redirect=True)
+ 
+ 
+ def find_blob(path: str, *, is_private: bool) -> "tuple[FileBlob, str] | None":
+@@ -123,11 +94,9 @@ def find_public_blob(path: str) -> "tuple[FileBlob, str] | None":
+ 
+ 
+ def find_readable_blob(path: str, fid: str | None = None) -> "tuple[FileBlob, str] | None":
+-	"""Return ``(blob, filename)`` behind a ``/files/`` or ``/private/files/``
+-	URL when the session user may read it, else None.
++	"""Return ``(blob, filename)`` behind a files URL the session user may read, else None.
+ 
+-	Applies the serve routes' session rules, without signatures. For
+-	server-side readers such as the PDF renderer."""
++	The serve routes' session rules without signatures, for server-side readers like the PDF renderer."""
+ 	from frappe.core.doctype.file.utils import find_file_by_url
+ 
+ 	if not path.startswith(PRIVATE_PREFIX):
+@@ -152,10 +121,7 @@ def can_access(blob: "FileBlob", filename: str) -> bool:
+ 
+ 
+ def has_file_permission(blob_name: str) -> bool:
+-	"""True if any File row linked to the blob is downloadable by the session user.
+-
+-	Mirrors ``find_file_by_url``: the same blob may back many attachments;
+-	access through any one of them is enough."""
++	"""True if the session user can download any File row linked to the blob, like ``find_file_by_url``."""
+ 	for file_data in frappe.get_all("File", filters={"blob": blob_name}, fields="*"):
+ 		file = frappe.get_doc(doctype="File", **file_data)
+ 		if file.is_downloadable():
+@@ -171,15 +137,10 @@ def stream_blob(
+ 	environ: dict | None = None,
+ 	allow_native_redirect: bool = False,
+ ) -> Response:
+-	"""Serve a blob after the caller has authorized the read.
++	"""Serve a blob the caller has authorized. No permission check, no access log.
+ 
+-	Unlike :func:`serve_private_file`, this function performs no permission lookup and
+-	writes no File access log. Non-local drivers are streamed directly so Range
+-	requests work without requiring a seekable driver stream.
+-
+-	``allow_native_redirect`` lets the response redirect to the driver's
+-	native URL. It is off by default because some clients, such as WebDAV
+-	clients, cannot follow cross-host redirects."""
++	``allow_native_redirect`` allows a 302 to the driver's URL. It is off by
++	default because some clients (WebDAV) cannot follow cross-host redirects."""
+ 	if isinstance(blob, str):
+ 		blob = frappe.get_doc("File Blob", blob)
+ 
+@@ -197,7 +158,7 @@ def stream_blob(
+ 	mime_type, as_attachment = served_type(filename, blob.mime_type, as_attachment=as_attachment)
+ 
+ 	etag = blob.checksum
+-	if etag and request.if_none_match.contains_weak(etag):
++	if request.if_none_match.contains_weak(etag):
+ 		response = Response(status=304)
+ 		response.set_etag(etag)
+ 		return response
+@@ -210,9 +171,8 @@ def stream_blob(
+ 			raise NotFound
+ 
+ 		if request.headers.get("X-Use-X-Accel-Redirect"):
+-			response = x_accel_response(blob, filename, mime_type, as_attachment)
+-			if etag:
+-				response.set_etag(etag)
++			response = x_accel_response(x_accel_path(blob), filename, mime_type, as_attachment)
++			response.set_etag(etag)
+ 			return response
+ 
+ 		# real file on disk: send_file gets size + mtime, so Range works
+@@ -223,23 +183,20 @@ def stream_blob(
+ 			conditional=True,
+ 			as_attachment=as_attachment,
+ 			download_name=filename,
+-			etag=etag or True,
++			etag=etag,
+ 		)
+ 
+ 	return _stream_driver_response(blob, filename, request, mime_type=mime_type, as_attachment=as_attachment)
+ 
+ 
+ def _native_url_response(blob: "FileBlob", filename: str, *, as_attachment: bool = False) -> Response | None:
+-	driver = get_driver(blob.driver)
+-	native = driver.download_url(
+-		blob.key,
+-		filename,
+-		NATIVE_URL_TTL if blob.is_private else PUBLIC_NATIVE_URL_TTL,
+-		is_private=bool(blob.is_private),
+-		mime_type=blob.mime_type,
+-		as_attachment=as_attachment,
+-	)
+-	return werkzeug.utils.redirect(native, 302) if native else None
++	expires_in = NATIVE_URL_TTL if blob.is_private else PUBLIC_NATIVE_URL_TTL
++	if not (native := native_download_url(blob, filename, expires_in, as_attachment=as_attachment)):
++		return None
++	response = werkzeug.utils.redirect(native, 302)
++	if not blob.is_private:
++		response.headers["Cache-Control"] = f"public, max-age={PUBLIC_NATIVE_URL_TTL // 2}"
++	return response
+ 
+ 
+ def _stream_driver_response(
+@@ -264,8 +221,7 @@ def _stream_driver_response(
+ 				response = Response(status=416)
+ 				response.headers["Content-Range"] = f"bytes */{file_size}"
+ 				response.headers["Accept-Ranges"] = "bytes"
+-				if blob.checksum:
+-					response.set_etag(blob.checksum)
++				response.set_etag(blob.checksum)
+ 				return response
+ 
+ 			start, stop = resolved
+@@ -290,26 +246,13 @@ def _stream_driver_response(
+ 	response.headers.set(
+ 		"Content-Disposition", "attachment" if as_attachment else "inline", filename=request_filename
+ 	)
+-	if blob.checksum:
+-		response.set_etag(blob.checksum)
++	response.set_etag(blob.checksum)
+ 	return response
+ 
+ 
+-def x_accel_response(blob: "FileBlob", filename: str, mime_type: str, as_attachment: bool) -> Response:
+-	"""Let nginx send the bytes. Mirrors ``send_private_file``'s X-Accel branch."""
+-	if blob.is_private:
+-		private_path = frappe.local.conf.get("private_path", "private")
+-		accel_path = "/protected/" + os.path.join(private_path, "files", blob.key)
+-	else:
+-		accel_path = "/files/" + blob.key
+-
+-	response = Response()
+-	response.headers["X-Accel-Redirect"] = quote(frappe.utils.encode(accel_path))
+-	response.headers["Cache-Control"] = "private,max-age=3600,stale-while-revalidate=86400"
+-	response.headers["Accept-Ranges"] = "bytes"
+-	response.headers["Content-Type"] = mime_type
+-
+-	if as_attachment:
+-		response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename)}"
+-
+-	return response
++def x_accel_path(blob: "FileBlob") -> str:
++	"""nginx-internal path of a local blob."""
++	if not blob.is_private:
++		return "/files/" + blob.key
++	private_path = frappe.local.conf.get("private_path", "private")
++	return "/protected/" + os.path.join(private_path, "files", blob.key)
+diff --git a/frappe/storage/tests/test_blob.py b/frappe/storage/tests/test_blob.py
+index 195751326a..f937baa6ef 100644
+--- a/frappe/storage/tests/test_blob.py
++++ b/frappe/storage/tests/test_blob.py
+@@ -118,7 +118,7 @@ class TestPutBlob(IntegrationTestCase):
+ 			self.assertEqual(self.put(unique_bytes(b"plain text ")).mime_type, "application/octet-stream")
+ 
+ 	def test_validate_upload_rejects_pdf_with_javascript(self):
+-		# legacy File.check_content parity on the finish_upload path
++		# legacy File.check_content parity on the upload session finish path
+ 		with fake():
+ 			blob = self.put(unique_bytes(b"%PDF-1.4\n"))
+ 			self.assertEqual(blob.mime_type, "application/pdf")
+diff --git a/frappe/storage/tests/test_file_integration.py b/frappe/storage/tests/test_file_integration.py
+index e5972428e1..e559aa3745 100644
+--- a/frappe/storage/tests/test_file_integration.py
++++ b/frappe/storage/tests/test_file_integration.py
+@@ -4,11 +4,9 @@ import hashlib
+ import io
+ import os
+ import zipfile
+-from unittest.mock import patch
+ 
+ import frappe
+ from frappe.client import attach_file
+-from frappe.core.doctype.file.file_v2 import create_file_from_blob
+ from frappe.storage import backfill, get_driver, put_blob
+ from frappe.storage.blob import validate_upload
+ from frappe.storage.gc import MIN_AGE_HOURS
+@@ -236,53 +234,6 @@ class TestFileStorageIntegration(IntegrationTestCase):
+ 				)
+ 				self.assertFalse(frappe.db.exists("File", zip_file.name))
+ 
+-	def test_create_file_from_blob(self):
+-		from frappe.model.base_document import get_controller
+-
+-		with storage_v2(), fake():
+-			blob = put_blob(io.BytesIO(unique_png()), is_private=True, filename="direct.png")
+-			self.delete_later("File Blob", blob.name)
+-			todo = frappe.get_doc(doctype="ToDo", description="storage v2 blob attach target").insert()
+-			self.delete_later("ToDo", todo.name)
+-
+-			# a subclass that overrides after_insert still gets the attachment comment
+-			with patch.object(get_controller("File"), "after_insert", lambda self: None):
+-				file = create_file_from_blob(
+-					blob,
+-					"direct.png",
+-					attached_to_doctype="ToDo",
+-					attached_to_name=todo.name,
+-					is_private=True,
+-				)
+-			self.delete_later("File", file.name)
+-			self.assertEqual((file.blob, file.file_size), (blob.name, blob.file_size))
+-			self.assertEqual(file.file_url, f"/private/files/{blob.name}/direct.png")
+-			comment = {"reference_doctype": "ToDo", "reference_name": todo.name, "comment_type": "Attachment"}
+-			self.assertTrue(frappe.db.exists("Comment", comment))
+-
+-			# a blob name works too; the URL names the blob's key
+-			by_name = create_file_from_blob(blob.name, "by-name.png", is_private=True)
+-			self.delete_later("File", by_name.name)
+-			self.assertEqual((by_name.blob, by_name.file_url), (blob.name, file.file_url))
+-
+-			self.assertRaises(
+-				frappe.ValidationError, create_file_from_blob, blob, "mismatch.png", is_private=False
+-			)
+-
+-			pending = frappe.get_doc(
+-				doctype="File Blob",
+-				key=f"pending/{frappe.generate_hash(length=16)}",
+-				checksum=frappe.generate_hash(length=64),
+-				driver="memory",
+-				file_size=1,
+-				is_private=1,
+-				status="Pending",
+-			).insert()
+-			self.delete_later("File Blob", pending.name)
+-			self.assertRaises(
+-				frappe.ValidationError, create_file_from_blob, pending.name, "pending.png", is_private=True
+-			)
+-
+ 	def test_legacy_upload_apis_store_blobs(self):
+ 		from frappe.utils.file_manager import save_file
+ 
+diff --git a/frappe/storage/tests/test_serve_upload.py b/frappe/storage/tests/test_serve_upload.py
+index 4d975a70c9..08c8c448d3 100644
+--- a/frappe/storage/tests/test_serve_upload.py
++++ b/frappe/storage/tests/test_serve_upload.py
+@@ -11,47 +11,35 @@ from concurrent.futures import ThreadPoolExecutor
+ from contextvars import copy_context
+ from threading import Barrier
+ from unittest.mock import patch
+-from urllib.parse import urlencode
+ 
+ from werkzeug.exceptions import Forbidden, NotFound
+-from werkzeug.test import TestResponse
+ 
+ import frappe
+ import frappe.storage
+ from frappe.core.doctype.file.exceptions import MaxFileSizeReachedError
+-from frappe.core.doctype.file.file_v2 import create_file_from_blob
+ from frappe.storage.blob import put_blob
+ from frappe.storage.local_driver import LocalDriver
+ from frappe.storage.memory_driver import MemoryDriver
+ from frappe.storage.serve import serve_private_file, serve_public_file, stream_blob
+ from frappe.storage.tests import (
+-	file_permissions_enforced,
+ 	hook_value,
+ 	storage_v2,
+ 	unique_bytes,
+ 	use_driver,
+ )
+ from frappe.storage.upload import (
+-	BLOB_SESSION,
+-	FILE_SESSION,
+ 	FINISHING_SUFFIX,
+ 	claim_session,
+ 	create_blob_upload,
+-	create_upload,
+ 	delete_session,
+ 	expire_stale_upload_sessions,
+-	finish_upload,
+ 	finish_upload_to_blob,
+-	get_request_bytes,
+ 	get_session_paths,
+ 	get_uploads_dir,
+-	require_session_policy,
+ 	upload_blob_chunk,
+-	upload_chunk,
+ )
+ from frappe.storage.url import make_signature
+ from frappe.tests import IntegrationTestCase
+-from frappe.tests.test_api import FrappeAPITestCase, make_request
+ from frappe.tests.test_chrome_pdf_interceptor import _fire_request, _make_page, _make_session
+ from frappe.utils import set_request
+ from frappe.utils.logging import ensure_log_table, get_log_db
+@@ -115,13 +103,8 @@ def response_body(response) -> bytes:
+ 	return b"".join(response.response)
+ 
+ 
+-def blob_of(result):
+-	"""The File Blob behind a finish result, which is a File row or the blob itself."""
+-	return frappe.get_doc("File Blob", result.blob) if result.doctype == "File" else result
+-
+-
+ class TestServeUpload(IntegrationTestCase):
+-	"""GET /files/ and /private/files/ serve routes and the three-step upload flow.
++	"""GET /files/ and /private/files/ serve routes and blob upload sessions.
+ 
+ 	Upload session files land in private/files/.uploads and are removed
+ 	in tearDown."""
+@@ -157,33 +140,18 @@ class TestServeUpload(IntegrationTestCase):
+ 			if hasattr(frappe.local, "request"):
+ 				del frappe.local.request
+ 
+-	def send_chunk(self, upload_id: str, offset: int, data: bytes):
+-		# upload_chunk takes a raw PUT body
+-		set_request(method="PUT", path="/", data=data)
+-		try:
+-			return upload_chunk(upload_id, offset)
+-		finally:
+-			if hasattr(frappe.local, "request"):
+-				del frappe.local.request
+-
+-	def open_session(self, filename: str, size: int, *, mode="chunked", is_private=1, **target) -> str:
+-		result = create_upload(filename, size, is_private=is_private, **target)
+-		self.assertEqual(result["mode"], mode)
+-		self._sessions.append(result["upload_id"])
+-		return result["upload_id"]
+-
+-	def open_blob_session(self, filename: str, size: int, *, mode="chunked") -> str:
++	def open_session(self, filename: str, size: int, *, mode="chunked") -> str:
+ 		result = create_blob_upload(filename, size)
+ 		self.assertEqual(result["mode"], mode)
+ 		self._sessions.append(result["upload_id"])
+ 		return result["upload_id"]
+ 
+-	def session_kinds(self):
+-		"""The public File flow and the trusted blob flow share every session rule."""
+-		return (
+-			("file", self.open_session, self.send_chunk, finish_upload),
+-			("blob", self.open_blob_session, upload_blob_chunk, finish_upload_to_blob),
+-		)
++	def attach_blob(self, blob, file_name: str):
++		"""A File row linked to ``blob``, which grants access to a private blob."""
++		folder = "/private/files" if blob.is_private else "/files"
++		return frappe.get_doc(
++			doctype="File", file_name=file_name, file_url=f"{folder}/{blob.name}/{file_name}"
++		).insert(ignore_permissions=True)
+ 
+ 	def session_files(self, upload_id: str) -> set[str]:
+ 		"""Which of the session's meta, claimed meta, and part files exist."""
+@@ -260,7 +228,7 @@ class TestServeUpload(IntegrationTestCase):
+ 					self.serve(path, **query)
+ 
+ 			frappe.set_user("Administrator")
+-			create_file_from_blob(blob, "report.txt", is_private=True)
++			self.attach_blob(blob, "report.txt")
+ 			self.assertEqual(response_body(self.serve(url)), content)
+ 			self.assertEqual(response_body(self.serve(moved_url)), moved_content)
+ 			# Access Log rows live in the site's SQLite log database
+@@ -322,7 +290,7 @@ class TestServeUpload(IntegrationTestCase):
+ 		with storage_v2(), frappe.storage.fake():
+ 			public = put_blob(io.BytesIO(b"<svg>public</svg>"), filename="logo.svg")
+ 			private = put_blob(io.BytesIO(b"private png"), is_private=True, filename="sign.png")
+-			create_file_from_blob(private, "sign.png", is_private=True)
++			self.attach_blob(private, "sign.png")
+ 			moved_url, moved_content = self.insert_moved_file("photo.jpg", is_private=1)
+ 			urls = {
+ 				f"/files/{public.name}/logo.svg": (b"<svg>public</svg>", "image/svg+xml"),
+@@ -484,82 +452,32 @@ class TestServeUpload(IntegrationTestCase):
+ 	def test_upload_entry_points_refuse_bad_input(self):
+ 		with storage_v2(False):
+ 			with self.assertRaises(frappe.ValidationError):
+-				create_upload("off.txt", 10)
++				create_blob_upload("off.txt", 10)
+ 			with self.assertRaises(frappe.ValidationError):
+-				self.send_chunk("doesnotmatter", 0, b"x")
++				upload_blob_chunk("doesnotmatter", 0, b"x")
+ 			with self.assertRaises(frappe.ValidationError):
+-				finish_upload("doesnotmatter")
++				finish_upload_to_blob("doesnotmatter")
+ 
+ 		with storage_v2(), frappe.storage.fake():
+ 			with patch("frappe.core.api.file.get_max_file_size", return_value=1024):
+ 				with self.assertRaises(MaxFileSizeReachedError):
+-					create_upload("big.bin", 2048)
++					create_blob_upload("big.bin", 2048)
+ 			for upload_id in ("", "../../etc/passwd", "abc.def", "abc/def"):
+ 				with self.subTest(upload_id=upload_id), self.assertRaises(frappe.ValidationError):
+ 					get_session_paths(upload_id)
+ 			with self.assertRaises(frappe.ValidationError):
+-				self.send_chunk("../../etc/passwd", 0, b"x")
++				upload_blob_chunk("../../etc/passwd", 0, b"x")
+ 
+-	def test_trusted_sessions_stay_off_http(self):
+-		for function in (create_blob_upload, upload_blob_chunk, finish_upload_to_blob):
+-			self.assertNotIn(function, frappe.whitelisted)
+-		with storage_v2(), frappe.storage.fake():
+-			for bypass in (
+-				{"session_policy": BLOB_SESSION},
+-				{"check_permission": False},
+-				{"restrict_mimetypes": False},
+-			):
+-				with self.subTest(bypass=bypass), self.assertRaises(TypeError):
+-					create_upload("bypass.html", 4, **bypass)
+-
+-			blob_session = self.open_blob_session("private.bin", 4)
+-			with self.assertRaises(frappe.ValidationError):
+-				self.send_chunk(blob_session, 0, b"data")
+-			with self.assertRaises(frappe.ValidationError):
+-				finish_upload(blob_session)
+-			# rejection does not consume the session: the trusted path can finish it
+-			upload_blob_chunk(blob_session, 0, b"data")
+-			self.assertEqual(frappe.db.count("File", {"blob": finish_upload_to_blob(blob_session).name}), 0)
++	def test_upload_sessions_stay_off_http(self):
++		import frappe.storage.upload
+ 
+-			file_session = self.open_session("public.txt", 4)
+-			with self.assertRaises(frappe.ValidationError):
+-				upload_blob_chunk(file_session, 0, b"data")
+-			with self.assertRaises(frappe.ValidationError):
+-				finish_upload_to_blob(file_session)
+-
+-			for policy in (FILE_SESSION, BLOB_SESSION):
+-				with self.subTest(policy=policy), self.assertRaises(frappe.ValidationError):
+-					require_session_policy({}, policy)
+-
+-	def test_chunk_route_streams_a_bounded_raw_put_body(self):
+-		# a POST would run make_form_dict, which decodes the body as text and caps
+-		# it at the generic upload size; only PUT on a streaming path skips that
+-		self.assertEqual(frappe.allowed_http_methods_for_whitelisted_func[upload_chunk], ("PUT",))
+-		self.assertIn(
+-			"/api/method/frappe.storage.upload.upload_chunk", frappe.get_hooks("streaming_request_paths")
++		self.assertEqual(
++			[f for f in frappe.whitelisted if f.__module__ == frappe.storage.upload.__name__], []
+ 		)
+ 
+-		# streaming paths lift the generic byte cap, so the read bounds itself
+-		set_request(method="PUT", path="/", data=b"x" * (64 * 1024))
+-		self.assertEqual(get_request_bytes(limit=4), b"xxxxx")
+-
+-		# form bodies are refused by Content-Type alone, before Werkzeug's form
+-		# parser spools a body of any size
+-		for mimetype, data in (
+-			("multipart/form-data", {"file": (io.BytesIO(b"x" * (256 * 1024)), "huge.bin")}),
+-			("application/x-www-form-urlencoded", {"a": "x" * (256 * 1024)}),
+-		):
+-			with self.subTest(mimetype=mimetype):
+-				set_request(method="PUT", path="/", data=data)
+-				frappe.local.request.max_content_length = None
+-				raw_input = frappe.local.request.environ["wsgi.input"]
+-				with self.assertRaises(frappe.ValidationError):
+-					get_request_bytes(limit=4)
+-				self.assertEqual(raw_input.tell(), 0)
+-
+ 	# ---- upload sessions: flows ----
+ 
+-	def test_chunked_upload_creates_one_file(self):
++	def test_chunked_upload_creates_one_blob(self):
+ 		with storage_v2(), frappe.storage.fake() as store:
+ 			content = unique_bytes(b"chunked upload ") * 20
+ 			half = len(content) // 2
+@@ -568,197 +486,127 @@ class TestServeUpload(IntegrationTestCase):
+ 			# only an offset that leaves no hole is accepted
+ 			for offset in (5, -1):
+ 				with self.subTest(offset=offset), self.assertRaises(frappe.ValidationError):
+-					self.send_chunk(upload_id, offset, b"x")
+-			self.assertEqual(self.send_chunk(upload_id, 0, content[:half])["received"], half)
++					upload_blob_chunk(upload_id, offset, b"x")
++			self.assertEqual(upload_blob_chunk(upload_id, 0, content[:half])["received"], half)
+ 			# retrying a received chunk is allowed, writing past the end is not
+-			self.assertEqual(self.send_chunk(upload_id, 0, content[:half])["received"], half)
++			self.assertEqual(upload_blob_chunk(upload_id, 0, content[:half])["received"], half)
+ 			with self.assertRaises(frappe.ValidationError):
+-				self.send_chunk(upload_id, half + 1, b"x")
+-			self.assertEqual(self.send_chunk(upload_id, half, content[half:])["received"], len(content))
++				upload_blob_chunk(upload_id, half + 1, b"x")
++			self.assertEqual(upload_blob_chunk(upload_id, half, content[half:])["received"], len(content))
++			with open(get_session_paths(upload_id)[1], "rb") as f:
++				self.assertEqual(f.read(), content)
+ 
+ 			checksum = hashlib.sha256(content).hexdigest()
+-			file = finish_upload(upload_id, checksum=checksum, file_name="hello.txt")
+-			blob = frappe.get_doc("File Blob", file.blob)
++			blob = finish_upload_to_blob(upload_id, checksum=checksum)
+ 			self.assertEqual((blob.checksum, blob.file_size), (checksum, len(content)))
+ 			self.assertTrue(store.exists(blob.key, is_private=True))
+ 			self.assertEqual(self.session_files(upload_id), set())
+ 
+ 			with self.assertRaises(frappe.ValidationError):
+-				finish_upload(upload_id, file_name="hello.txt")
+-			self.assertEqual(frappe.db.count("File", {"blob": file.blob}), 1)
++				finish_upload_to_blob(upload_id)
+ 
+-	def test_trusted_upload_creates_a_blob_without_file_gates_or_hooks(self):
++	def test_upload_creates_a_blob_without_file_gates_or_hooks(self):
+ 		hook_calls = []
+ 
+ 		def adopt(*, doc):
+ 			hook_calls.append(doc)
+ 			return doc
+ 
+-		first, second = b"first half ", unique_bytes(b"second half ")
+-		with storage_v2(), frappe.storage.fake() as store, hook_value("after_file_upload", [adopt]):
+-			# a Guest may open a trusted session for an .html name: the caller authorizes it
++		content = unique_bytes(b"<!DOCTYPE html><html><body>")
++		with storage_v2(), frappe.storage.fake(), hook_value("after_file_upload", [adopt]):
++			# a Guest may open a session for an .html name: the caller authorizes it
+ 			frappe.set_user("Guest")
+-			upload_id = self.open_blob_session("trusted.html", len(first + second))
+-			self.assertEqual(upload_blob_chunk(upload_id, 0, first)["received"], len(first))
+-			# the next chunk appends to the part file instead of truncating it
+-			self.assertEqual(
+-				upload_blob_chunk(upload_id, len(first), second)["received"], len(first + second)
+-			)
+-			with open(get_session_paths(upload_id)[1], "rb") as f:
+-				self.assertEqual(f.read(), first + second)
+-
+-			blob = finish_upload_to_blob(upload_id, checksum=hashlib.sha256(first + second).hexdigest())
+-			self.assertEqual(blob.file_size, len(first + second))
+-			self.assertTrue(store.exists(blob.key, is_private=True))
++			upload_id = self.open_session("trusted.html", len(content))
++			upload_blob_chunk(upload_id, 0, content)
++			blob = finish_upload_to_blob(upload_id)
++			self.assertEqual(blob.file_size, len(content))
+ 			self.assertEqual(frappe.db.count("File", {"blob": blob.name}), 0)
+ 			self.assertEqual(hook_calls, [])
+-			self.assertEqual(self.session_files(upload_id), set())
+ 
++	def test_direct_upload_finishes_from_the_bucket_object(self):
++		with storage_v2(), use_driver(DirectTargetDriver()) as driver:
++			content = unique_bytes(b"direct upload bytes ")
++			upload_id = self.open_session("direct.bin", len(content), mode="direct")
++			with self.assertRaises(frappe.ValidationError):
++				upload_blob_chunk(upload_id, 0, b"x")
++			# finishing before the browser uploaded fails and keeps the session
+ 			with self.assertRaises(frappe.ValidationError):
+ 				finish_upload_to_blob(upload_id)
+ 
+-	def test_ordinary_user_uploads_to_own_todo_and_only_they_read_it_privately(self):
+-		uploader, stranger = "test1@example.com", "test2@example.com"
+-		with storage_v2(), frappe.storage.fake() as store, file_permissions_enforced():
+-			files = {}
+-			with self.set_user(uploader):
+-				todo = frappe.get_doc(doctype="ToDo", description="storage v2 upload").insert()
+-				for is_private in (0, 1):
+-					content = unique_bytes(b"ordinary user upload ")
+-					upload_id = self.open_session(
+-						"notes.txt", len(content), is_private=is_private, doctype="ToDo", docname=todo.name
+-					)
+-					self.send_chunk(upload_id, 0, content)
+-					file = finish_upload(upload_id, checksum=hashlib.sha256(content).hexdigest())
+-					files[is_private] = (file, content)
+-
+-					self.assertEqual(file.owner, uploader)
+-					self.assertEqual((file.attached_to_doctype, file.attached_to_name), ("ToDo", todo.name))
+-					self.assertEqual(file.is_private, is_private)
+-					blob_key = frappe.db.get_value("File Blob", file.blob, "key")
+-					self.assertTrue(store.exists(blob_key, is_private=bool(is_private)))
+-
+-				private_file, private_content = files[1]
+-				self.assertEqual(response_body(self.serve(private_file.file_url)), private_content)
+-
+-			with self.set_user(stranger):
+-				public_file, public_content = files[0]
+-				self.assertEqual(response_body(self.serve(public_file.file_url)), public_content)
+-				with self.assertRaises(Forbidden):
+-					self.serve(private_file.file_url)
+-
+-	def test_guest_uploads_follow_system_settings(self):
+-		settings = {
+-			"allow_guests_to_upload_files": 1,
+-			"allowed_doctypes_for_guest_uploads": "ToDo\n\nBlog Post\n",
+-		}
+-		todo = {"doctype": "ToDo", "docname": "new-todo-1"}
+-		with storage_v2(), frappe.storage.fake():
+-			with self.change_settings("System Settings", settings):
+-				frappe.set_user("Guest")
+-				with self.assertRaises(frappe.PermissionError):
+-					create_upload("ok.png", 10, doctype="Contact", docname="new-contact-1")
+-				# guests keep upload_file's mimetype allowlist, at create and at finish
+-				with self.assertRaises(frappe.ValidationError):
+-					create_upload("evil.html", 10, **todo)
+-				upload_id = self.open_session("ok.png", 10, **todo)
+-				self.assertEqual(self.send_chunk(upload_id, 0, b"abc")["received"], 3)
+-				with self.assertRaises(frappe.ValidationError):
+-					finish_upload(upload_id, file_name="evil.html")
+-
+-			# every guest is the same session user, so the permission check runs per chunk
+-			with self.assertRaises(frappe.PermissionError):
+-				self.send_chunk(upload_id, 3, b"def")
++			driver.write(f"uploads/{upload_id}", io.BytesIO(content), is_private=True)
++			blob = finish_upload_to_blob(upload_id)
++			self.assertEqual(blob.checksum, hashlib.sha256(content).hexdigest())
++			self.assertTrue(driver.exists(blob.key, is_private=True))
++			self.assertFalse(driver.exists(f"uploads/{upload_id}", is_private=True))
+ 
+-	def test_direct_upload_finishes_from_the_bucket_object(self):
+-		with storage_v2(), use_driver(DirectTargetDriver()) as driver:
+-			for kind, open_session, send_chunk, finish in self.session_kinds():
+-				with self.subTest(kind=kind):
+-					content = unique_bytes(b"direct upload bytes ")
+-					upload_id = open_session("direct.bin", len(content), mode="direct")
+-					with self.assertRaises(frappe.ValidationError):
+-						send_chunk(upload_id, 0, b"x")
+-					# finishing before the browser uploaded fails and keeps the session
+-					with self.assertRaises(frappe.ValidationError):
+-						finish(upload_id)
+-
+-					driver.write(f"uploads/{upload_id}", io.BytesIO(content), is_private=True)
+-					blob = blob_of(finish(upload_id))
+-					self.assertEqual(blob.checksum, hashlib.sha256(content).hexdigest())
+-					self.assertTrue(driver.exists(blob.key, is_private=True))
+-					self.assertEqual(frappe.db.count("File", {"blob": blob.name}), 1 if kind == "file" else 0)
+-					self.assertFalse(driver.exists(f"uploads/{upload_id}", is_private=True))
+-
+-				with self.subTest(kind=kind, object="oversize"):
+-					upload_id = open_session("oversize.bin", 3, mode="direct")
+-					driver.write(f"uploads/{upload_id}", io.BytesIO(b"four"), is_private=True)
+-					with self.assertRaises(frappe.ValidationError):
+-						finish(upload_id)
+-					self.assertEqual(self.session_files(upload_id), set())
+-					self.assertFalse(driver.exists(f"uploads/{upload_id}", is_private=True))
++			upload_id = self.open_session("oversize.bin", 3, mode="direct")
++			driver.write(f"uploads/{upload_id}", io.BytesIO(b"four"), is_private=True)
++			with self.assertRaises(frappe.ValidationError):
++				finish_upload_to_blob(upload_id)
++			self.assertEqual(self.session_files(upload_id), set())
++			self.assertFalse(driver.exists(f"uploads/{upload_id}", is_private=True))
+ 
+ 	def test_direct_upload_object_that_vanishes_before_the_read_fails(self):
+ 		with storage_v2(), use_driver(VanishingDirectDriver()):
+ 			upload_id = self.open_session("gone.txt", 10, mode="direct")
+ 			# exists() passes the pre-flight check, read() then finds nothing
+-			with self.assertRaises(frappe.ValidationError):
+-				finish_upload(upload_id, file_name="gone.txt")
+-			self.assertEqual(frappe.db.count("File", {"file_name": "gone.txt"}), 0)
++			with self.assertRaisesRegex(frappe.ValidationError, "no data"):
++				finish_upload_to_blob(upload_id)
++			self.assertEqual(self.session_files(upload_id), set())
+ 
+-	# ---- upload sessions: rules shared by both kinds ----
++	# ---- upload sessions: rules ----
+ 
+-	def test_session_rules_hold_for_both_kinds(self):
++	def test_session_rules(self):
+ 		content = b"session rule bytes"
+ 		failing_finishes = (
+ 			(unique_bytes(b"checksum mismatch "), "sum.txt", "0" * 64),
+ 			(b"<html><script>bad()</script></html>", "disguised.png", None),
+ 		)
+ 		with storage_v2(), frappe.storage.fake():
+-			for kind, open_session, send_chunk, finish in self.session_kinds():
+-				with self.subTest(kind=kind, rule="bound to the owner"):
+-					upload_id = open_session("owned.bin", 10)
+-					with self.set_user("Guest"):
+-						with self.assertRaises(frappe.PermissionError):
+-							send_chunk(upload_id, 0, b"x")
+-						with self.assertRaises(frappe.PermissionError):
+-							finish(upload_id)
+-
+-				with self.subTest(kind=kind, rule="an oversize chunk kills the session"):
+-					upload_id = open_session("small.bin", 3)
++			with self.subTest(rule="bound to the owner"):
++				upload_id = self.open_session("owned.bin", 10)
++				with self.set_user("Guest"):
++					with self.assertRaises(frappe.PermissionError):
++						upload_blob_chunk(upload_id, 0, b"x")
++					with self.assertRaises(frappe.PermissionError):
++						finish_upload_to_blob(upload_id)
++
++			with self.subTest(rule="an oversize chunk kills the session"):
++				upload_id = self.open_session("small.bin", 3)
++				with self.assertRaises(frappe.ValidationError):
++					upload_blob_chunk(upload_id, 0, b"four")
++				self.assertEqual(self.session_files(upload_id), set())
++				with self.assertRaises(frappe.ValidationError):
++					upload_blob_chunk(upload_id, 0, b"x")
++
++			for failing_content, filename, checksum in failing_finishes:
++				with self.subTest(rule="a failed finish drops the session", filename=filename):
++					upload_id = self.open_session(filename, len(failing_content))
++					upload_blob_chunk(upload_id, 0, failing_content)
+ 					with self.assertRaises(frappe.ValidationError):
+-						send_chunk(upload_id, 0, b"four")
++						finish_upload_to_blob(upload_id, checksum=checksum)
+ 					self.assertEqual(self.session_files(upload_id), set())
+-					with self.assertRaises(frappe.ValidationError):
+-						send_chunk(upload_id, 0, b"x")
+-
+-				for failing_content, filename, checksum in failing_finishes:
+-					with self.subTest(kind=kind, rule="a failed finish drops the session", filename=filename):
+-						upload_id = open_session(filename, len(failing_content))
+-						send_chunk(upload_id, 0, failing_content)
+-						with self.assertRaises(frappe.ValidationError):
+-							finish(upload_id, checksum=checksum)
+-						self.assertEqual(self.session_files(upload_id), set())
+-
+-				with self.subTest(kind=kind, rule="a finish without bytes is retryable"):
+-					upload_id = open_session("empty.bin", len(content))
+-					with self.assertRaisesRegex(frappe.ValidationError, "no data"):
+-						finish(upload_id)
+-					self.assertEqual(self.session_files(upload_id), {"meta", "part"})
+-					send_chunk(upload_id, 0, content)
+-					self.assertEqual(blob_of(finish(upload_id)).file_size, len(content))
+-
+-				# a finish that consumed the session deleted its part file; a chunk
+-				# still in flight must not re-create it and report bytes nobody reads
+-				with self.subTest(kind=kind, rule="a session without its part file refuses work"):
+-					upload_id = open_session("missing.bin", len(content))
+-					send_chunk(upload_id, 0, content)
+-					delete_session(get_session_paths(upload_id)[1])
+-					# the no-data check runs before the claim, so the session stays unclaimed
+-					with self.assertRaisesRegex(frappe.ValidationError, "no data"):
+-						finish(upload_id)
+-					with self.assertRaisesRegex(frappe.ValidationError, "no data"):
+-						send_chunk(upload_id, 0, content)
+-					self.assertEqual(self.session_files(upload_id), {"meta"})
++
++			with self.subTest(rule="a finish without bytes is retryable"):
++				upload_id = self.open_session("empty.bin", len(content))
++				with self.assertRaisesRegex(frappe.ValidationError, "no data"):
++					finish_upload_to_blob(upload_id)
++				self.assertEqual(self.session_files(upload_id), {"meta", "part"})
++				upload_blob_chunk(upload_id, 0, content)
++				self.assertEqual(finish_upload_to_blob(upload_id).file_size, len(content))
++
++			# a finish that consumed the session deleted its part file; a chunk
++			# still in flight must not re-create it and report bytes nobody reads
++			with self.subTest(rule="a session without its part file refuses work"):
++				upload_id = self.open_session("missing.bin", len(content))
++				upload_blob_chunk(upload_id, 0, content)
++				delete_session(get_session_paths(upload_id)[1])
++				# the no-data check runs before the claim, so the session stays unclaimed
++				with self.assertRaisesRegex(frappe.ValidationError, "no data"):
++					finish_upload_to_blob(upload_id)
++				with self.assertRaisesRegex(frappe.ValidationError, "no data"):
++					upload_blob_chunk(upload_id, 0, content)
++				self.assertEqual(self.session_files(upload_id), {"meta"})
+ 
+ 	# ---- upload sessions: finish races ----
+ 
+@@ -785,7 +633,7 @@ class TestServeUpload(IntegrationTestCase):
+ 		reads its meta file. The loser sees the session error, not an OSError."""
+ 		content = b"one winner only"
+ 		with storage_v2(), frappe.storage.fake():
+-			upload_id = self.open_blob_session("race.bin", len(content))
++			upload_id = self.open_session("race.bin", len(content))
+ 			upload_blob_chunk(upload_id, 0, content)
+ 			meta_path, part_path = get_session_paths(upload_id)
+ 			real_open = builtins.open
+@@ -807,7 +655,7 @@ class TestServeUpload(IntegrationTestCase):
+ 		it. The finisher sees the session error, not an OSError."""
+ 		content = b"claimed then robbed"
+ 		with storage_v2(), frappe.storage.fake():
+-			upload_id = self.open_blob_session("robbed.bin", len(content))
++			upload_id = self.open_session("robbed.bin", len(content))
+ 			upload_blob_chunk(upload_id, 0, content)
+ 			meta_path, part_path = get_session_paths(upload_id)
+ 			real_rename = os.rename
+@@ -825,64 +673,6 @@ class TestServeUpload(IntegrationTestCase):
+ 			# the claim was still released
+ 			self.assertEqual(self.session_files(upload_id), set())
+ 
+-	# ---- upload sessions: file adoption hook ----
+-
+-	def test_both_upload_routes_run_the_file_adoption_hook_once(self):
+-		from frappe.handler import upload_file
+-
+-		adopted_name = f"adopted-{frappe.generate_hash(length=10)}.txt"
+-		calls, observed = [], []
+-
+-		def adopt(*, doc):
+-			calls.append(doc)
+-			observed.append((doc.is_new(), bool(frappe.db.exists("File", {"blob": doc.blob}))))
+-			doc.file_name = adopted_name
+-			return doc
+-
+-		with storage_v2(), frappe.storage.fake(), hook_value("after_file_upload", [adopt]):
+-			content = unique_bytes(b"file adoption hook ")
+-			upload_id = self.open_session("before-hook.txt", len(content))
+-			self.send_chunk(upload_id, 0, content)
+-			file = finish_upload(upload_id)
+-			self.assertEqual(observed, [(True, False)])
+-			# the hook's mutation is saved
+-			self.assertEqual(file.file_name, adopted_name)
+-			self.assertEqual(frappe.db.get_value("File", file.name, "file_name"), adopted_name)
+-
+-			content = unique_bytes(b"legacy upload ")
+-			set_request(
+-				method="POST",
+-				path="/api/method/upload_file",
+-				data={"file": (io.BytesIO(content), "legacy.txt")},
+-			)
+-			legacy_file = upload_file()
+-
+-		self.assertEqual(len(calls), 2)
+-		self.assertIs(calls[0], file)
+-		self.assertIs(calls[1], legacy_file)
+-
+-	def test_finish_upload_propagates_hook_failure_for_transaction_rollback(self):
+-		file_name = f"failure-{frappe.generate_hash(length=10)}.txt"
+-		marker = f"file-hook-{frappe.generate_hash(length=12)}"
+-
+-		def fail_after_writing(*, doc):
+-			frappe.get_doc(doctype="ToDo", description=marker).insert()
+-			raise RuntimeError("file adoption failed")
+-
+-		content = unique_bytes(b"failing file adoption hook ")
+-		frappe.db.savepoint("file_upload_hook_failure")
+-		try:
+-			with storage_v2(), frappe.storage.fake(), hook_value("after_file_upload", [fail_after_writing]):
+-				upload_id = self.open_session(file_name, len(content))
+-				self.send_chunk(upload_id, 0, content)
+-				with self.assertRaisesRegex(RuntimeError, "file adoption failed"):
+-					finish_upload(upload_id)
+-				self.assertFalse(frappe.db.exists("File", {"file_name": file_name}))
+-		finally:
+-			frappe.db.rollback(save_point="file_upload_hook_failure")
+-
+-		self.assertFalse(frappe.db.exists("ToDo", {"description": marker}))
+-
+ 	# ---- upload sessions: stale sweep ----
+ 
+ 	def test_expire_removes_stale_and_unreadable_sessions_only(self):
+@@ -929,100 +719,3 @@ class TestServeUpload(IntegrationTestCase):
+ 
+ 			self.assertGreaterEqual(expire_stale_upload_sessions(max_age_hours=24), 1)
+ 			self.assertEqual(self.session_files(upload_id), set())
+-
+-
+-class TestUploadChunkRouting(FrappeAPITestCase):
+-	"""PUT .../upload_chunk through the real WSGI pipeline (frappe.app.application).
+-
+-	init_request matches streaming_request_paths against the routed path, and
+-	/api/v2/method/... reaches upload_chunk through a different Werkzeug Rule
+-	than the form the hook declares. A path-matching regression does not raise:
+-	make_form_dict drains the stream first, so the chunk silently gets zero bytes.
+-	"""
+-
+-	def setUp(self):
+-		super().setUp()
+-		self._sessions = []
+-
+-	def tearDown(self):
+-		for upload_id in self._sessions:
+-			delete_session(*get_session_paths(upload_id))
+-		super().tearDown()
+-
+-	def open_session(self, filename: str, size: int, user: str = "Administrator") -> str:
+-		with storage_v2():
+-			frappe.set_user(user)
+-			upload_id = create_upload(filename, size)["upload_id"]
+-			frappe.set_user("Administrator")
+-		self._sessions.append(upload_id)
+-		return upload_id
+-
+-	def put_chunk(
+-		self, endpoint: str, upload_id: str, data: bytes, headers: dict | None = None
+-	) -> TestResponse:
+-		auth = {} if headers else {"sid": self.sid}
+-		query = urlencode({"upload_id": upload_id, "offset": 0, **auth})
+-		# the request thread calls frappe.init() afresh, so the flag must come
+-		# from get_site_config, not from this thread's storage_v2() override
+-		configured = frappe._dict({**frappe.get_site_config(), "storage_v2": 1})
+-		with patch("frappe.config.get_site_config", return_value=configured):
+-			return make_request(
+-				target=self.TEST_CLIENT.open,
+-				args=(f"{endpoint}?{query}",),
+-				kwargs={
+-					"method": "PUT",
+-					"data": data,
+-					"content_type": "application/octet-stream",
+-					"headers": headers,
+-				},
+-			)
+-
+-	def test_every_api_mount_receives_the_full_chunk_bounded_by_the_session_size(self):
+-		v2 = "/api/v2/method/frappe.storage.upload.upload_chunk"
+-		v1 = "/api/v1/method/frappe.storage.upload.upload_chunk"
+-		# v2 returns the value under "data", v1 under "message"
+-		for endpoint, key in ((v2, "data"), (v1, "message")):
+-			with self.subTest(endpoint=endpoint):
+-				response = self.put_chunk(endpoint, self.open_session("route.bin", 10), b"abcdefghij")
+-				self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+-				self.assertEqual(response.json[key]["received"], 10)
+-
+-		# the generic per-request cap is lifted, so the declared size must catch this
+-		response = self.put_chunk(v2, self.open_session("cap.bin", 4), b"too-long-a-chunk")
+-		self.assertEqual(response.status_code, 417, response.get_data(as_text=True))
+-
+-	def test_bearer_authenticated_chunk_receives_the_full_body(self):
+-		# bearer auth runs before the handler and must leave the streaming body unread
+-		from frappe.integrations.doctype.oauth_bearer_token.test_oauth_bearer_token import (
+-			make_oauth_client,
+-		)
+-
+-		user = "test1@example.com"
+-		upload_id = self.open_session("bearer-route.txt", 10, user=user)
+-		access_token = frappe.generate_hash()
+-		client = make_oauth_client()
+-		token = frappe.get_doc(
+-			{
+-				"doctype": "OAuth Bearer Token",
+-				"client": client.name,
+-				"user": user,
+-				"access_token": access_token,
+-				"expires_in": 3600,
+-				"scopes": "all openid",
+-				"status": "Active",
+-			}
+-		).insert(ignore_permissions=True)
+-		# the request opens its own connection, so the token must be committed
+-		frappe.db.commit()  # nosemgrep
+-		self.addCleanup(frappe.db.commit)
+-		self.addCleanup(frappe.delete_doc, "OAuth Client", client.name, force=1, ignore_permissions=True)
+-		self.addCleanup(frappe.delete_doc, "OAuth Bearer Token", token.name, force=1, ignore_permissions=True)
+-
+-		response = self.put_chunk(
+-			"/api/v2/method/frappe.storage.upload.upload_chunk",
+-			upload_id,
+-			b"abcdefghij",
+-			headers={"Authorization": f"Bearer {access_token}"},
+-		)
+-		self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+-		self.assertEqual(response.json["data"]["received"], 10)
+diff --git a/frappe/storage/tests/test_v1_compat.py b/frappe/storage/tests/test_v1_compat.py
+index d86b20ba93..0ba5727a8f 100644
+--- a/frappe/storage/tests/test_v1_compat.py
++++ b/frappe/storage/tests/test_v1_compat.py
+@@ -20,7 +20,6 @@ from unittest.mock import patch
+ import frappe
+ from frappe.core.doctype.file import file_v1
+ from frappe.core.doctype.file.file_v1 import FileV1
+-from frappe.core.doctype.file.file_v2 import create_file_from_blob
+ from frappe.core.doctype.file.utils import get_content_hash
+ from frappe.storage import backfill, fake, get_driver
+ from frappe.storage.gc import MIN_AGE_HOURS, collect_garbage
+@@ -91,7 +90,6 @@ class TestV1BlobCompatShim(V1CompatTestCase):
+ 	def test_new_rows_link_an_existing_blob(self):
+ 		with fake():
+ 			original = self.blob_backed_file(label="relink")
+-			blob = frappe.get_doc("File Blob", original.blob)
+ 
+ 			with storage_v2(False):
+ 				# an amend or attachment copy carries only the blob file_url
+@@ -102,13 +100,6 @@ class TestV1BlobCompatShim(V1CompatTestCase):
+ 				self.assertEqual((copy.blob, copy.file_url), (original.blob, original.file_url))
+ 				self.assertTrue(copy.exists_on_disk())
+ 
+-				file = create_file_from_blob(blob, "handed-over.png", is_private=True)
+-				self.delete_later("File", file.name)
+-				self.assertEqual(file.blob, blob.name)
+-				# the URL names the blob's key, which kept the first upload's name
+-				self.assertEqual(file.file_url, f"/private/files/{blob.name}/{original.file_name}")
+-				self.assertEqual(file.file_name, "handed-over.png")
+-
+ 	def test_reads_go_through_the_blob(self):
+ 		content = unique_png()
+ 		# the local driver puts real bytes on disk, so there is a path
+diff --git a/frappe/storage/upload.py b/frappe/storage/upload.py
+index 856dba5e88..d1608bd5fb 100644
+--- a/frappe/storage/upload.py
++++ b/frappe/storage/upload.py
+@@ -1,27 +1,12 @@
+ # Copyright (c) 2026, Frappe Technologies and contributors
+ # License: MIT. See LICENSE
+-"""Three-step upload flow for Storage v2.
+-
+-1. ``create_upload``: permission and size checks, then a driver-native
+-   direct-upload target or a server-side chunked session.
+-2. ``upload_chunk``: append request bytes at an offset; cumulative size
+-   is enforced against the declared size on every chunk. PUT only, raw
+-   body: no form-encoded content type is accepted (see get_request_bytes).
+-3. ``finish_upload``: spool the parts into a blob, verify the checksum,
+-   validate content, create the File row, drop the session.
+-
+-``create_blob_upload``, ``upload_blob_chunk`` and ``finish_upload_to_blob``
+-run the same flow without a File row, for server code that authorizes the
+-destination itself. They are not whitelisted. Each session records its
+-``session_policy``, and a finish call rejects the other kind.
+-
+-Sessions live under ``sites/<site>/private/files/.uploads/`` as
+-``<upload_id>.meta`` (json) + ``<upload_id>.part`` (bytes). Stale
+-sessions are swept by ``expire_stale_upload_sessions`` (called from GC).
++"""Blob upload sessions for Storage v2: open, send chunks or upload direct, finish.
++
++Trusted server API, not whitelisted: the caller authorizes the destination.
++Sessions live in ``private/files/.uploads/``. See ``SPEC.md`` ("Upload").
+ """
+ 
+ import json
+-import mimetypes
+ import os
+ import re
+ import time
+@@ -40,83 +25,25 @@ if TYPE_CHECKING:
+ UPLOADS_DIR = ".uploads"
+ UPLOAD_ID_PATTERN = re.compile(r"[A-Za-z0-9]+")
+ FINISHING_SUFFIX = ".finishing"
+-FILE_SESSION = "file"
+-BLOB_SESSION = "blob"
+-# mimetypes Werkzeug's form parser recognises: touching request.form/request.files
+-# with one of these set makes it read and spool the whole body, bounded only by
+-# request.max_content_length - None on a streaming request path - rather than by
+-# the session's declared size. get_request_bytes refuses these before that parse
+-# ever starts, since this route's only wire contract is a raw byte stream.
+-FORM_ENCODED_MIMETYPES = frozenset({"multipart/form-data", "application/x-www-form-urlencoded"})
+-
+-
+-@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+-def create_upload(
+-	filename: str,
+-	size: int,
+-	is_private: bool | int | str = 0,
+-	doctype: str | None = None,
+-	docname: str | None = None,
+-):
+-	"""Open an upload session. Checks permission and size before any byte lands."""
+-	check_enabled()
+-	check_upload_permission(doctype, docname)
+-	check_restricted_mimetypes(filename)
+-	return _create_upload(
+-		filename,
+-		size,
+-		is_private=is_private,
+-		session_policy=FILE_SESSION,
+-		doctype=doctype,
+-		docname=docname,
+-	)
+ 
+ 
+ def create_blob_upload(filename: str, size: int, *, is_private: bool = True) -> dict:
+-	"""Open a trusted blob-only upload session.
+-
+-	The caller is responsible for authorizing its destination. This function is
+-	deliberately not HTTP-whitelisted and skips only the framework attachment
+-	permission and restricted-filename MIME gates.
+-	"""
++	"""Open a session bound to the current user. Checks the size before any byte lands."""
+ 	check_enabled()
+-	return _create_upload(
+-		filename,
+-		size,
+-		is_private=is_private,
+-		session_policy=BLOB_SESSION,
+-	)
+-
+-
+-def _create_upload(
+-	filename: str,
+-	size: int,
+-	*,
+-	is_private: bool | int | str,
+-	session_policy: str,
+-	doctype: str | None = None,
+-	docname: str | None = None,
+-) -> dict:
+-	"""Create a session whose File-versus-blob policy is chosen by its server wrapper."""
+-
+ 	size = cint(size)
+ 	check_declared_size(size)
+ 
+ 	upload_id = frappe.generate_hash(length=20)
+-
+-	native = get_driver().upload_target(upload_key(upload_id), size, is_private=bool(cint(is_private)))
++	native = get_driver().upload_target(upload_key(upload_id), size, is_private=bool(is_private))
+ 	mode = "direct" if native else "chunked"
+ 
+ 	save_session_meta(
+ 		upload_id,
+ 		{
+ 			"mode": mode,
+-			"session_policy": session_policy,
+ 			"filename": filename,
+ 			"size": size,
+ 			"is_private": cint(is_private),
+-			"doctype": doctype,
+-			"docname": docname,
+ 			"owner": frappe.session.user,
+ 			"created_at": int(time.time()),
+ 		},
+@@ -126,64 +53,21 @@ def _create_upload(
+ 	return {"mode": "chunked", "upload_id": upload_id}
+ 
+ 
+-@frappe.whitelist(allow_guest=True, methods=["PUT"])  # nosemgrep: guest-whitelisted-method
+-def upload_chunk(upload_id: str, offset: int | str = 0):
+-	"""Write the request body into the session's part file at ``offset``.
+-
+-	The cumulative size must stay within the declared size; a violation
+-	deletes the session. Re-sending an already received chunk is allowed
+-	(idempotent retry), writing past the end of the part file is not."""
+-	check_enabled()
+-	meta, meta_path, part_path = load_session(upload_id)
+-	require_session_policy(meta, FILE_SESSION)
+-	# re-checked per chunk, not only at create_upload: the session outlives
+-	# the request that opened it, and every guest is the same session user,
+-	# so the owner check in load_session does not gate guests on its own
+-	check_upload_permission(meta.get("doctype"), meta.get("docname"))
+-	# bounded by the session's own declared size: this route is a streaming
+-	# request path (frappe.hooks.streaming_request_paths), so init_request lifts
+-	# the generic per-request byte cap for it, and nothing upstream bounds the
+-	# body otherwise
+-	data = get_request_bytes(limit=cint(meta.get("size")))
+-	return _write_upload_chunk(upload_id, offset, data, meta, meta_path, part_path)
+-
+-
+ def upload_blob_chunk(upload_id: str, offset: int, data: bytes) -> dict:
+-	"""Append bytes to a trusted blob-only session after caller authorization.
+-
+-	This ordinary Python interface is deliberately not HTTP-whitelisted.
+-	"""
++	"""Write ``data`` at ``offset``. A retried chunk is fine; a hole or an oversize write is not."""
+ 	check_enabled()
+ 	meta, meta_path, part_path = load_session(upload_id)
+-	require_session_policy(meta, BLOB_SESSION)
+-	return _write_upload_chunk(upload_id, offset, data, meta, meta_path, part_path)
+-
+-
+-def _write_upload_chunk(
+-	upload_id: str,
+-	offset: int | str,
+-	data: bytes,
+-	meta: dict,
+-	meta_path: str,
+-	part_path: str,
+-) -> dict:
+-	"""Write one chunk for either public File or trusted blob sessions."""
+ 	if meta.get("mode") == "direct":
+ 		frappe.throw(_("This upload session expects a direct upload, not chunks"))
+ 
+ 	offset = cint(offset)
+-	received = session_size(part_path)
+-	if offset < 0 or offset > received:
++	if offset < 0 or offset > session_size(part_path):
+ 		frappe.throw(_("Invalid chunk offset"))
+ 
+ 	if offset + len(data) > cint(meta.get("size")):
+ 		delete_session(meta_path, part_path)
+ 		frappe.throw(_("Upload exceeds the declared file size"))
+ 
+-	# save_session_meta creates the part file with the session, so a missing one
+-	# means a concurrent finish already consumed it. Open it in one call and
+-	# refuse: probing first would raise, and re-creating it would resurrect a
+-	# dead session and report bytes as received that nobody will ever read.
+ 	with open_session_part(part_path, write=True) as f:
+ 		f.seek(offset)
+ 		f.write(data)
+@@ -191,112 +75,25 @@ def _write_upload_chunk(
+ 	return {"upload_id": upload_id, "received": session_size(part_path)}
+ 
+ 
+-@frappe.whitelist(allow_guest=True, methods=["POST"])  # nosemgrep: guest-whitelisted-method
+-def finish_upload(
+-	upload_id: str,
+-	checksum: str | None = None,
+-	file_name: str | None = None,
+-	doctype: str | None = None,
+-	docname: str | None = None,
+-	fieldname: str | None = None,
+-	is_private: bool | int | str | None = None,
+-):
+-	"""Turn a finished session into a blob and a File row.
+-
+-	Arguments override the values declared at ``create_upload``; anything
+-	not passed falls back to the session meta."""
+-	check_enabled()
+-
+-	from frappe.core.doctype.file.file_v2 import create_file_from_blob
+-
+-	meta, meta_path, part_path = load_session(upload_id)
+-	require_session_policy(meta, FILE_SESSION)
+-
+-	doctype = doctype or meta.get("doctype")
+-	docname = docname or meta.get("docname")
+-	file_name = file_name or meta.get("filename")
+-	is_private = cint(meta.get("is_private")) if is_private is None else cint(is_private)
+-
+-	ignore_permissions = check_upload_permission(doctype, docname)
+-	check_restricted_mimetypes(file_name)
+-	blob = _finish_upload_to_blob(
+-		upload_id,
+-		meta,
+-		meta_path,
+-		part_path,
+-		checksum=checksum,
+-		filename=file_name,
+-		is_private=bool(is_private),
+-	)
+-
+-	return create_file_from_blob(
+-		blob,
+-		file_name,
+-		attached_to_doctype=doctype,
+-		attached_to_name=docname,
+-		attached_to_field=fieldname,
+-		is_private=bool(is_private),
+-		ignore_permissions=ignore_permissions,
+-	)
+-
+-
+-def finish_upload_to_blob(
+-	upload_id: str,
+-	*,
+-	checksum: str | None = None,
+-	filename: str | None = None,
+-	is_private: bool | None = None,
+-) -> "FileBlob":
+-	"""Finish a trusted blob-only session without creating a File row.
++def finish_upload_to_blob(upload_id: str, *, checksum: str | None = None) -> "FileBlob":
++	"""Store the session's bytes as a blob and drop the session. Creates no File row."""
++	from frappe.storage.blob import put_blob, validate_upload
+ 
+-	This ordinary Python interface is deliberately not HTTP-whitelisted. The
+-	caller must have re-authorized its destination before invoking it.
+-	"""
+ 	check_enabled()
+ 	meta, meta_path, part_path = load_session(upload_id)
+-	require_session_policy(meta, BLOB_SESSION)
+-	filename = filename or meta.get("filename")
+-	is_private = bool(cint(meta.get("is_private"))) if is_private is None else bool(cint(is_private))
+-	return _finish_upload_to_blob(
+-		upload_id,
+-		meta,
+-		meta_path,
+-		part_path,
+-		checksum=checksum,
+-		filename=filename,
+-		is_private=is_private,
+-	)
+-
+-
+-def _finish_upload_to_blob(
+-	upload_id: str,
+-	meta: dict,
+-	meta_path: str,
+-	part_path: str,
+-	*,
+-	checksum: str | None,
+-	filename: str | None,
+-	is_private: bool,
+-) -> "FileBlob":
+-	"""Claim, validate, and clean up either kind of upload session."""
+-	from frappe.storage.blob import put_blob, validate_upload
+-
+-	# fail before claiming when no bytes arrived, so the client can retry
++	filename = meta.get("filename")
++	is_private = bool(cint(meta.get("is_private")))
+ 	direct = meta.get("mode") == "direct"
+-	temp_is_private = bool(cint(meta.get("is_private")))
+-	if direct:
+-		if not get_driver().exists(upload_key(upload_id), is_private=temp_is_private):
+-			frappe.throw(_("Upload session has no data"))
+-	elif session_size(part_path) == 0:
++	# fail before the claim, so the client can still send the bytes and retry
++	if not has_session_data(upload_id, meta, part_path):
+ 		frappe.throw(_("Upload session has no data"))
+ 
+-	# atomic claim: a concurrent or replayed finish_upload must not create
+-	# a second File row from the same session
++	# a single winner when two finishes race on one session
+ 	meta_path = claim_session(meta_path)
+ 
+ 	try:
+ 		if direct:
+-			blob = store_direct_upload(upload_id, temp_is_private, is_private=is_private, filename=filename)
++			blob = store_direct_upload(upload_id, is_private=is_private, filename=filename)
+ 		else:
+ 			with open_session_part(part_path) as stream:
+ 				blob = put_blob(stream, is_private=is_private, filename=filename)
+@@ -314,18 +111,20 @@ def _finish_upload_to_blob(
+ 		delete_session(meta_path, part_path)
+ 
+ 
+-def store_direct_upload(upload_id: str, temp_is_private: bool, *, is_private: bool, filename: str | None):
+-	"""Spool a driver-native direct upload (browser -> bucket) into a blob.
++def has_session_data(upload_id: str, meta: dict, part_path: str) -> bool:
++	if meta.get("mode") == "direct":
++		return get_driver().exists(upload_key(upload_id), is_private=bool(cint(meta.get("is_private"))))
++	return session_size(part_path) > 0
++
+ 
+-	The client sent the bytes to ``upload_key(upload_id)`` in the namespace
+-	declared at ``create_upload``; the temporary object is deleted once the
+-	blob is stored."""
++def store_direct_upload(upload_id: str, *, is_private: bool, filename: str | None) -> "FileBlob":
++	"""Copy a direct (browser -> bucket) upload into a blob, then delete the temporary object."""
+ 	from frappe.storage.blob import put_blob
+ 
+ 	driver = get_driver()
+ 	temp_key = upload_key(upload_id)
+ 	try:
+-		stream = driver.read(temp_key, is_private=temp_is_private)
++		stream = driver.read(temp_key, is_private=is_private)
+ 	except FileNotFoundError:
+ 		frappe.throw(_("Upload session has no data"))
+ 
+@@ -334,7 +133,7 @@ def store_direct_upload(upload_id: str, temp_is_private: bool, *, is_private: bo
+ 			return put_blob(stream, is_private=is_private, filename=filename)
+ 	finally:
+ 		try:
+-			driver.delete(temp_key, is_private=temp_is_private)
++			driver.delete(temp_key, is_private=is_private)
+ 		except Exception:
+ 			frappe.logger("storage").warning(
+ 				f"storage: could not delete finished direct upload {temp_key}", exc_info=True
+@@ -342,11 +141,9 @@ def store_direct_upload(upload_id: str, temp_is_private: bool, *, is_private: bo
+ 
+ 
+ def expire_stale_upload_sessions(max_age_hours: int = 24) -> int:
+-	"""Delete upload sessions untouched for ``max_age_hours``. Return the count removed.
++	"""Delete sessions untouched for ``max_age_hours``, with their direct-upload objects.
+ 
+-	Sweeps every session artifact (``.meta``, ``.part``, claimed
+-	``.meta.finishing``) and, for direct sessions, the driver-side
+-	``upload_key(upload_id)`` temporary object."""
++	Return the count removed."""
+ 	uploads_dir = frappe.get_site_path("private", "files", UPLOADS_DIR)
+ 	if not os.path.isdir(uploads_dir):
+ 		return 0
+@@ -403,51 +200,6 @@ def check_enabled():
+ 		frappe.throw(_("File Storage v2 is not enabled for this site"))
+ 
+ 
+-def check_upload_permission(doctype: str | None = None, docname: str | None = None) -> bool:
+-	"""Enforce ``upload_file``'s gating rules. Return the ignore_permissions flag.
+-
+-	Guests are allowed only when System Settings permit guest uploads, and
+-	only for the allowed doctypes. Logged-in users need write permission on
+-	the target document."""
+-	from frappe.handler import check_write_permission
+-
+-	if frappe.session.user == "Guest":
+-		if not frappe.get_system_settings("allow_guests_to_upload_files"):
+-			raise frappe.PermissionError
+-		guest_allowed_docs = frappe.get_system_settings("allowed_doctypes_for_guest_uploads")
+-		if guest_allowed_docs:
+-			allowed_docs = [doc.strip() for doc in guest_allowed_docs.splitlines() if doc.strip()]
+-			if allowed_docs and doctype not in allowed_docs:
+-				frappe.throw(
+-					_("Guests are not allowed to upload files for {0} Doctype").format(doctype),
+-					frappe.PermissionError,
+-				)
+-		return True
+-
+-	check_write_permission(doctype, docname)
+-	return False
+-
+-
+-def check_restricted_mimetypes(filename: str | None):
+-	"""Legacy parity with ``upload_file``'s ALLOWED_MIMETYPES gate.
+-
+-	Guests and users without desk access may only upload the legacy
+-	allowlisted types. Active content disguised under an allowed extension
+-	is caught separately by ``validate_upload``'s content sniff."""
+-	from frappe.handler import ALLOWED_MIMETYPES
+-
+-	if frappe.session.user == "Guest":
+-		restricted = True
+-	else:
+-		user = frappe.get_lazy_doc("User", frappe.session.user)
+-		restricted = not user.has_desk_access()
+-	if not restricted:
+-		return
+-
+-	if mimetypes.guess_type(filename or "")[0] not in ALLOWED_MIMETYPES:
+-		frappe.throw(_("You can only upload JPG, PNG, GIF, PDF, TXT, CSV or Microsoft documents."))
+-
+-
+ def check_declared_size(size: int):
+ 	from frappe.core.api.file import get_max_file_size
+ 
+@@ -486,24 +238,19 @@ def save_session_meta(upload_id: str, meta: dict):
+ 
+ 
+ def load_session(upload_id: str) -> tuple[dict, str, str]:
++	"""Return the session's meta, meta path and part path. Only its owner may load it."""
+ 	meta_path, part_path = get_session_paths(upload_id)
++	# read without an existence check first: a concurrent finish may delete it
+ 	meta = read_session_meta(meta_path)
+ 	if meta is None:
+-		# a concurrent finish claims and deletes the session, so an
+-		# existence check before the read would leave a race window
+ 		frappe.throw(_("Upload session not found or expired"))
+ 	if meta.get("owner") != frappe.session.user:
+-		# sessions are bound to the user who opened them
+ 		raise frappe.PermissionError
+ 	return meta, meta_path, part_path
+ 
+ 
+ def read_session_meta(meta_path: str) -> dict | None:
+-	"""Read a session meta file. Return None when it is gone or unreadable.
+-
+-	A gone file is the ordinary race, so it stays quiet. Bad permissions, a
+-	truncated file, or a bad device also read as an expired session. Log those:
+-	otherwise a broken uploads directory fails every upload with no signal."""
++	"""Return the session meta, or None when it is gone or unreadable. Logs unreadable files."""
+ 	try:
+ 		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
+ 		with open(meta_path) as f:
+@@ -520,10 +267,7 @@ def read_session_meta(meta_path: str) -> dict | None:
+ 
+ 
+ def session_size(part_path: str) -> int:
+-	"""Bytes received so far. Return 0 when the part file is gone.
+-
+-	A concurrent finish deletes the part file, so a size read after an
+-	existence check would raise instead of reporting an empty session."""
++	"""Bytes received so far. Return 0 when the part file is gone."""
+ 	try:
+ 		return os.path.getsize(part_path)
+ 	except FileNotFoundError:
+@@ -534,13 +278,10 @@ def session_size(part_path: str) -> int:
+ 
+ 
+ def open_session_part(part_path: str, *, write: bool = False):
+-	"""Open a session's part file. Throw when it is gone or unreadable.
++	"""Open a session's part file without creating it. Throw when it is gone.
+ 
+-	Claiming a session does not pin its part file: a chunk write that loaded
+-	the session before the claim still deletes both files when it overruns the
+-	declared size, and the stale-session sweep does not spare a claimed
+-	session. So even a claimed finish can find the bytes gone. Neither mode
+-	creates the file, because a session without a part file is already dead."""
++	A missing part file means the session is dead: a concurrent finish, an
++	oversize chunk or the stale sweep removed it."""
+ 	flags = os.O_RDWR if write else os.O_RDONLY
+ 	try:
+ 		# part_path is built by get_session_paths from an alphanumeric-only upload_id
+@@ -554,17 +295,8 @@ def open_session_part(part_path: str, *, write: bool = False):
+ 	return os.fdopen(fd, "r+b" if write else "rb")
+ 
+ 
+-def require_session_policy(meta: dict, expected: str) -> None:
+-	"""Reject a session created for the other server-owned finish policy."""
+-	if meta.get("session_policy") != expected:
+-		frappe.throw(_("Upload session cannot be used by this endpoint"))
+-
+-
+ def claim_session(meta_path: str) -> str:
+-	"""Atomically claim a session for finishing. Return the claimed meta path.
+-
+-	``os.rename`` guarantees a single winner when two finish_upload calls
+-	race on one session; the loser sees the meta file gone."""
++	"""Rename the meta file to claim the session for finishing. Return the claimed path."""
+ 	claimed = meta_path + FINISHING_SUFFIX
+ 	try:
+ 		os.rename(meta_path, claimed)
+@@ -579,27 +311,3 @@ def delete_session(*paths: str):
+ 			os.remove(path)
+ 		except OSError:
+ 			pass
+-
+-
+-def get_request_bytes(limit: int | None = None) -> bytes:
+-	"""Read the request body as raw bytes.
+-
+-	Refuses a form-encoded body outright, checked by Content-Type alone
+-	(``request.mimetype`` only reads that header) before anything touches
+-	``request.form``/``request.files``. Accessing either would make
+-	Werkzeug parse and spool the whole body regardless, bounded only by
+-	``request.max_content_length`` - which a streaming request path (see
+-	``frappe.hooks.streaming_request_paths``) sets to ``None`` - not by the
+-	``limit`` below. This route's only wire contract is a raw byte stream,
+-	so refusing the alternative outright costs no legitimate caller
+-	anything, and never risks buffering an attacker-declared multipart
+-	body without limit.
+-
+-	With ``limit`` set, reads at most ``limit + 1`` bytes: enough for the
+-	caller to detect an oversized body without ever buffering more than one
+-	declared session's worth of it in memory."""
+-	request = frappe.local.request
+-	if request.mimetype in FORM_ENCODED_MIMETYPES:
+-		frappe.throw(_("This endpoint accepts a raw request body, not form-encoded data"))
+-	stream = request.stream
+-	return stream.read() if limit is None else stream.read(limit + 1)
+diff --git a/frappe/storage/url.py b/frappe/storage/url.py
+index 1b50963178..da55faefaa 100644
+--- a/frappe/storage/url.py
++++ b/frappe/storage/url.py
+@@ -1,16 +1,8 @@
+ # Copyright (c) 2026, Frappe Technologies and contributors
+ # License: MIT. See LICENSE
+-"""URLs of Storage v2 blobs.
++"""Blob URLs, ``/files/<blob>/<filename>`` or ``/private/files/<blob>/<filename>``, and their signatures.
+ 
+-A blob's URL is ``/files/<blob>/<filename>`` when it is public and
+-``/private/files/<blob>/<filename>`` when it is private, the same prefixes
+-as v1. The stored URL uses the filename in the blob key, so nginx finds a
+-public local blob on disk. A URL served by Python may carry any filename;
+-it becomes the download name.
+-
+-A signed URL adds ``?e=<epoch>&s=<sig>`` to a blob URL. A valid
+-signature grants access with no session and no permission query. The
+-signing key is derived from the site ``encryption_key``."""
++See "Signed URLs" in ``frappe/storage/SPEC.md``."""
+ 
+ import hashlib
+ import hmac
+@@ -43,10 +35,9 @@ def blob_url(blob: "FileBlob") -> str:
+ 
+ 
+ def parse_blob_url(url: str) -> tuple[bool, str, str] | None:
+-	"""Split a blob URL into ``(is_private, blob_name, filename)``.
++	"""Split a blob URL into ``(is_private, blob_name, filename)``, else None.
+ 
+-	Returns None for any other URL, such as a v1 ``/files/logo.png``. Only
+-	the shape is checked; the blob may not exist."""
++	Only the shape is checked; the blob may not exist."""
+ 	if url.startswith(PRIVATE_PREFIX):
+ 		is_private, path = True, url[len(PRIVATE_PREFIX) :]
+ 	elif url.startswith(PUBLIC_PREFIX):
+@@ -86,18 +77,28 @@ def verify_signature(blob_name: str, filename: str, expires: str | int, signatur
+ def signed_url_for_blob(
+ 	blob: "str | FileBlob", filename: str, expires_in: int = 3600, *, as_attachment: bool = False
+ ) -> str:
+-	"""Return an expiring URL for a blob and caller-chosen filename.
+-
+-	The file shows inline where a browser can show it safely. Pass
+-	``as_attachment`` to make it download instead.
++	"""Return an expiring URL for a blob, preferring the driver's native URL.
+ 
+-	Prefers the driver's native signed URL (e.g. S3 presigned GET) when the
+-	driver returns one."""
++	The file shows inline where that is safe; ``as_attachment`` makes it download."""
+ 	if isinstance(blob, str):
+ 		blob = frappe.get_doc("File Blob", blob)
++	if native := native_download_url(blob, filename, expires_in, as_attachment=as_attachment):
++		return native
++
++	# a "/" in the name would split the URL path
++	filename = key_filename(filename)
++	expires = int(time.time()) + expires_in
++	signature = make_signature(blob.name, filename, expires)
++	download = "&download=1" if as_attachment else ""
++	prefix = PRIVATE_PREFIX if blob.is_private else PUBLIC_PREFIX
++	return f"{prefix}{blob.name}/{quote(filename, safe='')}?e={expires}&s={signature}{download}"
++
+ 
+-	driver = get_driver(blob.driver)
+-	native = driver.download_url(
++def native_download_url(
++	blob: "FileBlob", filename: str, expires_in: int, *, as_attachment: bool = False
++) -> str | None:
++	"""The driver's own signed URL for a blob (e.g. S3 presigned GET), else None."""
++	return get_driver(blob.driver).download_url(
+ 		blob.key,
+ 		filename,
+ 		expires_in,
+@@ -105,30 +106,6 @@ def signed_url_for_blob(
+ 		mime_type=blob.mime_type,
+ 		as_attachment=as_attachment,
+ 	)
+-	if native:
+-		return native
+-
+-	# a "/" in the name would split the URL path
+-	return signed_path(
+-		blob.name,
+-		key_filename(filename),
+-		int(time.time()) + expires_in,
+-		is_private=bool(blob.is_private),
+-		as_attachment=as_attachment,
+-	)
+-
+-
+-def signed_path(
+-	blob_name: str, filename: str, expires: int, *, is_private: bool, as_attachment: bool = False
+-) -> str:
+-	"""Site-relative blob URL signed until ``expires`` (epoch seconds).
+-
+-	``filename`` is the unquoted download name; it is signed as given and
+-	quoted in the path."""
+-	signature = make_signature(blob_name, filename, expires)
+-	download = "&download=1" if as_attachment else ""
+-	prefix = PRIVATE_PREFIX if is_private else PUBLIC_PREFIX
+-	return f"{prefix}{blob_name}/{quote(filename, safe='')}?e={expires}&s={signature}{download}"
+ 
+ 
+ def signed_url(file: "File", expires_in: int = 3600) -> str:
+diff --git a/frappe/tests/test_streaming_request_paths.py b/frappe/tests/test_streaming_request_paths.py
+index 2140a4e440..d998efc1f3 100644
+--- a/frappe/tests/test_streaming_request_paths.py
++++ b/frappe/tests/test_streaming_request_paths.py
+@@ -18,6 +18,7 @@ def inspect_request_body(offset: int | None = None, payload: str | None = None):
+ 		"data_cached": hasattr(request, "_cached_data"),
+ 		"form_cached": "form" in request.__dict__,
+ 		"max_content_length": request.max_content_length,
++		"user": frappe.session.user,
+ 	}
+ 	state["body"] = request.stream.read().decode()
+ 	return state
+@@ -83,6 +84,40 @@ class TestStreamingRequestPaths(FrappeAPITestCase):
+ 			(state["payload"], state["data_cached"], state["max_content_length"]), ("finish", True, 1024)
+ 		)
+ 
++	def test_bearer_auth_leaves_the_streaming_body_unread(self):
++		from frappe.integrations.doctype.oauth_bearer_token.test_oauth_bearer_token import (
++			make_oauth_client,
++		)
++
++		user = "test1@example.com"
++		access_token = frappe.generate_hash()
++		client = make_oauth_client()
++		token = frappe.get_doc(
++			{
++				"doctype": "OAuth Bearer Token",
++				"client": client.name,
++				"user": user,
++				"access_token": access_token,
++				"expires_in": 3600,
++				"scopes": "all openid",
++				"status": "Active",
++			}
++		).insert(ignore_permissions=True)
++		# the request opens its own connection, so the token must be committed
++		frappe.db.commit()  # nosemgrep
++		self.addCleanup(frappe.db.commit)
++		self.addCleanup(frappe.delete_doc, "OAuth Client", client.name, force=1, ignore_permissions=True)
++		self.addCleanup(frappe.delete_doc, "OAuth Bearer Token", token.name, force=1, ignore_permissions=True)
++
++		response = self.request(
++			ENDPOINT,
++			[ENDPOINT],
++			data=b"123456789",
++			headers={"Authorization": f"Bearer {access_token}"},
++		)
++		state = self.state(response)
++		self.assertEqual((state["user"], state["data_cached"], state["body"]), (user, False, "123456789"))
++
+ 	def test_upload_file_size_cap_applies_on_every_api_mount(self):
+ 		for path in ("/api/method/upload_file", "/api/v1/method/upload_file", "/api/v2/method/upload_file"):
+ 			with self.subTest(path=path), patch("frappe.core.api.file.get_max_file_size", return_value=8):
+diff --git a/frappe/utils/file_manager.py b/frappe/utils/file_manager.py
+index a5343949ec..fe693c07ba 100644
+--- a/frappe/utils/file_manager.py
++++ b/frappe/utils/file_manager.py
+@@ -155,39 +155,23 @@ def save_file(fname, content, dt, dn, folder=None, decode=False, is_private=0, d
+ 	import frappe.storage
+ 
+ 	if frappe.storage.enabled():
+-		# Storage v2: route through File.save_file -> put_blob. The legacy
+-		# write_file / delete_file_data_content hooks are ignored for v2 rows.
++		# Storage v2: File.save_file -> put_blob. The legacy write_file /
++		# delete_file_data_content hooks are ignored for v2 rows.
+ 		warn_deprecated_storage_hooks()
+-		f = frappe.get_doc(
+-			{
+-				"doctype": "File",
+-				"file_name": fname,
+-				"content": content,
+-				"attached_to_doctype": dt,
+-				"attached_to_name": dn,
+-				"attached_to_field": df,
+-				"folder": folder,
+-				"is_private": cint(is_private),
+-			}
+-		)
+-		f.flags.ignore_permissions = True
+-		try:
+-			f.insert()
+-		except frappe.DuplicateEntryError:
+-			return frappe.get_doc("File", f.duplicate_entry)
+-		return f
+-
+-	file_size = check_max_file_size(content)
+-	content_hash = get_content_hash(content)
+-	content_type = mimetypes.guess_type(fname)[0]
+-	fname = get_file_name(fname, content_hash[-6:])
+-	file_data = get_file_data_from_hash(content_hash, is_private=is_private)
+-	if not file_data:
+-		call_hook_method("before_write_file", file_size=file_size)
+-
+-		write_file_method = get_hook_method("write_file", fallback=save_file_on_filesystem)
+-		file_data = write_file_method(fname, content, content_type=content_type, is_private=is_private)
+-		file_data = copy(file_data)
++		file_data = {"file_name": fname, "content": content, "is_private": cint(is_private)}
++	else:
++		file_size = check_max_file_size(content)
++		content_hash = get_content_hash(content)
++		content_type = mimetypes.guess_type(fname)[0]
++		fname = get_file_name(fname, content_hash[-6:])
++		file_data = get_file_data_from_hash(content_hash, is_private=is_private)
++		if not file_data:
++			call_hook_method("before_write_file", file_size=file_size)
++
++			write_file_method = get_hook_method("write_file", fallback=save_file_on_filesystem)
++			file_data = write_file_method(fname, content, content_type=content_type, is_private=is_private)
++			file_data = copy(file_data)
++		file_data.update({"file_size": file_size, "content_hash": content_hash, "is_private": is_private})
+ 
+ 	file_data.update(
+ 		{
+@@ -196,9 +180,6 @@ def save_file(fname, content, dt, dn, folder=None, decode=False, is_private=0, d
+ 			"attached_to_name": dn,
+ 			"attached_to_field": df,
+ 			"folder": folder,
+-			"file_size": file_size,
+-			"content_hash": content_hash,
+-			"is_private": is_private,
+ 		}
+ 	)
+ 
+diff --git a/frappe/utils/response.py b/frappe/utils/response.py
+index 7efb45a90a..e083db485d 100644
+--- a/frappe/utils/response.py
++++ b/frappe/utils/response.py
+@@ -339,15 +339,8 @@ def send_private_file(path: str, filename: str | None = None) -> Response:
+ 	as_attachment = extension.lower() in FORCE_DOWNLOAD_EXTENSIONS
+ 
+ 	if frappe.local.request.headers.get("X-Use-X-Accel-Redirect"):
+-		path = "/protected/" + path
+-		response = Response()
+-		response.headers["X-Accel-Redirect"] = quote(frappe.utils.encode(path))
+-		response.headers["Cache-Control"] = "private,max-age=3600,stale-while-revalidate=86400"
+-		response.headers["Accept-Ranges"] = "bytes"
+-		response.headers["Content-Type"] = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+-
+-		if as_attachment:
+-			response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename)}"
++		mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
++		response = x_accel_response("/protected/" + path, filename, mime_type, as_attachment)
+ 
+ 	else:
+ 		filepath = frappe.utils.get_site_path(path)
+@@ -365,6 +358,20 @@ def send_private_file(path: str, filename: str | None = None) -> Response:
+ 	return response
+ 
+ 
++def x_accel_response(path: str, filename: str, mime_type: str, as_attachment: bool) -> Response:
++	"""Let nginx send the file at the nginx-internal ``path``."""
++	response = Response()
++	response.headers["X-Accel-Redirect"] = quote(frappe.utils.encode(path))
++	response.headers["Cache-Control"] = "private,max-age=3600,stale-while-revalidate=86400"
++	response.headers["Accept-Ranges"] = "bytes"
++	response.headers["Content-Type"] = mime_type
++
++	if as_attachment:
++		response.headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(filename)}"
++
++	return response
++
++
+ def handle_session_stopped():
+ 	from frappe.website.serve import get_response
+ 

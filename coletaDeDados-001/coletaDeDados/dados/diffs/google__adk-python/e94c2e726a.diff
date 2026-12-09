@@ -1,0 +1,1007 @@
+diff --git a/src/google/adk/flows/llm_flows/functions.py b/src/google/adk/flows/llm_flows/functions.py
+index 97e2dd72..5049b40d 100644
+--- a/src/google/adk/flows/llm_flows/functions.py
++++ b/src/google/adk/flows/llm_flows/functions.py
+@@ -19,10 +19,7 @@ from __future__ import annotations
+ from .core._utils import require_agent_name as _require_agent_name
+ from .tools import _batch_executor as _batch_tool_executor
+ from .tools._batch_executor import _execute_prepared_function_calls_async as _execute_prepared_function_calls_async
+-from .tools._batch_executor import _execute_prepared_function_calls_live as _execute_prepared_function_calls_live
+ from .tools._batch_executor import _gather_or_cancel as _gather_or_cancel
+-from .tools._batch_executor import _is_non_blocking_tool as _is_non_blocking_tool
+-from .tools._batch_executor import _launch_non_blocking_call_live as _launch_non_blocking_call_live
+ from .tools._batch_executor import _merge_and_trace_function_response_events as _merge_and_trace_function_response_events
+ from .tools._batch_executor import _prepare_function_calls as _prepare_function_calls
+ from .tools._batch_executor import deep_merge_dicts as deep_merge_dicts
+@@ -63,8 +60,11 @@ from .tools._functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME as REQUEST
+ from .tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME as REQUEST_EUC_FUNCTION_CALL_NAME
+ from .tools._functions import REQUEST_INPUT_FUNCTION_CALL_NAME as REQUEST_INPUT_FUNCTION_CALL_NAME
+ from .tools._live_caller import _emit_streaming_tool_event as _emit_streaming_tool_event
++from .tools._live_caller import _execute_prepared_function_calls_live as _execute_prepared_function_calls_live
+ from .tools._live_caller import _execute_single_prepared_call_live as _execute_single_prepared_call_live
+ from .tools._live_caller import _is_live_request_queue_annotation as _is_live_request_queue_annotation
++from .tools._live_caller import _is_non_blocking_tool as _is_non_blocking_tool
++from .tools._live_caller import _launch_non_blocking_call_live as _launch_non_blocking_call_live
+ from .tools._live_caller import _message_content_for_user as _message_content_for_user
+ from .tools._live_caller import _MESSAGE_EVENT_FIELDS as _MESSAGE_EVENT_FIELDS
+ from .tools._live_caller import _process_function_live_helper as _process_function_live_helper
+diff --git a/src/google/adk/flows/llm_flows/tools/_agent_tools.py b/src/google/adk/flows/llm_flows/tools/_agent_tools.py
+index 24ae342e..ad95a786 100644
+--- a/src/google/adk/flows/llm_flows/tools/_agent_tools.py
++++ b/src/google/adk/flows/llm_flows/tools/_agent_tools.py
+@@ -31,8 +31,8 @@ from ....models.llm_request import LlmRequest
+ from ....tools.base_toolset import BaseToolset
+ from ....tools.tool_context import ToolContext
+ from .._base_llm_processor import BaseLlmRequestProcessor
+-from ._batch_executor import _is_non_blocking_tool
+-from ._batch_executor import _is_streaming_tool
++from ._live_caller import _is_non_blocking_tool
++from ._live_caller import _is_streaming_tool
+ 
+ if TYPE_CHECKING:
+   from ....agents.llm_agent import LlmAgent
+diff --git a/src/google/adk/flows/llm_flows/tools/_batch_executor.py b/src/google/adk/flows/llm_flows/tools/_batch_executor.py
+index 096b1154..98e15aa6 100644
+--- a/src/google/adk/flows/llm_flows/tools/_batch_executor.py
++++ b/src/google/adk/flows/llm_flows/tools/_batch_executor.py
+@@ -17,8 +17,8 @@
+ from __future__ import annotations
+ 
+ import asyncio
++from collections.abc import Callable
+ from collections.abc import Coroutine
+-import inspect
+ import logging
+ from typing import Any
+ from typing import Optional
+@@ -37,7 +37,6 @@ from ..core._utils import as_llm_agent as _as_llm_agent
+ from ._caller import _execute_single_prepared_call_async
+ from ._caller import _prepare_single
+ from ._caller import _PreparedFunctionCall
+-from ._live_caller import _execute_single_prepared_call_live
+ 
+ if TYPE_CHECKING:
+   from ....agents.invocation_context import InvocationContext
+@@ -198,76 +197,6 @@ async def _gather_or_cancel(tasks: list[asyncio.Task[_T]]) -> list[_T]:
+     raise
+ 
+ 
+-def _is_streaming_tool(tool: BaseTool | None) -> bool:
+-  """Checks if a tool is a streaming tool."""
+-  if tool is None:
+-    return False
+-  return hasattr(tool, 'func') and inspect.isasyncgenfunction(tool.func)
+-
+-
+-def _is_non_blocking_tool(tool: BaseTool | None) -> bool:
+-  """Checks if a tool is non-blocking in live mode."""
+-  if tool is None:
+-    return False
+-  if tool.behavior is not None:
+-    return tool.behavior is types.Behavior.NON_BLOCKING
+-  return tool.response_scheduling is not None
+-
+-
+-async def _launch_non_blocking_call_live(
+-    invocation_context: InvocationContext,
+-    function_call: types.FunctionCall,
+-    tool: BaseTool,
+-    tools_dict: dict[str, BaseTool],
+-    agent: LlmAgent,
+-    active_tools_lock: asyncio.Lock,
+-    live_session_id: str | None = None,
+-) -> None:
+-  """Runs a non-blocking live tool's prepare and execute in the background."""
+-  task_key = f'{tool.name}_{function_call.id}'
+-
+-  async def _background_task() -> None:
+-    try:
+-      prepared_call = await _prepare_single(
+-          invocation_context, function_call, tools_dict, agent
+-      )
+-      function_response_event = await _execute_single_prepared_call_live(
+-          invocation_context, prepared_call, agent, active_tools_lock
+-      )
+-      if function_response_event:
+-        if live_session_id is not None:
+-          function_response_event.live_session_id = live_session_id
+-        if invocation_context._event_queue is not None:
+-          await invocation_context._enqueue_event(function_response_event)
+-        elif invocation_context.session_service and invocation_context.session:
+-          await invocation_context.session_service.append_event(
+-              session=invocation_context.session,
+-              event=function_response_event,
+-          )
+-        if (
+-            invocation_context.live_request_queue
+-            and function_response_event.content
+-        ):
+-          invocation_context.live_request_queue.send_content(
+-              function_response_event.content
+-          )
+-    except Exception:
+-      logger.exception('Error running non-blocking tool %s', tool.name)
+-    finally:
+-      async with active_tools_lock:
+-        if (
+-            invocation_context.active_non_blocking_tool_tasks
+-            and task_key in invocation_context.active_non_blocking_tool_tasks
+-        ):
+-          del invocation_context.active_non_blocking_tool_tasks[task_key]
+-
+-  task = asyncio.create_task(_background_task())
+-  async with active_tools_lock:
+-    if invocation_context.active_non_blocking_tool_tasks is None:
+-      invocation_context.active_non_blocking_tool_tasks = {}
+-    invocation_context.active_non_blocking_tool_tasks[task_key] = task
+-
+-
+ async def _prepare_function_calls(
+     invocation_context: InvocationContext,
+     function_calls: list[types.FunctionCall],
+@@ -302,23 +231,22 @@ async def _prepare_function_calls(
+   return await _gather_or_cancel(tasks)
+ 
+ 
+-async def _execute_prepared_function_calls_async(
++async def _execute_prepared_function_calls(
+     invocation_context: InvocationContext,
+     prepared_calls: list[_PreparedFunctionCall],
+-    agent: LlmAgent,
++    *,
++    call_executor: Callable[
++        [_PreparedFunctionCall], Coroutine[Any, Any, Optional[Event]]
++    ],
++    live_session_id: Optional[str] = None,
+ ) -> Optional[Event]:
+-  """Runs the prepared calls in parallel and merges their response events."""
++  """Runs prepared calls in parallel and merges their response events."""
+   if not prepared_calls:
+     return None
+ 
+   # Create tasks for parallel execution
+   tasks = [
+-      _start_execute_task(
+-          prepared_call,
+-          _execute_single_prepared_call_async(
+-              invocation_context, prepared_call, agent
+-          ),
+-      )
++      _start_execute_task(prepared_call, call_executor(prepared_call))
+       for prepared_call in prepared_calls
+   ]
+ 
+@@ -330,6 +258,10 @@ async def _execute_prepared_function_calls_async(
+       event for event in maybe_function_response_events if event is not None
+   ]
+ 
++  if live_session_id is not None:
++    for event in function_response_events:
++      event.live_session_id = live_session_id
++
+   if not function_response_events:
+     return None
+ 
+@@ -338,50 +270,18 @@ async def _execute_prepared_function_calls_async(
+   )
+ 
+ 
+-async def _execute_prepared_function_calls_live(
++async def _execute_prepared_function_calls_async(
+     invocation_context: InvocationContext,
+-    function_call_event: Event,
+     prepared_calls: list[_PreparedFunctionCall],
+     agent: LlmAgent,
+-    active_tools_lock: Optional[asyncio.Lock] = None,
+-) -> Event | None:
+-  """Runs the prepared live calls in parallel and merges their events."""
+-  if not prepared_calls:
+-    return None
+-
+-  if active_tools_lock is None:
+-    active_tools_lock = asyncio.Lock()
+-
+-  # Create tasks for parallel execution
+-  tasks = [
+-      _start_execute_task(
+-          prepared_call,
+-          _execute_single_prepared_call_live(
+-              invocation_context,
+-              prepared_call,
+-              agent,
+-              active_tools_lock,
+-          ),
+-      )
+-      for prepared_call in prepared_calls
+-  ]
+-
+-  # Wait for all tasks to complete
+-  maybe_function_response_events = await _gather_or_cancel(tasks)
+-
+-  # Filter out None results
+-  function_response_events = [
+-      event for event in maybe_function_response_events if event is not None
+-  ]
+-
+-  for event in function_response_events:
+-    event.live_session_id = function_call_event.live_session_id
+-
+-  if not function_response_events:
+-    return None
+-
+-  return _merge_and_trace_function_response_events(
+-      invocation_context, function_response_events
++) -> Optional[Event]:
++  """Runs the prepared calls in parallel and merges their response events."""
++  return await _execute_prepared_function_calls(
++      invocation_context,
++      prepared_calls,
++      call_executor=lambda prepared_call: _execute_single_prepared_call_async(
++          invocation_context, prepared_call, agent
++      ),
+   )
+ 
+ 
+@@ -413,42 +313,10 @@ async def handle_function_calls_live(
+     tools_dict: dict[str, BaseTool],
+ ) -> Event | None:
+   """Calls the functions and returns the function response event."""
+-  agent = _as_llm_agent(invocation_context)
+-  active_tools_lock = asyncio.Lock()
+-
+-  blocking_calls: list[types.FunctionCall] = []
+-  for function_call in function_call_event.get_function_calls():
+-    tool = tools_dict.get(function_call.name) if function_call.name else None
+-    if not _is_streaming_tool(tool) and _is_non_blocking_tool(tool):
+-      assert tool is not None
+-      await _launch_non_blocking_call_live(
+-          invocation_context=invocation_context,
+-          function_call=function_call,
+-          tool=tool,
+-          tools_dict=tools_dict,
+-          agent=agent,
+-          active_tools_lock=active_tools_lock,
+-          live_session_id=function_call_event.live_session_id,
+-      )
+-    else:
+-      blocking_calls.append(function_call)
+-
+-  if not blocking_calls:
+-    return None
++  from . import _live_caller
+ 
+-  # TODO: thread a ToolConfirmation dict through here so an approved tool can
+-  # be re-executed in live mode. No confirmation ever reaches this path, so a
+-  # confirmation-gated tool can only ever be refused, never resumed.
+-  prepared_calls = await _prepare_function_calls(
+-      invocation_context,
+-      blocking_calls,
+-      tools_dict,
+-      agent,
+-  )
+-  return await _execute_prepared_function_calls_live(
+-      invocation_context,
+-      function_call_event,
+-      prepared_calls,
+-      agent,
+-      active_tools_lock,
++  return await _live_caller.handle_function_calls_live(
++      invocation_context=invocation_context,
++      function_call_event=function_call_event,
++      tools_dict=tools_dict,
+   )
+diff --git a/src/google/adk/flows/llm_flows/tools/_functions.py b/src/google/adk/flows/llm_flows/tools/_functions.py
+index 0de35c43..56400b93 100644
+--- a/src/google/adk/flows/llm_flows/tools/_functions.py
++++ b/src/google/adk/flows/llm_flows/tools/_functions.py
+@@ -24,13 +24,14 @@ from typing import TYPE_CHECKING
+ from google.adk.platform import uuid as platform_uuid
+ from google.genai import types
+ 
+-from . import _batch_executor as _batch_tool_executor
+ from ....auth.auth_tool import AuthConfig
+ from ....auth.auth_tool import AuthToolArguments
+ from ....events.event import Event
+ from ....tools.base_tool import BaseTool
+ from ....tools.tool_confirmation import ToolConfirmation
+ from ..core._utils import require_agent_name as _require_agent_name
++from ._batch_executor import handle_function_call_list_async as _handle_function_call_list_async
++from ._live_caller import handle_function_calls_live as _handle_function_calls_live
+ 
+ if TYPE_CHECKING:
+   from ....agents.invocation_context import InvocationContext
+@@ -254,7 +255,7 @@ async def handle_function_call_list_async(
+     tool_confirmation_dict: Optional[dict[str, ToolConfirmation]] = None,
+ ) -> Optional[Event]:
+   """Calls the functions and returns the function response event."""
+-  return await _batch_tool_executor.handle_function_call_list_async(
++  return await _handle_function_call_list_async(
+       invocation_context=invocation_context,
+       function_calls=function_calls,
+       tools_dict=tools_dict,
+@@ -289,7 +290,7 @@ async def handle_function_calls_live(
+     tools_dict: dict[str, BaseTool],
+ ) -> Event | None:
+   """Calls the functions and returns the function response event."""
+-  return await _batch_tool_executor.handle_function_calls_live(
++  return await _handle_function_calls_live(
+       invocation_context=invocation_context,
+       function_call_event=function_call_event,
+       tools_dict=tools_dict,
+diff --git a/src/google/adk/flows/llm_flows/tools/_live_caller.py b/src/google/adk/flows/llm_flows/tools/_live_caller.py
+index 9a0035b8..61b9e89a 100644
+--- a/src/google/adk/flows/llm_flows/tools/_live_caller.py
++++ b/src/google/adk/flows/llm_flows/tools/_live_caller.py
+@@ -14,11 +14,12 @@
+ 
+ """Tool calling for live runs.
+ 
+-Provides the ``tool_runner`` that `_batch_executor` hands to the single tool
+-pipeline in `_caller` for live runs. It dispatches a call one of three ways:
+-`stop_streaming` cancels a running streaming tool, streaming (async-generator)
+-tools fan their chunks out to the `LiveRequestQueue`, and every other tool goes
+-through the same async or thread-pool call as a non-live run.
++Provides both batch (`handle_function_calls_live`) and single-call
++(`_execute_single_prepared_call_live`) tool execution for live runs. It
++dispatches non-blocking tools in the background, cancels running streaming tools
++via `stop_streaming`, fans streaming (async-generator) tool chunks out to the
++`LiveRequestQueue`, and runs every other tool through the same async or
++thread-pool call as a non-live run.
+ """
+ 
+ from __future__ import annotations
+@@ -40,10 +41,14 @@ from ....tools.base_tool import BaseTool
+ from ....tools.function_tool import FunctionTool
+ from ....tools.tool_context import ToolContext
+ from ....utils.context_utils import Aclosing
++from ..core._utils import as_llm_agent as _as_llm_agent
+ from ..core._utils import require_agent_name as _require_agent_name
++from ._batch_executor import _execute_prepared_function_calls
++from ._batch_executor import _prepare_function_calls
+ from ._caller import _build_function_response_content
+ from ._caller import _call_tool_async
+ from ._caller import _execute_single_prepared_call
++from ._caller import _prepare_single
+ from ._caller import _PreparedFunctionCall
+ from ._thread_pool import _call_tool_in_thread_pool
+ 
+@@ -370,3 +375,147 @@ async def _execute_single_prepared_call_live(
+           active_tools_lock,
+       ),
+   )
++
++
++def _is_streaming_tool(tool: BaseTool | None) -> bool:
++  """Checks if a tool is a streaming tool."""
++  if tool is None:
++    return False
++  return hasattr(tool, 'func') and inspect.isasyncgenfunction(tool.func)
++
++
++def _is_non_blocking_tool(tool: BaseTool | None) -> bool:
++  """Checks if a tool is non-blocking in live mode."""
++  if tool is None:
++    return False
++  if tool.behavior is not None:
++    return tool.behavior is types.Behavior.NON_BLOCKING
++  return tool.response_scheduling is not None
++
++
++async def _launch_non_blocking_call_live(
++    invocation_context: InvocationContext,
++    function_call: types.FunctionCall,
++    tool: BaseTool,
++    tools_dict: dict[str, BaseTool],
++    agent: LlmAgent,
++    active_tools_lock: asyncio.Lock,
++    live_session_id: str | None = None,
++) -> None:
++  """Runs a non-blocking live tool's prepare and execute in the background."""
++  task_key = f'{tool.name}_{function_call.id}'
++
++  async def _background_task() -> None:
++    try:
++      prepared_call = await _prepare_single(
++          invocation_context, function_call, tools_dict, agent
++      )
++      function_response_event = await _execute_single_prepared_call_live(
++          invocation_context, prepared_call, agent, active_tools_lock
++      )
++      if function_response_event:
++        if live_session_id is not None:
++          function_response_event.live_session_id = live_session_id
++        if invocation_context._event_queue is not None:
++          await invocation_context._enqueue_event(function_response_event)
++        elif invocation_context.session_service and invocation_context.session:
++          await invocation_context.session_service.append_event(
++              session=invocation_context.session,
++              event=function_response_event,
++          )
++        if (
++            invocation_context.live_request_queue
++            and function_response_event.content
++        ):
++          invocation_context.live_request_queue.send_content(
++              function_response_event.content
++          )
++    except Exception:
++      logger.exception('Error running non-blocking tool %s', tool.name)
++    finally:
++      async with active_tools_lock:
++        if (
++            invocation_context.active_non_blocking_tool_tasks
++            and task_key in invocation_context.active_non_blocking_tool_tasks
++        ):
++          del invocation_context.active_non_blocking_tool_tasks[task_key]
++
++  task = asyncio.create_task(_background_task())
++  async with active_tools_lock:
++    if invocation_context.active_non_blocking_tool_tasks is None:
++      invocation_context.active_non_blocking_tool_tasks = {}
++    invocation_context.active_non_blocking_tool_tasks[task_key] = task
++
++
++async def _execute_prepared_function_calls_live(
++    invocation_context: InvocationContext,
++    function_call_event: Event,
++    prepared_calls: list[_PreparedFunctionCall],
++    agent: LlmAgent,
++    active_tools_lock: Optional[asyncio.Lock] = None,
++) -> Event | None:
++  """Runs the prepared live calls in parallel and merges their events."""
++  if not prepared_calls:
++    return None
++
++  if active_tools_lock is None:
++    active_tools_lock = asyncio.Lock()
++
++  return await _execute_prepared_function_calls(
++      invocation_context,
++      prepared_calls,
++      call_executor=lambda prepared_call: _execute_single_prepared_call_live(
++          invocation_context,
++          prepared_call,
++          agent,
++          active_tools_lock,
++      ),
++      live_session_id=function_call_event.live_session_id,
++  )
++
++
++async def handle_function_calls_live(
++    invocation_context: InvocationContext,
++    function_call_event: Event,
++    tools_dict: dict[str, BaseTool],
++) -> Event | None:
++  """Calls the functions and returns the function response event."""
++  agent = _as_llm_agent(invocation_context)
++  active_tools_lock = asyncio.Lock()
++
++  blocking_calls: list[types.FunctionCall] = []
++  for function_call in function_call_event.get_function_calls():
++    tool = tools_dict.get(function_call.name) if function_call.name else None
++    if not _is_streaming_tool(tool) and _is_non_blocking_tool(tool):
++      assert tool is not None
++      await _launch_non_blocking_call_live(
++          invocation_context=invocation_context,
++          function_call=function_call,
++          tool=tool,
++          tools_dict=tools_dict,
++          agent=agent,
++          active_tools_lock=active_tools_lock,
++          live_session_id=function_call_event.live_session_id,
++      )
++    else:
++      blocking_calls.append(function_call)
++
++  if not blocking_calls:
++    return None
++
++  # TODO: thread a ToolConfirmation dict through here so an approved tool can
++  # be re-executed in live mode. No confirmation ever reaches this path, so a
++  # confirmation-gated tool can only ever be refused, never resumed.
++  prepared_calls = await _prepare_function_calls(
++      invocation_context,
++      blocking_calls,
++      tools_dict,
++      agent,
++  )
++  return await _execute_prepared_function_calls_live(
++      invocation_context,
++      function_call_event,
++      prepared_calls,
++      agent,
++      active_tools_lock,
++  )
+diff --git a/tests/unittests/flows/llm_flows/tools/test_batch_executor.py b/tests/unittests/flows/llm_flows/tools/test_batch_executor.py
+index 89337fe1..b58dcb9b 100644
+--- a/tests/unittests/flows/llm_flows/tools/test_batch_executor.py
++++ b/tests/unittests/flows/llm_flows/tools/test_batch_executor.py
+@@ -96,59 +96,6 @@ def test_merge_parallel_function_response_events_multiple() -> None:
+   assert merged.actions.state_delta == {'key1': 'val1', 'key2': 'val2'}
+ 
+ 
+-def test_is_non_blocking_tool() -> None:
+-  assert not _batch_tool_executor._is_non_blocking_tool(None)
+-
+-  tool_without_scheduling = BaseTool(name='t1', description='desc')
+-  assert not _batch_tool_executor._is_non_blocking_tool(tool_without_scheduling)
+-
+-  tool_with_scheduling = BaseTool(
+-      name='t2',
+-      description='desc',
+-      response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+-  )
+-  assert _batch_tool_executor._is_non_blocking_tool(tool_with_scheduling)
+-
+-  tool_with_behavior_non_blocking = BaseTool(
+-      name='t3',
+-      description='desc',
+-      behavior=types.Behavior.NON_BLOCKING,
+-  )
+-  assert _batch_tool_executor._is_non_blocking_tool(
+-      tool_with_behavior_non_blocking
+-  )
+-
+-  tool_with_behavior_blocking = BaseTool(
+-      name='t4',
+-      description='desc',
+-      behavior=types.Behavior.BLOCKING,
+-  )
+-  assert not _batch_tool_executor._is_non_blocking_tool(
+-      tool_with_behavior_blocking
+-  )
+-
+-  # Explicit behavior overrides response_scheduling
+-  tool_blocking_with_scheduling = BaseTool(
+-      name='t5',
+-      description='desc',
+-      behavior=types.Behavior.BLOCKING,
+-      response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+-  )
+-  assert not _batch_tool_executor._is_non_blocking_tool(
+-      tool_blocking_with_scheduling
+-  )
+-
+-  tool_non_blocking_with_scheduling = BaseTool(
+-      name='t6',
+-      description='desc',
+-      behavior=types.Behavior.NON_BLOCKING,
+-      response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
+-  )
+-  assert _batch_tool_executor._is_non_blocking_tool(
+-      tool_non_blocking_with_scheduling
+-  )
+-
+-
+ @pytest.mark.asyncio
+ async def test_gather_or_cancel_success() -> None:
+   async def worker(n: int) -> int:
+@@ -242,62 +189,62 @@ async def test_start_execute_task_keeps_parallel_calls_isolated() -> None:
+   assert results == ['call-0', 'call-1', 'call-2']
+ 
+ 
+-@pytest.mark.parametrize(
+-    'has_event_queue,expect_enqueue,expect_session_append',
+-    [
+-        (True, True, False),
+-        (False, False, True),
+-    ],
+-)
+ @pytest.mark.asyncio
+-async def test_launch_non_blocking_call_live(
+-    has_event_queue: bool,
+-    expect_enqueue: bool,
+-    expect_session_append: bool,
+-) -> None:
+-  function_call = types.FunctionCall(name='my_tool', id='call_123')
+-  tool = BaseTool(name='my_tool', description='')
+-  event = Event(invocation_id='inv-1', content=types.Content())
+-
+-  mock_session = mock.MagicMock()
+-  mock_session_service = mock.MagicMock(append_event=mock.AsyncMock())
+-  mock_ic = mock.MagicMock(
+-      _event_queue=asyncio.Queue() if has_event_queue else None,
+-      session=mock_session,
+-      session_service=mock_session_service,
+-      active_non_blocking_tool_tasks={},
+-      _enqueue_event=mock.AsyncMock(),
+-  )
+-
+-  with (
+-      mock.patch.object(
+-          _batch_tool_executor, '_prepare_single', new_callable=mock.AsyncMock
++async def test_execute_prepared_function_calls_sets_live_session_id_and_merges() -> (
++    None
++):
++  mock_ic = mock.MagicMock()
++  mock_ic.session.state = {}
++  prepared_1 = _prepared_call_with_snapshot('call-1')
++  prepared_2 = _prepared_call_with_snapshot('call-2')
++
++  ev1 = Event(
++      invocation_id='inv-1',
++      author='agent',
++      content=types.Content(
++          role='user', parts=[types.Part.from_text(text='r1')]
+       ),
+-      mock.patch.object(
+-          _batch_tool_executor,
+-          '_execute_single_prepared_call_live',
+-          new_callable=mock.AsyncMock,
+-          return_value=event,
++  )
++  ev2 = Event(
++      invocation_id='inv-1',
++      author='agent',
++      content=types.Content(
++          role='user', parts=[types.Part.from_text(text='r2')]
+       ),
+-  ):
+-    await _batch_tool_executor._launch_non_blocking_call_live(
+-        invocation_context=mock_ic,
+-        function_call=function_call,
+-        tool=tool,
+-        tools_dict={'my_tool': tool},
+-        agent=mock.MagicMock(),
+-        active_tools_lock=asyncio.Lock(),
+-        live_session_id='live_session_123',
+-    )
+-
+-    task_key = 'my_tool_call_123'
+-    assert task_key in mock_ic.active_non_blocking_tool_tasks
+-    await mock_ic.active_non_blocking_tool_tasks[task_key]
++  )
++  call_executor = mock.AsyncMock(side_effect=[ev1, ev2])
+ 
+-  assert event.live_session_id == 'live_session_123'
+-  assert mock_ic._enqueue_event.await_count == (1 if expect_enqueue else 0)
+-  assert mock_session_service.append_event.await_count == (
+-      1 if expect_session_append else 0
++  merged = await _batch_tool_executor._execute_prepared_function_calls(
++      mock_ic,
++      [prepared_1, prepared_2],
++      call_executor=call_executor,
++      live_session_id='live-sess-1',
+   )
+-  mock_ic.live_request_queue.send_content.assert_called_once_with(event.content)
+-  assert task_key not in mock_ic.active_non_blocking_tool_tasks
++
++  assert merged is not None
++  assert merged.live_session_id == 'live-sess-1'
++  assert merged.content is not None
++  assert [p.text for p in merged.content.parts] == ['r1', 'r2']
++
++
++@pytest.mark.asyncio
++async def test_handle_function_calls_live_compat_wrapper() -> None:
++  mock_context = mock.MagicMock()
++  mock_event = mock.MagicMock()
++  mock_tools = {'tool': mock.MagicMock()}
++  mock_result = mock.MagicMock()
++
++  with mock.patch(
++      'google.adk.flows.llm_flows.tools._live_caller.handle_function_calls_live',
++      new_callable=mock.AsyncMock,
++      return_value=mock_result,
++  ) as mock_handle:
++    res = await _batch_tool_executor.handle_function_calls_live(
++        mock_context, mock_event, mock_tools
++    )
++    assert res is mock_result
++    mock_handle.assert_awaited_once_with(
++        invocation_context=mock_context,
++        function_call_event=mock_event,
++        tools_dict=mock_tools,
++    )
+diff --git a/tests/unittests/flows/llm_flows/tools/test_live_caller.py b/tests/unittests/flows/llm_flows/tools/test_live_caller.py
+index 91965470..b02b1ee0 100644
+--- a/tests/unittests/flows/llm_flows/tools/test_live_caller.py
++++ b/tests/unittests/flows/llm_flows/tools/test_live_caller.py
+@@ -16,14 +16,18 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
++import contextvars
+ import inspect
+ from unittest import mock
+ 
+ from google.adk.agents.invocation_context import InvocationContext
+ from google.adk.events.event import Event
+ from google.adk.flows.llm_flows.tools import _live_caller
++from google.adk.flows.llm_flows.tools._caller import _PreparedFunctionCall
+ from google.adk.live.live_request_queue import LiveRequestQueue
+ from google.adk.tools.base_tool import BaseTool
++from google.adk.tools.function_tool import FunctionTool
+ from google.adk.tools.tool_context import ToolContext
+ from google.genai import types
+ import pytest
+@@ -75,3 +79,287 @@ async def test_emit_streaming_tool_event_enqueues_user_message() -> None:
+   assert enqueued.branch == 'stream_tool@fc-99'
+   assert enqueued.content is not None
+   assert enqueued.content.role == 'user'
++
++
++def test_is_non_blocking_tool() -> None:
++  assert not _live_caller._is_non_blocking_tool(None)
++
++  tool_without_scheduling = BaseTool(name='t1', description='desc')
++  assert not _live_caller._is_non_blocking_tool(tool_without_scheduling)
++
++  tool_with_scheduling = BaseTool(
++      name='t2',
++      description='desc',
++      response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
++  )
++  assert _live_caller._is_non_blocking_tool(tool_with_scheduling)
++
++  tool_with_behavior_non_blocking = BaseTool(
++      name='t3',
++      description='desc',
++      behavior=types.Behavior.NON_BLOCKING,
++  )
++  assert _live_caller._is_non_blocking_tool(tool_with_behavior_non_blocking)
++
++  tool_with_behavior_blocking = BaseTool(
++      name='t4',
++      description='desc',
++      behavior=types.Behavior.BLOCKING,
++  )
++  assert not _live_caller._is_non_blocking_tool(tool_with_behavior_blocking)
++
++  # Explicit behavior overrides response_scheduling
++  tool_blocking_with_scheduling = BaseTool(
++      name='t5',
++      description='desc',
++      behavior=types.Behavior.BLOCKING,
++      response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
++  )
++  assert not _live_caller._is_non_blocking_tool(tool_blocking_with_scheduling)
++
++  tool_non_blocking_with_scheduling = BaseTool(
++      name='t6',
++      description='desc',
++      behavior=types.Behavior.NON_BLOCKING,
++      response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
++  )
++  assert _live_caller._is_non_blocking_tool(tool_non_blocking_with_scheduling)
++
++
++def test_is_streaming_tool() -> None:
++  assert not _live_caller._is_streaming_tool(None)
++
++  def sync_fn() -> str:
++    return 'ok'
++
++  async def async_gen():
++    yield 'chunk'
++
++  assert not _live_caller._is_streaming_tool(FunctionTool(sync_fn))
++  assert _live_caller._is_streaming_tool(FunctionTool(async_gen))
++
++
++@pytest.mark.parametrize(
++    'has_event_queue,expect_enqueue,expect_session_append',
++    [
++        (True, True, False),
++        (False, False, True),
++    ],
++)
++@pytest.mark.asyncio
++async def test_launch_non_blocking_call_live(
++    has_event_queue: bool,
++    expect_enqueue: bool,
++    expect_session_append: bool,
++) -> None:
++  function_call = types.FunctionCall(name='my_tool', id='call_123')
++  tool = BaseTool(name='my_tool', description='')
++  event = Event(invocation_id='inv-1', content=types.Content())
++
++  mock_session = mock.MagicMock()
++  mock_session_service = mock.MagicMock(append_event=mock.AsyncMock())
++  mock_ic = mock.MagicMock(
++      _event_queue=asyncio.Queue() if has_event_queue else None,
++      session=mock_session,
++      session_service=mock_session_service,
++      active_non_blocking_tool_tasks={},
++      _enqueue_event=mock.AsyncMock(),
++  )
++
++  with (
++      mock.patch.object(
++          _live_caller, '_prepare_single', new_callable=mock.AsyncMock
++      ),
++      mock.patch.object(
++          _live_caller,
++          '_execute_single_prepared_call_live',
++          new_callable=mock.AsyncMock,
++          return_value=event,
++      ),
++  ):
++    await _live_caller._launch_non_blocking_call_live(
++        invocation_context=mock_ic,
++        function_call=function_call,
++        tool=tool,
++        tools_dict={'my_tool': tool},
++        agent=mock.MagicMock(),
++        active_tools_lock=asyncio.Lock(),
++        live_session_id='live_session_123',
++    )
++
++    task_key = 'my_tool_call_123'
++    assert task_key in mock_ic.active_non_blocking_tool_tasks
++    await mock_ic.active_non_blocking_tool_tasks[task_key]
++
++  assert event.live_session_id == 'live_session_123'
++  assert mock_ic._enqueue_event.await_count == (1 if expect_enqueue else 0)
++  assert mock_session_service.append_event.await_count == (
++      1 if expect_session_append else 0
++  )
++  mock_ic.live_request_queue.send_content.assert_called_once_with(event.content)
++  assert task_key not in mock_ic.active_non_blocking_tool_tasks
++
++
++@pytest.mark.asyncio
++async def test_execute_prepared_function_calls_live_merges_and_sets_session_id() -> (
++    None
++):
++  mock_ic = mock.MagicMock()
++  mock_ic.session.state = {}
++  fc_event = Event(invocation_id='inv-1', live_session_id='live-sess-1')
++
++  prepared_1 = _PreparedFunctionCall(
++      function_call=types.FunctionCall(name='t1', id='c1', args={}),
++      tool=BaseTool(name='t1', description='desc'),
++      tool_context=mock.create_autospec(ToolContext, instance=True),
++      function_args={},
++      contextvars_snapshot=contextvars.copy_context(),
++  )
++  prepared_2 = _PreparedFunctionCall(
++      function_call=types.FunctionCall(name='t2', id='c2', args={}),
++      tool=BaseTool(name='t2', description='desc'),
++      tool_context=mock.create_autospec(ToolContext, instance=True),
++      function_args={},
++      contextvars_snapshot=contextvars.copy_context(),
++  )
++
++  ev1 = Event(
++      invocation_id='inv-1',
++      author='agent',
++      content=types.Content(
++          role='user', parts=[types.Part.from_text(text='r1')]
++      ),
++  )
++  ev2 = Event(
++      invocation_id='inv-1',
++      author='agent',
++      content=types.Content(
++          role='user', parts=[types.Part.from_text(text='r2')]
++      ),
++  )
++
++  with mock.patch.object(
++      _live_caller,
++      '_execute_single_prepared_call_live',
++      new_callable=mock.AsyncMock,
++      side_effect=[ev1, ev2],
++  ):
++    merged = await _live_caller._execute_prepared_function_calls_live(
++        mock_ic, fc_event, [prepared_1, prepared_2], mock.MagicMock()
++    )
++
++  assert merged is not None
++  assert merged.live_session_id == 'live-sess-1'
++  assert merged.content is not None
++  assert [p.text for p in merged.content.parts] == ['r1', 'r2']
++
++
++@pytest.mark.asyncio
++async def test_handle_function_calls_live_splits_blocking_and_non_blocking() -> (
++    None
++):
++  blocking_tool = BaseTool(
++      name='blocking_tool',
++      description='desc',
++      behavior=types.Behavior.BLOCKING,
++  )
++  non_blocking_tool = BaseTool(
++      name='non_blocking_tool',
++      description='desc',
++      behavior=types.Behavior.NON_BLOCKING,
++  )
++  tools_dict = {
++      'blocking_tool': blocking_tool,
++      'non_blocking_tool': non_blocking_tool,
++  }
++
++  fc_blocking = types.FunctionCall(name='blocking_tool', id='c_block', args={})
++  fc_non_blocking = types.FunctionCall(
++      name='non_blocking_tool', id='c_nonblock', args={}
++  )
++  fc_event = Event(
++      invocation_id='inv-1',
++      live_session_id='live-sess-99',
++      content=types.Content(
++          role='model',
++          parts=[
++              types.Part(function_call=fc_blocking),
++              types.Part(function_call=fc_non_blocking),
++          ],
++      ),
++  )
++
++  mock_ic = mock.MagicMock()
++  expected_response = Event(invocation_id='inv-1', author='agent')
++
++  with (
++      mock.patch.object(
++          _live_caller, '_as_llm_agent', return_value=mock.MagicMock()
++      ),
++      mock.patch.object(
++          _live_caller,
++          '_launch_non_blocking_call_live',
++          new_callable=mock.AsyncMock,
++      ) as mock_launch,
++      mock.patch.object(
++          _live_caller,
++          '_prepare_function_calls',
++          new_callable=mock.AsyncMock,
++          return_value=[mock.MagicMock()],
++      ) as mock_prepare,
++      mock.patch.object(
++          _live_caller,
++          '_execute_prepared_function_calls_live',
++          new_callable=mock.AsyncMock,
++          return_value=expected_response,
++      ) as mock_execute,
++  ):
++    res = await _live_caller.handle_function_calls_live(
++        mock_ic, fc_event, tools_dict
++    )
++
++  assert res is expected_response
++  mock_launch.assert_awaited_once()
++  assert mock_launch.call_args.kwargs['function_call'] == fc_non_blocking
++  mock_prepare.assert_awaited_once()
++  assert mock_prepare.call_args.args[1] == [fc_blocking]
++  mock_execute.assert_awaited_once()
++
++
++@pytest.mark.asyncio
++async def test_handle_function_calls_live_only_non_blocking_returns_none() -> (
++    None
++):
++  non_blocking_tool = BaseTool(
++      name='non_blocking_tool',
++      description='desc',
++      behavior=types.Behavior.NON_BLOCKING,
++  )
++  tools_dict = {'non_blocking_tool': non_blocking_tool}
++  fc_non_blocking = types.FunctionCall(
++      name='non_blocking_tool', id='c_nonblock', args={}
++  )
++  fc_event = Event(
++      invocation_id='inv-1',
++      content=types.Content(
++          role='model',
++          parts=[types.Part(function_call=fc_non_blocking)],
++      ),
++  )
++
++  with (
++      mock.patch.object(
++          _live_caller, '_as_llm_agent', return_value=mock.MagicMock()
++      ),
++      mock.patch.object(
++          _live_caller,
++          '_launch_non_blocking_call_live',
++          new_callable=mock.AsyncMock,
++      ) as mock_launch,
++  ):
++    res = await _live_caller.handle_function_calls_live(
++        mock.MagicMock(), fc_event, tools_dict
++    )
++
++  assert res is None
++  mock_launch.assert_awaited_once()

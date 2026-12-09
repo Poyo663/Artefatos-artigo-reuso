@@ -1,0 +1,1194 @@
+diff --git a/src/google/adk/tools/spanner/admin_tool.py b/src/google/adk/tools/spanner/admin_tool.py
+index 2f726994..5f30ae00 100644
+--- a/src/google/adk/tools/spanner/admin_tool.py
++++ b/src/google/adk/tools/spanner/admin_tool.py
+@@ -17,6 +17,8 @@
+ from __future__ import annotations
+ 
+ from typing import Any
++from typing import cast
++from typing import Protocol
+ 
+ from google.auth.credentials import Credentials
+ from google.cloud import spanner_admin_instance_v1
+@@ -24,6 +26,17 @@ from google.cloud.spanner_admin_database_v1 import DatabaseAdminAsyncClient
+ from google.cloud.spanner_admin_instance_v1 import InstanceAdminAsyncClient
+ 
+ 
++class _AsyncOperation(Protocol):
++
++  async def result(self, timeout: float | None = None) -> object:
++    ...
++
++
++async def _wait_for_operation(operation: object, *, timeout: float) -> None:
++  """Wait for an unannotated Google API Core async operation."""
++  await cast(_AsyncOperation, operation).result(timeout=timeout)
++
++
+ async def list_instances(
+     project_id: str,
+     credentials: Credentials,
+@@ -268,7 +281,7 @@ async def create_instance(
+         instance_id=instance_id,
+         instance=instance,
+     )
+-    await operation.result(timeout=300)  # waits for completion
++    await _wait_for_operation(operation, timeout=300)
+ 
+     return {
+         "status": "SUCCESS",
+@@ -360,7 +373,7 @@ async def create_database(
+     # Wait for the operation to complete (default timeout 5 minutes).
+     # Result on success is
+     # google.cloud.spanner_admin_database_v1.types.Database
+-    await operation.result(timeout=300)
++    await _wait_for_operation(operation, timeout=300)
+ 
+     return {
+         "status": "SUCCESS",
+diff --git a/src/google/adk/tools/spanner/admin_toolset.py b/src/google/adk/tools/spanner/admin_toolset.py
+index 4989a1344..b307fd644 100644
+--- a/src/google/adk/tools/spanner/admin_toolset.py
++++ b/src/google/adk/tools/spanner/admin_toolset.py
+@@ -14,6 +14,10 @@
+ 
+ from __future__ import annotations
+ 
++from typing import Any
++from typing import Callable
++from typing import cast
++
+ from google.adk.agents.readonly_context import ReadonlyContext
+ from google.adk.tools.spanner import admin_tool
+ from typing_extensions import override
+@@ -63,7 +67,7 @@ class SpannerAdminToolset(BaseToolset):
+     )
+ 
+   def _is_tool_selected(
+-      self, tool: BaseTool, readonly_context: ReadonlyContext
++      self, tool: BaseTool, readonly_context: ReadonlyContext | None
+   ) -> bool:
+     if self.tool_filter is None:
+       return True
+@@ -87,16 +91,19 @@ class SpannerAdminToolset(BaseToolset):
+             credentials_config=self._credentials_config,
+             tool_settings=self._tool_settings,
+         )
+-        for func in [
+-            # Admin tools
+-            admin_tool.create_database,
+-            admin_tool.list_instances,
+-            admin_tool.get_instance,
+-            admin_tool.list_databases,
+-            admin_tool.create_instance,
+-            admin_tool.list_instance_configs,
+-            admin_tool.get_instance_config,
+-        ]
++        for func in cast(
++            list[Callable[..., Any]],
++            [
++                # Admin tools
++                admin_tool.create_database,
++                admin_tool.list_instances,
++                admin_tool.get_instance,
++                admin_tool.list_databases,
++                admin_tool.create_instance,
++                admin_tool.list_instance_configs,
++                admin_tool.get_instance_config,
++            ],
++        )
+     ]
+ 
+     return [
+@@ -106,5 +113,5 @@ class SpannerAdminToolset(BaseToolset):
+     ]
+ 
+   @override
+-  async def close(self):
+-    pass
++  async def close(self) -> None:
++    return None
+diff --git a/src/google/adk/tools/spanner/client.py b/src/google/adk/tools/spanner/client.py
+index b15ad5821..fc20d7e98 100644
+--- a/src/google/adk/tools/spanner/client.py
++++ b/src/google/adk/tools/spanner/client.py
+@@ -14,20 +14,145 @@
+ 
+ from __future__ import annotations
+ 
++from contextlib import AbstractContextManager
++from typing import cast
++from typing import Iterable
++from typing import Iterator
++from typing import Mapping
++from typing import Protocol
++from typing import Sequence
++
+ from google.auth.credentials import Credentials
+ from google.cloud import spanner
++from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
+ 
+ from ... import version
+ 
+ USER_AGENT = f"adk-spanner-tool google-adk/{version.__version__}"
+ 
+ 
++class _SpannerResultSet(Protocol):
++  """Typed view of the row operations ADK uses from a Spanner result set."""
++
++  def __iter__(self) -> Iterator[Sequence[object]]:
++    ...
++
++  def one(self) -> Sequence[object]:
++    ...
++
++  def to_dict_list(self) -> Sequence[dict[str, object]]:
++    ...
++
++
++class _SpannerSnapshot(Protocol):
++  """Typed view of the Spanner snapshot operations used by ADK."""
++
++  def execute_sql(
++      self,
++      sql: str,
++      params: Mapping[str, object] | None = None,
++      param_types: Mapping[str, object] | None = None,
++  ) -> _SpannerResultSet:
++    ...
++
++
++class _SpannerOperation(Protocol):
++  """Typed view of a synchronous long-running Spanner operation."""
++
++  def result(self, timeout: float | None = None) -> object:
++    ...
++
++
++class _SpannerBatch(Protocol):
++  """Typed view of the Spanner mutation batch used by the vector store."""
++
++  def insert_or_update(
++      self,
++      *,
++      table: str,
++      columns: Sequence[str],
++      values: Iterable[Sequence[object]],
++  ) -> None:
++    ...
++
++
++class _SpannerTable(Protocol):
++  """Typed view of table metadata returned by ``Database.list_tables``."""
++
++  table_id: str
++
++
++class _SpannerDatabase(Protocol):
++  """Typed subset of ``google.cloud.spanner_v1.database.Database``."""
++
++  database_dialect: DatabaseDialect
++
++  def batch(self) -> AbstractContextManager[_SpannerBatch]:
++    ...
++
++  def exists(self) -> bool:
++    ...
++
++  def list_tables(self, *, schema: str) -> Iterable[_SpannerTable]:
++    ...
++
++  def reload(self) -> None:
++    ...
++
++  def snapshot(
++      self, *, multi_use: bool = False
++  ) -> AbstractContextManager[_SpannerSnapshot]:
++    ...
++
++  def update_ddl(self, ddl_statements: Sequence[str]) -> _SpannerOperation:
++    ...
++
++
++class _SpannerInstance(Protocol):
++  """Typed subset of ``google.cloud.spanner_v1.instance.Instance``."""
++
++  def database(
++      self, database_id: str, *, database_role: str | None = None
++  ) -> _SpannerDatabase:
++    ...
++
++  def exists(self) -> bool:
++    ...
++
++
++class _SpannerClientInfo(Protocol):
++  """Client metadata used to compose ADK's user-agent string."""
++
++  user_agent: str | None
++
++
++class _SpannerClient(Protocol):
++  """Typed subset of the legacy, unannotated Spanner data client."""
++
++  _client_info: _SpannerClientInfo
++
++  def instance(self, instance_id: str) -> _SpannerInstance:
++    ...
++
++
+ def get_spanner_client(
+-    *, project: str, credentials: Credentials
++    *, project: str, credentials: Credentials | None
+ ) -> spanner.Client:
+   """Get a Spanner client."""
+ 
+   spanner_client = spanner.Client(project=project, credentials=credentials)
+   spanner_client._client_info.user_agent = USER_AGENT
+-
+   return spanner_client
++
++
++def _get_typed_spanner_client(
++    *, project: str, credentials: Credentials | None
++) -> _SpannerClient:
++  """Get a Spanner client as the subset of operations ADK uses."""
++
++  # The high-level Spanner client is not annotated, so contain that SDK gap at
++  # construction and expose only the operations ADK uses through a protocol.
++  return cast(
++      _SpannerClient,
++      get_spanner_client(project=project, credentials=credentials),
++  )
+diff --git a/src/google/adk/tools/spanner/metadata_tool.py b/src/google/adk/tools/spanner/metadata_tool.py
+index c116d14af..fa65ef5d2 100644
+--- a/src/google/adk/tools/spanner/metadata_tool.py
++++ b/src/google/adk/tools/spanner/metadata_tool.py
+@@ -55,7 +55,7 @@ def list_table_names(
+       }
+   """
+   try:
+-    spanner_client = client.get_spanner_client(
++    spanner_client = client._get_typed_spanner_client(
+         project=project_id, credentials=credentials
+     )
+     instance = spanner_client.instance(instance_id)
+@@ -198,7 +198,7 @@ def get_table_schema(
+ 
+   results: dict[str, Any] = {"schema": {}, "metadata": []}
+   try:
+-    spanner_client = client.get_spanner_client(
++    spanner_client = client._get_typed_spanner_client(
+         project=project_id, credentials=credentials
+     )
+     instance = spanner_client.instance(instance_id)
+@@ -336,7 +336,7 @@ def list_table_indexes(
+       }
+   """
+   try:
+-    spanner_client = client.get_spanner_client(
++    spanner_client = client._get_typed_spanner_client(
+         project=project_id, credentials=credentials
+     )
+     instance = spanner_client.instance(instance_id)
+@@ -359,7 +359,7 @@ def list_table_indexes(
+     params = {"table_id": table_id}
+     param_types = {"table_id": spanner_param_types.STRING}
+ 
+-    indexes = []
++    indexes: list[object] = []
+     with database.snapshot() as snapshot:
+       result_set = snapshot.execute_sql(
+           sql_query, params=params, param_types=param_types
+@@ -376,10 +376,9 @@ def list_table_indexes(
+ 
+         try:
+           json.dumps(index_info)
++          indexes.append(index_info)
+         except (TypeError, ValueError, OverflowError):
+-          index_info = str(index_info)
+-
+-        indexes.append(index_info)
++          indexes.append(str(index_info))
+ 
+     return {"status": "SUCCESS", "results": indexes}
+   except Exception as ex:
+@@ -443,7 +442,7 @@ def list_table_index_columns(
+       }
+   """
+   try:
+-    spanner_client = client.get_spanner_client(
++    spanner_client = client._get_typed_spanner_client(
+         project=project_id, credentials=credentials
+     )
+     instance = spanner_client.instance(instance_id)
+@@ -464,7 +463,7 @@ def list_table_index_columns(
+     params = {"table_id": table_id}
+     param_types = {"table_id": spanner_param_types.STRING}
+ 
+-    index_columns = []
++    index_columns: list[object] = []
+     with database.snapshot() as snapshot:
+       result_set = snapshot.execute_sql(
+           sql_query, params=params, param_types=param_types
+@@ -480,10 +479,9 @@ def list_table_index_columns(
+ 
+         try:
+           json.dumps(index_column_info)
++          index_columns.append(index_column_info)
+         except (TypeError, ValueError, OverflowError):
+-          index_column_info = str(index_column_info)
+-
+-        index_columns.append(index_column_info)
++          index_columns.append(str(index_column_info))
+ 
+     return {"status": "SUCCESS", "results": index_columns}
+   except Exception as ex:
+@@ -522,7 +520,7 @@ def list_named_schemas(
+       }
+   """
+   try:
+-    spanner_client = client.get_spanner_client(
++    spanner_client = client._get_typed_spanner_client(
+         project=project_id, credentials=credentials
+     )
+     instance = spanner_client.instance(instance_id)
+diff --git a/src/google/adk/tools/spanner/search_tool.py b/src/google/adk/tools/spanner/search_tool.py
+index 6b723d60b..068b9f18b 100644
+--- a/src/google/adk/tools/spanner/search_tool.py
++++ b/src/google/adk/tools/spanner/search_tool.py
+@@ -15,16 +15,20 @@
+ from __future__ import annotations
+ 
+ import asyncio
++from collections.abc import Mapping
++from collections.abc import Sequence
+ import json
+ import re
+ from typing import Any
++from typing import cast
+ from typing import Dict
+ from typing import List
+ from typing import Optional
+ 
+ from google.auth.credentials import Credentials
+ from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
+-from google.cloud.spanner_v1.database import Database
++from pydantic import TypeAdapter
++from pydantic import ValidationError
+ 
+ from . import client
+ from . import utils
+@@ -169,6 +173,32 @@ _GOOGLESQL_PARAMETER_QUERY_EMBEDDING = "embedding"
+ _POSTGRESQL_PARAMETER_QUERY_EMBEDDING = "1"
+ 
+ 
++# The options arrive from a model-generated tool call, so their values are
++# parsed rather than trusted: they end up in the generated SQL, and pydantic
++# accepts the numeric strings a model tends to emit while rejecting anything
++# that is not a number.
++_OPTIONAL_STR: TypeAdapter[Optional[str]] = TypeAdapter(Optional[str])
++_OPTIONAL_INT: TypeAdapter[Optional[int]] = TypeAdapter(Optional[int])
++
++
++def _optional_str_option(options: Mapping[str, object], key: str) -> str | None:
++  value = options.get(key)
++  try:
++    return _OPTIONAL_STR.validate_python(value)
++  except ValidationError as ex:
++    raise ValueError(f"Option {key!r} must be a string, got {value!r}.") from ex
++
++
++def _optional_int_option(options: Mapping[str, object], key: str) -> int | None:
++  value = options.get(key)
++  try:
++    return _OPTIONAL_INT.validate_python(value)
++  except ValidationError as ex:
++    raise ValueError(
++        f"Option {key!r} must be an integer, got {value!r}."
++    ) from ex
++
++
+ def _generate_googlesql_for_embedding_query(
+     spanner_gsql_embedding_model_name: str,
+ ) -> str:
+@@ -183,7 +213,7 @@ def _generate_googlesql_for_embedding_query(
+ 
+ def _generate_postgresql_for_embedding_query(
+     vertex_ai_embedding_model_endpoint: str,
+-    output_dimensionality: Optional[int],
++    output_dimensionality: int | None,
+ ) -> str:
+   if output_dimensionality is not None:
+     output_dimensionality = int(output_dimensionality)
+@@ -222,28 +252,32 @@ def _generate_postgresql_for_embedding_query(
+ 
+ 
+ def _get_embedding_for_query(
+-    database: Database,
++    database: client._SpannerDatabase,
+     dialect: DatabaseDialect,
+-    spanner_gsql_embedding_model_name: Optional[str],
+-    spanner_pg_vertex_ai_embedding_model_endpoint: Optional[str],
++    spanner_gsql_embedding_model_name: str | None,
++    spanner_pg_vertex_ai_embedding_model_endpoint: str | None,
+     query: str,
+-    output_dimensionality: Optional[int] = None,
+-) -> List[float]:
++    output_dimensionality: int | None = None,
++) -> list[float]:
+   """Gets the embedding for the query."""
+   if dialect == DatabaseDialect.POSTGRESQL:
++    if spanner_pg_vertex_ai_embedding_model_endpoint is None:
++      raise ValueError("A PostgreSQL embedding model endpoint is required.")
+     embedding_query = _generate_postgresql_for_embedding_query(
+         spanner_pg_vertex_ai_embedding_model_endpoint,
+         output_dimensionality,
+     )
+     params = {f"p{_POSTGRESQL_PARAMETER_TEXT_QUERY}": query}
+   else:
++    if spanner_gsql_embedding_model_name is None:
++      raise ValueError("A GoogleSQL embedding model name is required.")
+     embedding_query = _generate_googlesql_for_embedding_query(
+         spanner_gsql_embedding_model_name
+     )
+     params = {_GOOGLESQL_PARAMETER_TEXT_QUERY: query}
+   with database.snapshot() as snapshot:
+     result_set = snapshot.execute_sql(embedding_query, params=params)
+-    return result_set.one()[0]
++    return cast("list[float]", result_set.one()[0])
+ 
+ 
+ def _get_postgresql_distance_function(distance_type: str) -> str:
+@@ -272,8 +306,8 @@ def _generate_sql_for_knn(
+     dialect: DatabaseDialect,
+     table_name: str,
+     embedding_column_to_search: str,
+-    columns,
+-    additional_filter: Optional[str],
++    columns: Sequence[str],
++    additional_filter: str | None,
+     distance_type: str,
+     top_k: int,
+ ) -> str:
+@@ -287,11 +321,14 @@ def _generate_sql_for_knn(
+         distance_type, ann=False
+     )
+     embedding_parameter = f"@{_GOOGLESQL_PARAMETER_QUERY_EMBEDDING}"
+-  columns = list(columns) + [f"""{distance_function}(
++  selected_columns = [
++      *columns,
++      f"""{distance_function}(
+       {embedding_column_to_search},
+       {embedding_parameter}) AS {_DISTANCE_ALIAS}
+-  """]
+-  columns = ", ".join(columns)
++  """,
++  ]
++  columns_sql = ", ".join(selected_columns)
+   if additional_filter is None:
+     additional_filter = "1=1"
+ 
+@@ -299,7 +336,7 @@ def _generate_sql_for_knn(
+   if top_k > 0:
+     optional_limit_clause = f"""LIMIT {top_k}"""
+   return f"""
+-    SELECT {columns}
++    SELECT {columns_sql}
+     FROM {table_name}
+     WHERE {additional_filter}
+     ORDER BY {_DISTANCE_ALIAS}
+@@ -311,12 +348,12 @@ def _generate_sql_for_ann(
+     dialect: DatabaseDialect,
+     table_name: str,
+     embedding_column_to_search: str,
+-    columns,
+-    additional_filter: Optional[str],
++    columns: Sequence[str],
++    additional_filter: str | None,
+     distance_type: str,
+     top_k: int,
+     num_leaves_to_search: int,
+-):
++) -> str:
+   """Generates a SQL query for ANN search."""
+   top_k = int(top_k)
+   num_leaves_to_search = int(num_leaves_to_search)
+@@ -326,19 +363,22 @@ def _generate_sql_for_ann(
+         " dialect."
+     )
+   distance_function = _get_googlesql_distance_function(distance_type, ann=True)
+-  columns = list(columns) + [f"""{distance_function}(
++  selected_columns = [
++      *columns,
++      f"""{distance_function}(
+       {embedding_column_to_search},
+       @{_GOOGLESQL_PARAMETER_QUERY_EMBEDDING},
+       options => JSON '{{"num_leaves_to_search": {num_leaves_to_search}}}'
+   ) AS {_DISTANCE_ALIAS}
+-  """]
+-  columns = ", ".join(columns)
++  """,
++  ]
++  columns_sql = ", ".join(selected_columns)
+   query_filter = f"{embedding_column_to_search} IS NOT NULL"
+   if additional_filter is not None:
+     query_filter = f"{query_filter} AND {additional_filter}"
+ 
+   return f"""
+-    SELECT {columns}
++    SELECT {columns_sql}
+     FROM {table_name}
+     WHERE {query_filter}
+     ORDER BY {_DISTANCE_ALIAS}
+@@ -406,9 +446,9 @@ async def similarity_search(
+           the name of the text embedding model.
+           If specified, embedding generation is performed using Spanner's
+           `spanner.ML_PREDICT_ROW` function.
+-        - output_dimensionality: Optional. The output dimensionality of the
+-          embedding. If not specified, the embedding model's default output
+-          dimensionality will be used.
++        - output_dimensionality: Optional. An integer. The output
++          dimensionality of the embedding. If not specified, the embedding
++          model's default output dimensionality will be used.
+       credentials (Credentials): The credentials to use for the request.
+       additional_filter (Optional[str]): An optional filter to apply to the
+         search query. If provided, this will be added to the WHERE clause of the
+@@ -422,8 +462,8 @@ async def similarity_search(
+         Values must be numbers, single-quoted strings (without backslashes), booleans, or NULL.
+       search_options (Optional[Dict[str, Any]]): A dictionary of options to use
+         for the similarity search. The following options are supported:
+-        - top_k: The number of most similar documents to return. The
+-          default value is 4.
++        - top_k: An integer. The number of most similar documents to return.
++          The default value is 4.
+         - distance_type: The distance type to use to perform the
+           similarity search. Valid values include "COSINE",
+           "EUCLIDEAN", and "DOT_PRODUCT". Default value is
+@@ -432,7 +472,7 @@ async def similarity_search(
+           algorithm to use. Valid values include "EXACT_NEAREST_NEIGHBORS"
+           and "APPROXIMATE_NEAREST_NEIGHBORS". Default value is
+           "EXACT_NEAREST_NEIGHBORS".
+-        - num_leaves_to_search: (Only applies when the
++        - num_leaves_to_search: An integer. (Only applies when the
+           nearest_neighbors_algorithm is APPROXIMATE_NEAREST_NEIGHBORS.)
+           The number of leaves to search in the vector index.
+ 
+@@ -546,7 +586,7 @@ async def _similarity_search_internal(
+   try:
+ 
+     # Get Spanner client
+-    spanner_client = client.get_spanner_client(
++    spanner_client = client._get_typed_spanner_client(
+         project=project_id, credentials=credentials
+     )
+     instance = spanner_client.instance(instance_id)
+@@ -559,10 +599,8 @@ async def _similarity_search_internal(
+         "Unsupported database dialect: %s" % database.database_dialect
+     )
+ 
+-    if embedding_options is None:
+-      embedding_options = {}
+-    if search_options is None:
+-      search_options = {}
++    embedding_options = embedding_options or {}
++    search_options = search_options or {}
+ 
+     exclusive_embedding_model_keys = {
+         _VERTEX_AI_EMBEDDING_MODEL_NAME,
+@@ -579,14 +617,14 @@ async def _similarity_search_internal(
+     ):
+       raise ValueError("Exactly one embedding model option must be specified.")
+ 
+-    vertex_ai_embedding_model_name = embedding_options.get(
+-        _VERTEX_AI_EMBEDDING_MODEL_NAME
++    vertex_ai_embedding_model_name = _optional_str_option(
++        embedding_options, _VERTEX_AI_EMBEDDING_MODEL_NAME
+     )
+-    spanner_gsql_embedding_model_name = embedding_options.get(
+-        _SPANNER_GSQL_EMBEDDING_MODEL_NAME
++    spanner_gsql_embedding_model_name = _optional_str_option(
++        embedding_options, _SPANNER_GSQL_EMBEDDING_MODEL_NAME
+     )
+-    spanner_pg_vertex_ai_embedding_model_endpoint = embedding_options.get(
+-        _SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT
++    spanner_pg_vertex_ai_embedding_model_endpoint = _optional_str_option(
++        embedding_options, _SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT
+     )
+     if (
+         database.database_dialect == DatabaseDialect.GOOGLE_STANDARD_SQL
+@@ -608,15 +646,9 @@ async def _similarity_search_internal(
+           f" embedding_options['{_SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT}']"
+           " must be specified for PostgreSQL dialect Spanner database."
+       )
+-    output_dimensionality = embedding_options.get(_OUTPUT_DIMENSIONALITY)
+-    if output_dimensionality is not None:
+-      try:
+-        output_dimensionality = int(output_dimensionality)
+-      except (ValueError, TypeError):
+-        raise ValueError(
+-            f"Invalid value for {_OUTPUT_DIMENSIONALITY}:"
+-            f" {output_dimensionality!r}. Must be an integer."
+-        )
++    output_dimensionality = _optional_int_option(
++        embedding_options, _OUTPUT_DIMENSIONALITY
++    )
+     if (
+         output_dimensionality is not None
+         and spanner_gsql_embedding_model_name is not None
+@@ -630,18 +662,18 @@ async def _similarity_search_internal(
+       )
+ 
+     # Use cosine distance by default.
+-    distance_type = search_options.get(_DISTANCE_TYPE)
+-    if distance_type is None:
+-      distance_type = "COSINE"
++    distance_type = (
++        _optional_str_option(search_options, _DISTANCE_TYPE) or "COSINE"
++    )
+ 
+-    top_k = search_options.get(_TOP_K)
++    top_k = _optional_int_option(search_options, _TOP_K)
+     if top_k is None:
+       top_k = 4
+ 
+     # Use EXACT_NEAREST_NEIGHBORS (i.e. kNN) by default.
+-    nearest_neighbors_algorithm = search_options.get(
+-        _NEAREST_NEIGHBORS_ALGORITHM,
+-        EXACT_NEAREST_NEIGHBORS,
++    nearest_neighbors_algorithm = (
++        _optional_str_option(search_options, _NEAREST_NEIGHBORS_ALGORITHM)
++        or EXACT_NEAREST_NEIGHBORS
+     )
+     if nearest_neighbors_algorithm not in (
+         EXACT_NEAREST_NEIGHBORS,
+@@ -683,7 +715,9 @@ async def _similarity_search_internal(
+           top_k,
+       )
+     else:
+-      num_leaves_to_search = search_options.get(_NUM_LEAVES_TO_SEARCH)
++      num_leaves_to_search = _optional_int_option(
++          search_options, _NUM_LEAVES_TO_SEARCH
++      )
+       if num_leaves_to_search is None:
+         num_leaves_to_search = 1000
+       sql = _generate_sql_for_ann(
+@@ -702,10 +736,10 @@ async def _similarity_search_internal(
+     else:
+       params = {_GOOGLESQL_PARAMETER_QUERY_EMBEDDING: embedding}
+ 
+-    def _execute_sql():
++    def _execute_sql() -> dict[str, Any]:
+       with database.snapshot() as snapshot:
+         result_set = snapshot.execute_sql(sql, params=params)
+-        rows = []
++        rows: list[object] = []
+         for row in result_set:
+           try:
+             # If the json serialization of the row succeeds, use it as is
+@@ -774,8 +808,10 @@ async def vector_store_similarity_search(
+     if not settings or not settings.vector_store_settings:
+       raise ValueError("Spanner vector store settings are not set.")
+ 
+-    # Get the embedding model settings.
+-    embedding_options = {
++    # Get the embedding model settings. The output dimensionality is an
++    # integer, so this is wider than the string values `similarity_search`
++    # declares; it is passed as declared rather than reshaped.
++    embedding_options: Dict[str, Any] = {
+         _VERTEX_AI_EMBEDDING_MODEL_NAME: (
+             settings.vector_store_settings.vertex_ai_embedding_model_name
+         ),
+@@ -783,7 +819,7 @@ async def vector_store_similarity_search(
+     }
+ 
+     # Get the search settings.
+-    search_options = {
++    search_options: Dict[str, Any] = {
+         _TOP_K: settings.vector_store_settings.top_k,
+         _DISTANCE_TYPE: settings.vector_store_settings.distance_type,
+         _NEAREST_NEIGHBORS_ALGORITHM: (
+diff --git a/src/google/adk/tools/spanner/settings.py b/src/google/adk/tools/spanner/settings.py
+index e33b659e5..d32a3cfc2 100644
+--- a/src/google/adk/tools/spanner/settings.py
++++ b/src/google/adk/tools/spanner/settings.py
+@@ -15,20 +15,24 @@
+ from __future__ import annotations
+ 
+ from enum import Enum
+-from typing import List
++from typing import Final
+ from typing import Literal
+-from typing import Optional
+ 
+ from pydantic import BaseModel
+ from pydantic import model_validator
++from typing_extensions import Self
+ 
+ from ...features import experimental
+ from ...features import FeatureName
+ 
+ # Vector similarity search nearest neighbors search algorithms.
+-EXACT_NEAREST_NEIGHBORS = "EXACT_NEAREST_NEIGHBORS"
+-APPROXIMATE_NEAREST_NEIGHBORS = "APPROXIMATE_NEAREST_NEIGHBORS"
+-NearestNeighborsAlgorithm = Literal[
++EXACT_NEAREST_NEIGHBORS: Final = "EXACT_NEAREST_NEIGHBORS"
++APPROXIMATE_NEAREST_NEIGHBORS: Final = "APPROXIMATE_NEAREST_NEIGHBORS"
++# A Literal takes spelled-out values, so a type checker rejects the two
++# constants above even though they are Final. Spelling the two strings out a
++# third time here would rewrite the published value of this alias without
++# changing what it accepts, so keep the constants and silence the checker.
++NearestNeighborsAlgorithm = Literal[  # type: ignore[valid-type]
+     EXACT_NEAREST_NEIGHBORS,
+     APPROXIMATE_NEAREST_NEIGHBORS,
+ ]
+@@ -80,7 +84,7 @@ class VectorSearchIndexSettings(BaseModel):
+   index_name: str
+   """Required. The name of the vector similarity search index."""
+ 
+-  additional_key_columns: Optional[list[str]] = None
++  additional_key_columns: list[str] | None = None
+   """Optional. The list of the additional key column names in the vector similarity search index.
+ 
+   To further speed up filtering for highly selective filtering columns, organize
+@@ -89,7 +93,7 @@ class VectorSearchIndexSettings(BaseModel):
+   `CREATE VECTOR INDEX ON documents(embedding, category);`
+   """
+ 
+-  additional_storing_columns: Optional[list[str]] = None
++  additional_storing_columns: list[str] | None = None
+   """Optional. The list of the storing column names in the vector similarity search index.
+ 
+   This enables filtering while walking the vector index, removing unqualified
+@@ -114,7 +118,7 @@ class VectorSearchIndexSettings(BaseModel):
+   We recommend that the number of leaves is number_of_rows_in_dataset/1000.
+   """
+ 
+-  num_branches: Optional[int] = None
++  num_branches: int | None = None
+   """Optional. The number of branches to further partition the vector data.
+ 
+   You can only designate num_branches for trees with 3 levels.
+@@ -184,31 +188,31 @@ class SpannerVectorStoreSettings(BaseModel):
+   distance_type: str = "COSINE"
+   """Required. The distance metric used to build the vector index or perform vector similarity search. This value can be COSINE, DOT_PRODUCT, or EUCLIDEAN."""
+ 
+-  num_leaves_to_search: Optional[int] = None
++  num_leaves_to_search: int | None = None
+   """Optional. This option specifies how many leaf nodes of the index are searched.
+ 
+   Note: This option is only used when the nearest neighbors search algorithm (`nearest_neighbors_algorithm`) is APPROXIMATE_NEAREST_NEIGHBORS.
+   For more details, see https://docs.cloud.google.com/spanner/docs/vector-index-best-practices
+   """
+ 
+-  additional_filter: Optional[str] = None
++  additional_filter: str | None = None
+   """Optional. An optional filter to apply to the search query. If provided, this will be added to the WHERE clause of the final query."""
+ 
+-  vector_search_index_settings: Optional[VectorSearchIndexSettings] = None
++  vector_search_index_settings: VectorSearchIndexSettings | None = None
+   """Optional. Settings for the index for use with Approximate Nearest Neighbor (ANN) in the vector store.
+ 
+   Note: This option is only required when the nearest neighbors search algorithm (`nearest_neighbors_algorithm`) is APPROXIMATE_NEAREST_NEIGHBORS.
+   For more details, see https://docs.cloud.google.com/spanner/docs/vector-indexes
+   """
+ 
+-  additional_columns_to_setup: Optional[list[TableColumn]] = None
++  additional_columns_to_setup: list[TableColumn] | None = None
+   """Optional. A list of supplemental columns to be created when initializing a new vector store table or inserting content rows.
+ 
+   Note: This configuration is only utilized during the initial table setup
+   or when inserting content rows.
+   """
+ 
+-  primary_key_columns: Optional[list[str]] = None
++  primary_key_columns: list[str] | None = None
+   """Optional. Specifies the column names to be used as the primary key for a new vector store table.
+ 
+   If provided, every column name listed here must be defined within
+@@ -220,7 +224,7 @@ class SpannerVectorStoreSettings(BaseModel):
+   """
+ 
+   @model_validator(mode="after")
+-  def __post_init__(self):
++  def __post_init__(self) -> Self:
+     """Validate the vector store settings."""
+     if not self.vector_length or self.vector_length <= 0:
+       raise ValueError(
+@@ -248,7 +252,7 @@ class SpannerVectorStoreSettings(BaseModel):
+ class SpannerToolSettings(BaseModel):
+   """Settings for Spanner tools."""
+ 
+-  capabilities: List[Capabilities] = [
++  capabilities: list[Capabilities] = [
+       Capabilities.DATA_READ,
+   ]
+   """Allowed capabilities for Spanner tools.
+@@ -263,8 +267,8 @@ class SpannerToolSettings(BaseModel):
+   query_result_mode: QueryResultMode = QueryResultMode.DEFAULT
+   """Mode for Spanner execute sql query result."""
+ 
+-  database_role: Optional[str] = None
++  database_role: str | None = None
+   """Optional. The database role to use for the Spanner session."""
+ 
+-  vector_store_settings: Optional[SpannerVectorStoreSettings] = None
++  vector_store_settings: SpannerVectorStoreSettings | None = None
+   """Settings for Spanner vector store and vector similarity search."""
+diff --git a/src/google/adk/tools/spanner/spanner_credentials.py b/src/google/adk/tools/spanner/spanner_credentials.py
+index 84d78bd06..68d79a8f5 100644
+--- a/src/google/adk/tools/spanner/spanner_credentials.py
++++ b/src/google/adk/tools/spanner/spanner_credentials.py
+@@ -14,6 +14,8 @@
+ 
+ from __future__ import annotations
+ 
++from pydantic import model_validator
++
+ from ...features import experimental
+ from ...features import FeatureName
+ from .._google_credentials import BaseGoogleCredentialsConfig
+@@ -32,9 +34,12 @@ class SpannerCredentialsConfig(BaseGoogleCredentialsConfig):
+   Please do not use this in production, as it may be deprecated later.
+   """
+ 
++  @model_validator(mode="after")
+   def __post_init__(self) -> SpannerCredentialsConfig:
+     """Populate default scope if scopes is None."""
+-    super().__post_init__()
++    # pydantic wraps the base @model_validator in a descriptor proxy that mypy
++    # does not treat as callable; it binds to the function normally at runtime.
++    super().__post_init__()  # type: ignore[operator]
+ 
+     if not self.scopes:
+       self.scopes = SPANNER_DEFAULT_SCOPE
+diff --git a/src/google/adk/tools/spanner/spanner_toolset.py b/src/google/adk/tools/spanner/spanner_toolset.py
+index 089dd1b34..e4aa97146 100644
+--- a/src/google/adk/tools/spanner/spanner_toolset.py
++++ b/src/google/adk/tools/spanner/spanner_toolset.py
+@@ -14,9 +14,9 @@
+ 
+ from __future__ import annotations
+ 
++from typing import Any
++from typing import Callable
+ from typing import List
+-from typing import Optional
+-from typing import Union
+ 
+ from google.adk.agents.readonly_context import ReadonlyContext
+ from google.adk.tools.spanner import metadata_tool
+@@ -55,9 +55,9 @@ class SpannerToolset(BaseToolset):
+   def __init__(
+       self,
+       *,
+-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
+-      credentials_config: Optional[SpannerCredentialsConfig] = None,
+-      spanner_tool_settings: Optional[SpannerToolSettings] = None,
++      tool_filter: ToolPredicate | list[str] | None = None,
++      credentials_config: SpannerCredentialsConfig | None = None,
++      spanner_tool_settings: SpannerToolSettings | None = None,
+   ):
+     super().__init__(
+         tool_filter=tool_filter,
+@@ -71,7 +71,7 @@ class SpannerToolset(BaseToolset):
+     )
+ 
+   def _is_tool_selected(
+-      self, tool: BaseTool, readonly_context: ReadonlyContext
++      self, tool: BaseTool, readonly_context: ReadonlyContext | None
+   ) -> bool:
+     if self.tool_filter is None:
+       return True
+@@ -86,23 +86,24 @@ class SpannerToolset(BaseToolset):
+ 
+   @override
+   async def get_tools(
+-      self, readonly_context: Optional[ReadonlyContext] = None
++      self, readonly_context: ReadonlyContext | None = None
+   ) -> List[BaseTool]:
+     """Get tools from the toolset."""
++    # Metadata tools
++    funcs: list[Callable[..., Any]] = [
++        metadata_tool.list_table_names,
++        metadata_tool.list_table_indexes,
++        metadata_tool.list_table_index_columns,
++        metadata_tool.list_named_schemas,
++        metadata_tool.get_table_schema,
++    ]
+     all_tools = [
+         GoogleTool(
+             func=func,
+             credentials_config=self._credentials_config,
+             tool_settings=self._tool_settings,
+         )
+-        for func in [
+-            # Metadata tools
+-            metadata_tool.list_table_names,
+-            metadata_tool.list_table_indexes,
+-            metadata_tool.list_table_index_columns,
+-            metadata_tool.list_named_schemas,
+-            metadata_tool.get_table_schema,
+-        ]
++        for func in funcs
+     ]
+ 
+     # Query tools
+@@ -142,5 +143,5 @@ class SpannerToolset(BaseToolset):
+     ]
+ 
+   @override
+-  async def close(self):
++  async def close(self) -> None:
+     pass
+diff --git a/src/google/adk/tools/spanner/utils.py b/src/google/adk/tools/spanner/utils.py
+index aaf678ef3..1b55992f2 100644
+--- a/src/google/adk/tools/spanner/utils.py
++++ b/src/google/adk/tools/spanner/utils.py
+@@ -19,6 +19,7 @@ import itertools
+ import json
+ import logging
+ from typing import Any
++from typing import cast
+ from typing import Generator
+ from typing import Iterable
+ from typing import Optional
+@@ -26,6 +27,7 @@ from typing import TYPE_CHECKING
+ 
+ from google.auth.credentials import Credentials
+ from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
++from google.genai import types as genai_types
+ 
+ from . import client
+ from ...features import experimental
+@@ -79,7 +81,7 @@ def execute_sql(
+ 
+   try:
+     # Get Spanner client
+-    spanner_client = client.get_spanner_client(
++    spanner_client = client._get_typed_spanner_client(
+         project=project_id, credentials=credentials
+     )
+     instance = spanner_client.instance(instance_id)
+@@ -103,10 +105,11 @@ def execute_sql(
+           if settings and settings.max_executed_query_result_rows > 0
+           else DEFAULT_MAX_EXECUTED_QUERY_RESULT_ROWS
+       )
++      rows_to_read: Iterable[object] = result_set
+       if settings and settings.query_result_mode is QueryResultMode.DICT_LIST:
+-        result_set = result_set.to_dict_list()
++        rows_to_read = result_set.to_dict_list()
+ 
+-      for row in result_set:
++      for row in rows_to_read:
+         try:
+           # if the json serialization of the row succeeds, use it as is
+           json.dumps(row)
+@@ -118,7 +121,7 @@ def execute_sql(
+         if counter <= 0:
+           break
+ 
+-      result = {"status": "SUCCESS", "rows": rows}
++      result: dict[str, Any] = {"status": "SUCCESS", "rows": rows}
+       if counter <= 0:
+         result["result_is_likely_truncated"] = True
+       return result
+@@ -138,18 +141,21 @@ def embed_contents(
+   """Embed the given contents into list of vectors using the Vertex AI embedding model endpoint."""
+   try:
+     from google.genai import Client
+-    from google.genai.types import EmbedContentConfig
+ 
+     genai_client = genai_client or Client()
+-    config = EmbedContentConfig()
++    config = genai_types.EmbedContentConfig()
+     if output_dimensionality:
+       config.output_dimensionality = output_dimensionality
++    embedding_contents: list[genai_types.PartUnion] = list(contents)
+     response = genai_client.models.embed_content(
+         model=vertex_ai_embedding_model_name,
+-        contents=contents,
++        contents=embedding_contents,
+         config=config,
+     )
+-    return [list(e.values) for e in response.embeddings]
++    return [
++        list(cast(list[float], e.values))
++        for e in cast(list[Any], response.embeddings)
++    ]
+   except Exception as ex:
+     raise RuntimeError(f"Failed to embed content: {ex!r}") from ex
+ 
+@@ -163,18 +169,21 @@ async def embed_contents_async(
+   """Embed the given contents into list of vectors using the Vertex AI embedding model endpoint."""
+   try:
+     from google.genai import Client
+-    from google.genai.types import EmbedContentConfig
+ 
+     genai_client = genai_client or Client()
+-    config = EmbedContentConfig()
++    config = genai_types.EmbedContentConfig()
+     if output_dimensionality:
+       config.output_dimensionality = output_dimensionality
++    embedding_contents: list[genai_types.PartUnion] = list(contents)
+     response = await genai_client.aio.models.embed_content(
+         model=vertex_ai_embedding_model_name,
+-        contents=contents,
++        contents=embedding_contents,
+         config=config,
+     )
+-    return [list(e.values) for e in response.embeddings]
++    return [
++        list(cast(list[float], e.values))
++        for e in cast(list[Any], response.embeddings)
++    ]
+   except Exception as ex:
+     raise RuntimeError(f"Failed to embed content: {ex!r}") from ex
+ 
+@@ -220,12 +229,12 @@ class SpannerVectorStore:
+     self._settings = settings
+ 
+     if not spanner_client:
+-      self._spanner_client = client.get_spanner_client(
++      self._spanner_client = client._get_typed_spanner_client(
+           project=self._vector_store_settings.project_id,
+           credentials=credentials,
+       )
+     else:
+-      self._spanner_client = spanner_client
++      self._spanner_client = cast(client._SpannerClient, spanner_client)
+       client_user_agent = self._spanner_client._client_info.user_agent
+       if not client_user_agent:
+         self._spanner_client._client_info.user_agent = client.USER_AGENT
+@@ -234,7 +243,7 @@ class SpannerVectorStore:
+             [client_user_agent, client.USER_AGENT]
+         )
+     self._spanner_client._client_info.user_agent = " ".join([
+-        self._spanner_client._client_info.user_agent,
++        self._spanner_client._client_info.user_agent or "",
+         self.SPANNER_VECTOR_STORE_USER_AGENT,
+     ])
+ 
+diff --git a/tests/unittests/tools/spanner/test_search_tool.py b/tests/unittests/tools/spanner/test_search_tool.py
+index c210d69f5..59da42696 100644
+--- a/tests/unittests/tools/spanner/test_search_tool.py
++++ b/tests/unittests/tools/spanner/test_search_tool.py
+@@ -581,3 +581,117 @@ async def test_vector_store_similarity_search_bypass_validation(
+   )
+   assert result["status"] == "SUCCESS", result
+   assert result["rows"] == [("result1",), ("result2",)]
++
++
++@pytest.mark.parametrize(
++    ("embedding_options", "search_options", "expected_error"),
++    [
++        pytest.param(
++            {
++                "vertex_ai_embedding_model_name": "test-model",
++                "output_dimensionality": "many",
++            },
++            None,
++            "Option 'output_dimensionality' must be an integer, got 'many'.",
++            id="output_dimensionality_not_a_number",
++        ),
++        pytest.param(
++            {"vertex_ai_embedding_model_name": "test-model"},
++            {"top_k": "10; DROP TABLE t"},
++            "Option 'top_k' must be an integer, got '10; DROP TABLE t'.",
++            id="top_k_carrying_sql",
++        ),
++        pytest.param(
++            {"vertex_ai_embedding_model_name": "test-model"},
++            {"top_k": 3.5},
++            "Option 'top_k' must be an integer, got 3.5.",
++            id="top_k_not_a_whole_number",
++        ),
++        pytest.param(
++            {"vertex_ai_embedding_model_name": 123},
++            None,
++            "Option 'vertex_ai_embedding_model_name' must be a string, got"
++            " 123.",
++            id="embedding_model_name_as_int",
++        ),
++    ],
++)
++@pytest.mark.asyncio
++@mock.patch.object(client, "get_spanner_client")
++async def test_similarity_search_wrongly_typed_option_error(
++    mock_get_spanner_client,
++    mock_spanner_ids,
++    mock_credentials,
++    embedding_options,
++    search_options,
++    expected_error,
++):
++  """Test similarity_search rejects an option whose value has the wrong type."""
++  mock_spanner_client = MagicMock()
++  mock_instance = MagicMock()
++  mock_database = MagicMock()
++  mock_database.database_dialect = DatabaseDialect.GOOGLE_STANDARD_SQL
++  mock_instance.database.return_value = mock_database
++  mock_spanner_client.instance.return_value = mock_instance
++  mock_get_spanner_client.return_value = mock_spanner_client
++
++  result = await search_tool.similarity_search(
++      project_id=mock_spanner_ids["project_id"],
++      instance_id=mock_spanner_ids["instance_id"],
++      database_id=mock_spanner_ids["database_id"],
++      table_name=mock_spanner_ids["table_name"],
++      query="test query",
++      embedding_column_to_search="embedding_col",
++      columns=["col1"],
++      embedding_options=embedding_options,
++      credentials=mock_credentials,
++      search_options=search_options,
++  )
++  assert result["status"] == "ERROR"
++  assert expected_error in result["error_details"]
++
++
++@pytest.mark.asyncio
++@mock.patch.object(client, "get_spanner_client")
++async def test_similarity_search_numeric_string_options(
++    mock_get_spanner_client, mock_spanner_ids, mock_credentials
++):
++  """Test similarity_search accepts numeric options given as strings."""
++  mock_spanner_client = MagicMock()
++  mock_instance = MagicMock()
++  mock_database = MagicMock()
++  mock_snapshot = MagicMock()
++  mock_embedding_result = MagicMock()
++  mock_embedding_result.one.return_value = ([0.1, 0.2, 0.3],)
++  mock_snapshot.execute_sql.side_effect = [
++      mock_embedding_result,
++      iter([("ann_result1",)]),
++  ]
++  mock_database.snapshot.return_value.__enter__.return_value = mock_snapshot
++  mock_database.database_dialect = DatabaseDialect.GOOGLE_STANDARD_SQL
++  mock_instance.database.return_value = mock_database
++  mock_spanner_client.instance.return_value = mock_instance
++  mock_get_spanner_client.return_value = mock_spanner_client
++
++  result = await search_tool.similarity_search(
++      project_id=mock_spanner_ids["project_id"],
++      instance_id=mock_spanner_ids["instance_id"],
++      database_id=mock_spanner_ids["database_id"],
++      table_name=mock_spanner_ids["table_name"],
++      query="test query",
++      embedding_column_to_search="embedding_col",
++      columns=["col1"],
++      embedding_options={
++          "spanner_googlesql_embedding_model_name": "test_model"
++      },
++      credentials=mock_credentials,
++      search_options={
++          "nearest_neighbors_algorithm": "APPROXIMATE_NEAREST_NEIGHBORS",
++          "top_k": "10",
++          "num_leaves_to_search": "500",
++      },
++  )
++  assert result["status"] == "SUCCESS", result
++  sql = mock_snapshot.execute_sql.call_args.args[0]
++  assert "LIMIT 10" in sql
++  assert '"num_leaves_to_search": 500' in sql

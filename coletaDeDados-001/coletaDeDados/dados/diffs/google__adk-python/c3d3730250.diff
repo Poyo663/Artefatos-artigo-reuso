@@ -1,0 +1,1366 @@
+diff --git a/src/google/adk/agents/_agent_router.py b/src/google/adk/agents/_agent_router.py
+new file mode 100644
+index 00000000..e616ac9b
+--- /dev/null
++++ b/src/google/adk/agents/_agent_router.py
+@@ -0,0 +1,217 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Private helper module for multi-agent routing and branch path recovery."""
++
++from __future__ import annotations
++
++import logging
++from typing import Any
++from typing import Optional
++from typing import TYPE_CHECKING
++
++from ..events._branch_path import _BranchPath
++from ..events._node_path_builder import _NodePathBuilder
++from ..events.event import Event
++from ..flows.llm_flows.agent_transfer import _get_transfer_targets
++from ..flows.llm_flows.functions import _collect_function_call_ids
++from ..flows.llm_flows.functions import find_matching_function_call
++
++if TYPE_CHECKING:
++  from ..agents.base_agent import BaseAgent
++  from ..agents.invocation_context import InvocationContext
++  from ..apps.app import ResumabilityConfig
++  from ..sessions.session import Session
++  from ..workflow._base_node import BaseNode
++
++logger = logging.getLogger("google_adk." + __name__)
++
++
++def can_transfer_between_agents(root: Any) -> bool:
++  """Reports whether any agent in the tree can transfer to another agent."""
++  pending = [root]
++  while pending:
++    agent = pending.pop()
++    sub_agents = getattr(agent, "sub_agents", None)
++    if not isinstance(sub_agents, list):
++      continue
++    if hasattr(agent, "disallow_transfer_to_parent") and _get_transfer_targets(
++        agent
++    ):
++      return True
++    pending.extend(sub_agents)
++  return False
++
++
++def is_transferable_across_agent_tree(agent_to_run: BaseAgent) -> bool:
++  """Whether the agent to run can transfer to any other agent in the agent tree.
++
++  This typically means all agent_to_run's ancestor can transfer to their
++  parent_agent all the way to the root_agent.
++
++  Args:
++      agent_to_run: The agent to check for transferability.
++
++  Returns:
++      True if the agent can transfer, False otherwise.
++  """
++  agent: BaseAgent | None = agent_to_run
++  while agent:
++    if not hasattr(agent, "disallow_transfer_to_parent"):
++      # Only agents with transfer capability can transfer.
++      return False
++    if agent.disallow_transfer_to_parent:
++      return False
++    agent = agent.parent_agent
++  return True
++
++
++def find_agent_to_run(
++    session: Session,
++    root_agent: BaseAgent,
++    resumability_config: Optional[ResumabilityConfig] = None,
++) -> BaseAgent:
++  """Finds the agent to run to continue the session.
++
++  A qualified agent must be either of:
++
++  - The agent that returned a function call and the last user message is a
++    function response to this function call.
++  - The root agent.
++  - An LlmAgent who replied last and is capable to transfer to any other agent
++    in the agent hierarchy.
++
++  TODO: use wait_for_output to decide the agent to run
++
++  Args:
++      session: The session to find the agent for.
++      root_agent: The root agent of the runner.
++      resumability_config: Optional resumability configuration.
++
++  Returns:
++    The agent to run. (the active agent that should reply to the latest user
++    message)
++  """
++  # Mesh and Workflow Agents handle their own internal routing.
++  # Workflow will figure which node is interrupted and should be resumed.
++  from ..workflow._workflow import Workflow
++
++  if isinstance(root_agent, Workflow):
++    return root_agent
++
++  # If the last event is a function response, should send this response to
++  # the agent that returned the corresponding function call regardless the
++  # type of the agent. e.g. a remote a2a agent may surface a credential
++  # request as a special long-running function tool call.
++  event = find_matching_function_call(session.events)
++  is_resumable = resumability_config and resumability_config.is_resumable
++  # Only route based on a past function response if resumability is enabled.
++  # In non-resumable scenarios, a turn ending with function call response
++  # shouldn't trap the next turn on that same agent if it's not transferable.
++  # Falling through allows it to return to root.
++  if event and event.author and is_resumable:
++    # `find_agent` returns None when the author does not correspond to any
++    # agent in the current hierarchy (e.g. the author is "user" or a stale or
++    # foreign agent name carried over from a previous turn/session). Returning
++    # None here would propagate to `build_node`, raising a confusing
++    # "Invalid node type: <class 'NoneType'>" error. Fall through to the
++    # event-scan logic below (which ultimately falls back to the root agent)
++    # whenever the author cannot be resolved.
++    if (resumed_agent := root_agent.find_agent(event.author)) is not None:
++      return resumed_agent
++
++  def _event_filter(event: Event) -> bool:
++    """Filters out user-authored events and agent state change events."""
++    if event.author == "user":
++      return False
++    if event.actions.agent_state is not None or event.actions.end_of_agent:
++      return False
++    return True
++
++  for event in filter(_event_filter, reversed(session.events)):
++    if event.author == root_agent.name:
++      # Found root agent.
++      return root_agent
++    if not (agent := root_agent.find_sub_agent(event.author)):
++      # Agent not found, continue looking.
++      logger.warning(
++          "Event from an unknown agent: %s, event id: %s",
++          event.author,
++          event.id,
++      )
++      continue
++    transferable = is_transferable_across_agent_tree(agent)
++    if transferable:
++      return agent
++  # Falls back to root agent if no suitable agents are found in the session.
++  return root_agent
++
++
++def restore_branch_from_history(
++    invocation_context: InvocationContext,
++    node: BaseNode,
++    *,
++    root: BaseNode,
++    invocation_id: Optional[str] = None,
++) -> None:
++  """Restores a non-root node's branch from its latest matching event.
++
++  A freshly created ``InvocationContext`` has no branch, so a node that
++  previously ran on a sub-branch (e.g. a resumed sub-agent, or an agent
++  resolved by ``_find_agent_to_run``) would otherwise continue on the root
++  branch.
++
++  Tool branches are skipped. A tool's user-facing message is authored under
++  the agent's name (``functions.py``) and stamped with the agent's node path
++  (``base_agent.py``), so it is indistinguishable from the agent's own turns
++  by author or path; what gives it away is its branch, which the same code
++  builds as ``<tool>@<function_call_id>`` from a call in this session. Such a
++  branch is therefore recognised and skipped, while every other event the node
++  authored -- including a plain text turn, which is all a non-resumable
++  sub-agent may leave behind -- still carries ``ctx.branch`` and is eligible.
++  A branch whose leaf names the node itself is kept even when its id is a
++  function call id, since that is how ``AgentTool`` scopes a real sub-agent.
++
++  Nodes are matched by their static path (run ids stripped) so that two nodes
++  sharing a name (e.g. the same sub-agent mounted under two parents) are
++  disambiguated; events that predate node paths fall back to author/name
++  matching. When ``invocation_id`` is provided (resuming a known invocation),
++  only that invocation's events are considered, so a resumed node cannot
++  inherit a stale branch authored in an earlier invocation. When it is None
++  (a fresh direct-node turn, or a new invocation continuing a sub-agent), the
++  most recent matching event across the session is used.
++  """
++  from ..workflow._base_node import find_static_node_path
++
++  expected_static_path = find_static_node_path(root, node)
++  tool_call_ids = _collect_function_call_ids(invocation_context.session.events)
++  for event in reversed(invocation_context.session.events):
++    if invocation_id is not None and event.invocation_id != invocation_id:
++      continue
++    if not event.branch:
++      continue
++    if _BranchPath.is_tool_branch(event.branch, node.name, tool_call_ids):
++      continue
++    matched = False
++    if expected_static_path and event.node_info.path:
++      event_static_path = _NodePathBuilder.from_string(
++          event.node_info.path
++      ).static_path
++      if event_static_path == expected_static_path:
++        matched = True
++    elif event.author == node.name or event.node_info.name == node.name:
++      matched = True
++    if matched:
++      invocation_context.branch = event.branch
++      break
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index 57ddbca3..c4da1d8b 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -49,14 +49,9 @@ from .auth.credential_service.base_credential_service import BaseCredentialServi
+ from .code_executors.built_in_code_executor import BuiltInCodeExecutor
+ from .errors._stale_session_error import StaleSessionError
+ from .errors.session_not_found_error import SessionNotFoundError
+-from .events._branch_path import _BranchPath
+-from .events._node_path_builder import _NodePathBuilder
+ from .events.event import Event
+ from .events.event_actions import EventActions
+ from .flows.llm_flows import contents
+-from .flows.llm_flows.agent_transfer import _get_transfer_targets
+-from .flows.llm_flows.functions import _collect_function_call_ids
+-from .flows.llm_flows.functions import find_matching_function_call
+ from .live import _runner_utils as _live_runner_utils
+ from .live.live_request_queue import LiveRequestQueue
+ from .memory.base_memory_service import BaseMemoryService
+@@ -172,18 +167,9 @@ def _apply_run_config_custom_metadata(
+ 
+ def _can_transfer_between_agents(root: Any) -> bool:
+   """Reports whether any agent in the tree can transfer to another agent."""
+-  pending = [root]
+-  while pending:
+-    agent = pending.pop()
+-    sub_agents = getattr(agent, 'sub_agents', None)
+-    if not isinstance(sub_agents, list):
+-      continue
+-    if hasattr(agent, 'disallow_transfer_to_parent') and _get_transfer_targets(
+-        agent
+-    ):
+-      return True
+-    pending.extend(sub_agents)
+-  return False
++  from .agents import _agent_router
++
++  return _agent_router.can_transfer_between_agents(root)
+ 
+ 
+ class Runner:
+@@ -1767,83 +1753,19 @@ class Runner:
+       The agent to run. (the active agent that should reply to the latest user
+       message)
+     """
+-    # Mesh and Workflow Agents handle their own internal routing.
+-    # Workflow will figure which node is interrupted and should be resumed.
+-    from .workflow._workflow import Workflow
+-
+-    if isinstance(root_agent, Workflow):
+-      return root_agent
+-
+-    # If the last event is a function response, should send this response to
+-    # the agent that returned the corresponding function call regardless the
+-    # type of the agent. e.g. a remote a2a agent may surface a credential
+-    # request as a special long-running function tool call.
+-    event = find_matching_function_call(session.events)
+-    is_resumable = (
+-        self.resumability_config and self.resumability_config.is_resumable
++    from .agents import _agent_router
++
++    return _agent_router.find_agent_to_run(
++        session=session,
++        root_agent=root_agent,
++        resumability_config=self.resumability_config,
+     )
+-    # Only route based on a past function response if resumability is enabled.
+-    # In non-resumable scenarios, a turn ending with function call response
+-    # shouldn't trap the next turn on that same agent if it's not transferable.
+-    # Falling through allows it to return to root.
+-    if event and event.author and is_resumable:
+-      # `find_agent` returns None when the author does not correspond to any
+-      # agent in the current hierarchy (e.g. the author is "user" or a stale or
+-      # foreign agent name carried over from a previous turn/session). Returning
+-      # None here would propagate to `build_node`, raising a confusing
+-      # "Invalid node type: <class 'NoneType'>" error. Fall through to the
+-      # event-scan logic below (which ultimately falls back to the root agent)
+-      # whenever the author cannot be resolved.
+-      if (resumed_agent := root_agent.find_agent(event.author)) is not None:
+-        return resumed_agent
+-
+-    def _event_filter(event: Event) -> bool:
+-      """Filters out user-authored events and agent state change events."""
+-      if event.author == 'user':
+-        return False
+-      if event.actions.agent_state is not None or event.actions.end_of_agent:
+-        return False
+-      return True
+-
+-    for event in filter(_event_filter, reversed(session.events)):
+-      if event.author == root_agent.name:
+-        # Found root agent.
+-        return root_agent
+-      if not (agent := root_agent.find_sub_agent(event.author)):
+-        # Agent not found, continue looking.
+-        logger.warning(
+-            'Event from an unknown agent: %s, event id: %s',
+-            event.author,
+-            event.id,
+-        )
+-        continue
+-      transferable = self._is_transferable_across_agent_tree(agent)
+-      if transferable:
+-        return agent
+-    # Falls back to root agent if no suitable agents are found in the session.
+-    return root_agent
+ 
+   def _is_transferable_across_agent_tree(self, agent_to_run: BaseAgent) -> bool:
+-    """Whether the agent to run can transfer to any other agent in the agent tree.
++    """Whether the agent to run can transfer to any other agent in the agent tree."""
++    from .agents import _agent_router
+ 
+-    This typically means all agent_to_run's ancestor can transfer to their
+-    parent_agent all the way to the root_agent.
+-
+-    Args:
+-        agent_to_run: The agent to check for transferability.
+-
+-    Returns:
+-        True if the agent can transfer, False otherwise.
+-    """
+-    agent: BaseAgent | None = agent_to_run
+-    while agent:
+-      if not hasattr(agent, 'disallow_transfer_to_parent'):
+-        # Only agents with transfer capability can transfer.
+-        return False
+-      if agent.disallow_transfer_to_parent:
+-        return False
+-      agent = agent.parent_agent
+-    return True
++    return _agent_router.is_transferable_across_agent_tree(agent_to_run)
+ 
+   async def run_debug(
+       self,
+@@ -1962,58 +1884,15 @@ class Runner:
+       root: BaseNode,
+       invocation_id: Optional[str] = None,
+   ) -> None:
+-    """Restores a non-root node's branch from its latest matching event.
+-
+-    A freshly created ``InvocationContext`` has no branch, so a node that
+-    previously ran on a sub-branch (e.g. a resumed sub-agent, or an agent
+-    resolved by ``_find_agent_to_run``) would otherwise continue on the root
+-    branch.
+-
+-    Tool branches are skipped. A tool's user-facing message is authored under
+-    the agent's name (``functions.py``) and stamped with the agent's node path
+-    (``base_agent.py``), so it is indistinguishable from the agent's own turns
+-    by author or path; what gives it away is its branch, which the same code
+-    builds as ``<tool>@<function_call_id>`` from a call in this session. Such a
+-    branch is therefore recognised and skipped, while every other event the node
+-    authored -- including a plain text turn, which is all a non-resumable
+-    sub-agent may leave behind -- still carries ``ctx.branch`` and is eligible.
+-    A branch whose leaf names the node itself is kept even when its id is a
+-    function call id, since that is how ``AgentTool`` scopes a real sub-agent.
+-
+-    Nodes are matched by their static path (run ids stripped) so that two nodes
+-    sharing a name (e.g. the same sub-agent mounted under two parents) are
+-    disambiguated; events that predate node paths fall back to author/name
+-    matching. When ``invocation_id`` is provided (resuming a known invocation),
+-    only that invocation's events are considered, so a resumed node cannot
+-    inherit a stale branch authored in an earlier invocation. When it is None
+-    (a fresh direct-node turn, or a new invocation continuing a sub-agent), the
+-    most recent matching event across the session is used.
+-    """
+-    from .workflow._base_node import find_static_node_path
++    """Restores a non-root node's branch from its latest matching event."""
++    from .agents import _agent_router
+ 
+-    expected_static_path = find_static_node_path(root, node)
+-    tool_call_ids = _collect_function_call_ids(
+-        invocation_context.session.events
++    _agent_router.restore_branch_from_history(
++        invocation_context=invocation_context,
++        node=node,
++        root=root,
++        invocation_id=invocation_id,
+     )
+-    for event in reversed(invocation_context.session.events):
+-      if invocation_id is not None and event.invocation_id != invocation_id:
+-        continue
+-      if not event.branch:
+-        continue
+-      if _BranchPath.is_tool_branch(event.branch, node.name, tool_call_ids):
+-        continue
+-      matched = False
+-      if expected_static_path and event.node_info.path:
+-        event_static_path = _NodePathBuilder.from_string(
+-            event.node_info.path
+-        ).static_path
+-        if event_static_path == expected_static_path:
+-          matched = True
+-      elif event.author == node.name or event.node_info.name == node.name:
+-        matched = True
+-      if matched:
+-        invocation_context.branch = event.branch
+-        break
+ 
+   async def _setup_context_for_new_invocation(
+       self,
+diff --git a/tests/unittests/agents/test_agent_router.py b/tests/unittests/agents/test_agent_router.py
+new file mode 100644
+index 00000000..d5233538
+--- /dev/null
++++ b/tests/unittests/agents/test_agent_router.py
+@@ -0,0 +1,497 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Unit tests for _agent_router helper module."""
++
++from __future__ import annotations
++
++from typing import Optional
++
++from google.adk.agents import _agent_router
++from google.adk.agents.base_agent import BaseAgent
++from google.adk.agents.invocation_context import InvocationContext
++from google.adk.agents.llm_agent import LlmAgent
++from google.adk.agents.run_config import RunConfig
++from google.adk.apps.app import ResumabilityConfig
++from google.adk.events.event import Event
++from google.adk.sessions.in_memory_session_service import InMemorySessionService
++from google.adk.sessions.session import Session
++from google.genai import types
++
++
++class _MockLlmAgent(LlmAgent):
++  """Minimal LLM agent for routing tests."""
++
++  def __init__(
++      self,
++      name: str,
++      disallow_transfer_to_parent: bool = False,
++      parent_agent: Optional[BaseAgent] = None,
++  ):
++    super().__init__(name=name, model="gemini-1.5-pro", sub_agents=[])
++    self.disallow_transfer_to_parent = disallow_transfer_to_parent
++    self.parent_agent = parent_agent
++
++
++class _MockBaseAgent(BaseAgent):
++  """Minimal non-LLM agent for routing tests."""
++
++
++def _make_agent_tree():
++  root = _MockLlmAgent("root_agent")
++  sub1 = _MockLlmAgent("sub_agent1", parent_agent=root)
++  sub2 = _MockLlmAgent("sub_agent2", parent_agent=root)
++  non_transferable = _MockLlmAgent(
++      "non_transferable",
++      disallow_transfer_to_parent=True,
++      parent_agent=root,
++  )
++  root.sub_agents = [sub1, sub2, non_transferable]
++  return root, sub1, sub2, non_transferable
++
++
++def test_is_transferable_across_agent_tree_with_transferable_agent():
++  """Transferable sub-agent reports True across the tree."""
++  root, sub1, _, _ = _make_agent_tree()
++  assert _agent_router.is_transferable_across_agent_tree(sub1) is True
++
++
++def test_is_transferable_across_agent_tree_with_blocked_agent():
++  """Agent with disallow_transfer_to_parent reports False."""
++  _, _, _, non_transferable = _make_agent_tree()
++  assert (
++      _agent_router.is_transferable_across_agent_tree(non_transferable) is False
++  )
++
++
++def test_is_transferable_across_agent_tree_with_non_llm_agent():
++  """Non-LLM agent lacking transfer capability reports False."""
++  non_llm = _MockBaseAgent(name="non_llm")
++  assert _agent_router.is_transferable_across_agent_tree(non_llm) is False
++
++
++def test_can_transfer_between_agents_no_subagents():
++  """Agent tree without transfer targets reports False."""
++  root = _MockLlmAgent("root")
++  assert _agent_router.can_transfer_between_agents(root) is False
++
++
++def test_find_agent_to_run_returns_root_when_no_events():
++  """Empty session or user-only events falls back to root agent."""
++  root, _, _, _ = _make_agent_tree()
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[
++          Event(
++              invocation_id="inv1",
++              author="user",
++              content=types.Content(
++                  role="user", parts=[types.Part(text="Hello")]
++              ),
++          )
++      ],
++  )
++  assert _agent_router.find_agent_to_run(session, root) == root
++
++
++def test_find_agent_to_run_returns_root_agent_when_found_in_events():
++  """Root agent author in history returns root agent."""
++  root, _, _, _ = _make_agent_tree()
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[
++          Event(
++              invocation_id="inv1",
++              author="root_agent",
++              content=types.Content(
++                  role="model", parts=[types.Part(text="Root response")]
++              ),
++          )
++      ],
++  )
++  assert _agent_router.find_agent_to_run(session, root) == root
++
++
++def test_find_agent_to_run_returns_transferable_sub_agent():
++  """Last author who is transferable sub-agent is selected to run."""
++  root, sub1, _, _ = _make_agent_tree()
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[
++          Event(
++              invocation_id="inv1",
++              author="sub_agent1",
++              content=types.Content(
++                  role="model", parts=[types.Part(text="Sub response")]
++              ),
++          )
++      ],
++  )
++  assert _agent_router.find_agent_to_run(session, root) == sub1
++
++
++def test_find_agent_to_run_skips_non_transferable_agent():
++  """Non-transferable agent is skipped and search continues to root."""
++  root, _, _, _ = _make_agent_tree()
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[
++          Event(
++              invocation_id="inv1",
++              author="non_transferable",
++              content=types.Content(
++                  role="model", parts=[types.Part(text="Blocked response")]
++              ),
++          )
++      ],
++  )
++  assert _agent_router.find_agent_to_run(session, root) == root
++
++
++def test_find_agent_to_run_skips_unknown_agent():
++  """Unknown agent author is skipped and continues to next eligible agent."""
++  root, _, _, _ = _make_agent_tree()
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[
++          Event(
++              invocation_id="inv1",
++              author="unknown_agent",
++              content=types.Content(
++                  role="model", parts=[types.Part(text="Unknown")]
++              ),
++          ),
++          Event(
++              invocation_id="inv2",
++              author="root_agent",
++              content=types.Content(
++                  role="model", parts=[types.Part(text="Root")]
++              ),
++          ),
++      ],
++  )
++  assert _agent_router.find_agent_to_run(session, root) == root
++
++
++def test_find_agent_to_run_with_function_response_scenario():
++  """Resumable session routes function response to corresponding caller agent."""
++  root, sub1, _, _ = _make_agent_tree()
++  call_event = Event(
++      invocation_id="inv1",
++      author="sub_agent1",
++      content=types.Content(
++          role="model",
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id="func_123", name="test_func", args={}
++                  )
++              )
++          ],
++      ),
++  )
++  response_event = Event(
++      invocation_id="inv2",
++      author="user",
++      content=types.Content(
++          role="user",
++          parts=[
++              types.Part(
++                  function_response=types.FunctionResponse(
++                      id="func_123", name="test_func", response={}
++                  )
++              )
++          ],
++      ),
++  )
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[call_event, response_event],
++  )
++  resumability_config = ResumabilityConfig(is_resumable=True)
++
++  assert (
++      _agent_router.find_agent_to_run(session, root, resumability_config)
++      == sub1
++  )
++
++
++def test_find_agent_to_run_skips_function_response_when_not_resumable():
++  """Function response routing is skipped when session is not resumable."""
++  root, _, _, _ = _make_agent_tree()
++  call_event = Event(
++      invocation_id="inv1",
++      author="non_transferable",
++      content=types.Content(
++          role="model",
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id="func_456", name="test_func", args={}
++                  )
++              )
++          ],
++      ),
++  )
++  response_event = Event(
++      invocation_id="inv2",
++      author="user",
++      content=types.Content(
++          role="user",
++          parts=[
++              types.Part(
++                  function_response=types.FunctionResponse(
++                      id="func_456", name="test_func", response={}
++                  )
++              )
++          ],
++      ),
++  )
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[call_event, response_event],
++  )
++  resumability_config = ResumabilityConfig(is_resumable=False)
++
++  assert (
++      _agent_router.find_agent_to_run(session, root, resumability_config)
++      == root
++  )
++
++
++def test_find_agent_to_run_function_response_takes_precedence():
++  """Function response routing takes precedence over latest event author."""
++  root, sub1, sub2, _ = _make_agent_tree()
++  call_event = Event(
++      invocation_id="inv1",
++      author="sub_agent1",
++      content=types.Content(
++          role="model",
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id="func_123", name="test_func", args={}
++                  )
++              )
++          ],
++      ),
++  )
++  other_event = Event(
++      invocation_id="inv2",
++      author="sub_agent2",
++      content=types.Content(
++          role="model", parts=[types.Part(text="Other response")]
++      ),
++  )
++  response_event = Event(
++      invocation_id="inv3",
++      author="user",
++      content=types.Content(
++          role="user",
++          parts=[
++              types.Part(
++                  function_response=types.FunctionResponse(
++                      id="func_123", name="test_func", response={}
++                  )
++              )
++          ],
++      ),
++  )
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[call_event, other_event, response_event],
++  )
++  resumability_config = ResumabilityConfig(is_resumable=True)
++
++  assert (
++      _agent_router.find_agent_to_run(session, root, resumability_config)
++      == sub1
++  )
++
++
++def test_find_agent_to_run_uses_function_response_when_resumable():
++  """Resumable routing routes function response to non-transferable agent."""
++  root, _, _, non_transferable = _make_agent_tree()
++  call_event = Event(
++      invocation_id="inv1",
++      author="non_transferable",
++      content=types.Content(
++          role="model",
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id="func_456", name="test_func", args={}
++                  )
++              )
++          ],
++      ),
++  )
++  response_event = Event(
++      invocation_id="inv2",
++      author="user",
++      content=types.Content(
++          role="user",
++          parts=[
++              types.Part(
++                  function_response=types.FunctionResponse(
++                      id="func_456", name="test_func", response={}
++                  )
++              )
++          ],
++      ),
++  )
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[call_event, response_event],
++  )
++  resumability_config = ResumabilityConfig(is_resumable=True)
++
++  assert (
++      _agent_router.find_agent_to_run(session, root, resumability_config)
++      == non_transferable
++  )
++
++
++def test_find_agent_to_run_resumable_unknown_function_call_author_falls_back():
++  """Resumable routing falls back to root when call author is unknown/user."""
++  root, _, _, _ = _make_agent_tree()
++  call_event = Event(
++      invocation_id="inv1",
++      author="user",
++      content=types.Content(
++          role="model",
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id="func_456", name="test_func", args={}
++                  )
++              )
++          ],
++      ),
++  )
++  response_event = Event(
++      invocation_id="inv2",
++      author="user",
++      content=types.Content(
++          role="user",
++          parts=[
++              types.Part(
++                  function_response=types.FunctionResponse(
++                      id="func_456", name="test_func", response={}
++                  )
++              )
++          ],
++      ),
++  )
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[call_event, response_event],
++  )
++  resumability_config = ResumabilityConfig(is_resumable=True)
++
++  assert (
++      _agent_router.find_agent_to_run(session, root, resumability_config)
++      == root
++  )
++
++
++def test_find_agent_to_run_resumable_stale_function_call_author_falls_back():
++  """Resumable routing falls back to root for a stale/foreign call author."""
++  root, _, _, _ = _make_agent_tree()
++  call_event = Event(
++      invocation_id="inv1",
++      author="agent_from_a_previous_session",
++      content=types.Content(
++          role="model",
++          parts=[
++              types.Part(
++                  function_call=types.FunctionCall(
++                      id="func_789", name="test_func", args={}
++                  )
++              )
++          ],
++      ),
++  )
++  response_event = Event(
++      invocation_id="inv2",
++      author="user",
++      content=types.Content(
++          role="user",
++          parts=[
++              types.Part(
++                  function_response=types.FunctionResponse(
++                      id="func_789", name="test_func", response={}
++                  )
++              )
++          ],
++      ),
++  )
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[call_event, response_event],
++  )
++  resumability_config = ResumabilityConfig(is_resumable=True)
++
++  assert (
++      _agent_router.find_agent_to_run(session, root, resumability_config)
++      == root
++  )
++
++
++def test_restore_branch_from_history():
++  """Invocation context restores branch from latest matching non-tool event."""
++  session_service = InMemorySessionService()
++  session = Session(
++      id="s1",
++      app_name="app",
++      user_id="u1",
++      events=[
++          Event(author="sub_agent1", branch="root@1.sub_agent1@1"),
++      ],
++  )
++  root, sub1, _, _ = _make_agent_tree()
++
++  ic = InvocationContext(
++      session_service=session_service,
++      invocation_id="inv_1",
++      agent=sub1,
++      session=session,
++      run_config=RunConfig(),
++  )
++  ic.branch = None
++
++  _agent_router.restore_branch_from_history(ic, sub1, root=root)
++  assert ic.branch == "root@1.sub_agent1@1"
+diff --git a/tests/unittests/test_runners.py b/tests/unittests/test_runners.py
+index 9795560f..71d88ad8 100644
+--- a/tests/unittests/test_runners.py
++++ b/tests/unittests/test_runners.py
+@@ -205,399 +205,46 @@ class MockPlugin(BasePlugin):
+     )
+ 
+ 
+-class TestRunnerFindAgentToRun:
+-  """Tests for Runner._find_agent_to_run method."""
+-
+-  def setup_method(self):
+-    """Set up test fixtures."""
+-    self.session_service = InMemorySessionService()
+-    self.artifact_service = InMemoryArtifactService()
+-
+-    # Create test agents
+-    self.root_agent = MockLlmAgent("root_agent")
+-    self.sub_agent1 = MockLlmAgent("sub_agent1", parent_agent=self.root_agent)
+-    self.sub_agent2 = MockLlmAgent("sub_agent2", parent_agent=self.root_agent)
+-    self.non_transferable_agent = MockLlmAgent(
+-        "non_transferable",
+-        disallow_transfer_to_parent=True,
+-        parent_agent=self.root_agent,
+-    )
+-
+-    self.root_agent.sub_agents = [
+-        self.sub_agent1,
+-        self.sub_agent2,
+-        self.non_transferable_agent,
+-    ]
+-
+-    self.runner = Runner(
+-        app_name="test_app",
+-        agent=self.root_agent,
+-        session_service=self.session_service,
+-        artifact_service=self.artifact_service,
+-    )
+-
+-  def test_find_agent_to_run_with_function_response_scenario(self):
+-    """Test finding agent when last event is function response."""
+-    # Create a function call from sub_agent1
+-    function_call = types.FunctionCall(id="func_123", name="test_func", args={})
+-    function_response = types.FunctionResponse(
+-        id="func_123", name="test_func", response={}
+-    )
+-
+-    call_event = Event(
+-        invocation_id="inv1",
+-        author="sub_agent1",
+-        content=types.Content(
+-            role="model", parts=[types.Part(function_call=function_call)]
+-        ),
+-    )
+-
+-    response_event = Event(
+-        invocation_id="inv2",
+-        author="user",
+-        content=types.Content(
+-            role="user", parts=[types.Part(function_response=function_response)]
+-        ),
+-    )
+-
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[call_event, response_event],
+-    )
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.sub_agent1
+-
+-  def test_find_agent_to_run_returns_root_agent_when_no_events(self):
+-    """Test that root agent is returned when session has no non-user events."""
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[
+-            Event(
+-                invocation_id="inv1",
+-                author="user",
+-                content=types.Content(
+-                    role="user", parts=[types.Part(text="Hello")]
+-                ),
+-            )
+-        ],
+-    )
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.root_agent
+-
+-  def test_find_agent_to_run_returns_root_agent_when_found_in_events(self):
+-    """Test that root agent is returned when it's found in session events."""
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[
+-            Event(
+-                invocation_id="inv1",
+-                author="root_agent",
+-                content=types.Content(
+-                    role="model", parts=[types.Part(text="Root response")]
+-                ),
+-            )
+-        ],
+-    )
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.root_agent
+-
+-  def test_find_agent_to_run_returns_transferable_sub_agent(self):
+-    """Test that transferable sub agent is returned when found."""
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[
+-            Event(
+-                invocation_id="inv1",
+-                author="sub_agent1",
+-                content=types.Content(
+-                    role="model", parts=[types.Part(text="Sub agent response")]
+-                ),
+-            )
+-        ],
+-    )
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.sub_agent1
+-
+-  def test_find_agent_to_run_skips_non_transferable_agent(self):
+-    """Test that non-transferable agent is skipped and root agent is returned."""
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[
+-            Event(
+-                invocation_id="inv1",
+-                author="non_transferable",
+-                content=types.Content(
+-                    role="model",
+-                    parts=[types.Part(text="Non-transferable response")],
+-                ),
+-            )
+-        ],
+-    )
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.root_agent
+-
+-  def test_find_agent_to_run_skips_unknown_agent(self):
+-    """Test that unknown agent is skipped and root agent is returned."""
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[
+-            Event(
+-                invocation_id="inv1",
+-                author="unknown_agent",
+-                content=types.Content(
+-                    role="model",
+-                    parts=[types.Part(text="Unknown agent response")],
+-                ),
+-            ),
+-            Event(
+-                invocation_id="inv2",
+-                author="root_agent",
+-                content=types.Content(
+-                    role="model", parts=[types.Part(text="Root response")]
+-                ),
+-            ),
+-        ],
+-    )
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.root_agent
+-
+-  def test_find_agent_to_run_function_response_takes_precedence(self):
+-    """Test that function response scenario takes precedence over other logic."""
+-    # Create a function call from sub_agent2
+-    function_call = types.FunctionCall(id="func_456", name="test_func", args={})
+-    function_response = types.FunctionResponse(
+-        id="func_456", name="test_func", response={}
+-    )
+-
+-    call_event = Event(
+-        invocation_id="inv1",
+-        author="sub_agent2",
+-        content=types.Content(
+-            role="model", parts=[types.Part(function_call=function_call)]
+-        ),
+-    )
+-
+-    # Add another event from root_agent
+-    root_event = Event(
+-        invocation_id="inv2",
+-        author="root_agent",
+-        content=types.Content(
+-            role="model", parts=[types.Part(text="Root response")]
+-        ),
+-    )
+-
+-    response_event = Event(
+-        invocation_id="inv3",
+-        author="user",
+-        content=types.Content(
+-            role="user", parts=[types.Part(function_response=function_response)]
+-        ),
+-    )
+-
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[call_event, root_event, response_event],
+-    )
+-
+-    # Function-response routing only applies when resumability is enabled.
+-    self.runner.resumability_config = ResumabilityConfig(is_resumable=True)
+-
+-    # Should return sub_agent2 due to function response, not root_agent
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.sub_agent2
+-
+-  def test_find_agent_to_run_skips_function_response_when_not_resumable(self):
+-    """Test that function response scenario is skipped when not resumable."""
+-    function_call = types.FunctionCall(id="func_456", name="test_func", args={})
+-    function_response = types.FunctionResponse(
+-        id="func_456", name="test_func", response={}
+-    )
+-
+-    call_event = Event(
+-        invocation_id="inv1",
+-        author="non_transferable",
+-        content=types.Content(
+-            role="model", parts=[types.Part(function_call=function_call)]
+-        ),
+-    )
+-
+-    response_event = Event(
+-        invocation_id="inv2",
+-        author="user",
+-        content=types.Content(
+-            role="user", parts=[types.Part(function_response=function_response)]
+-        ),
+-    )
+-
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[call_event, response_event],
+-    )
+-
+-    self.runner.resumability_config = ResumabilityConfig(is_resumable=False)
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.root_agent
+-
+-  def test_find_agent_to_run_uses_function_response_when_resumable(self):
+-    """Test that function response scenario is used when resumable."""
+-    function_call = types.FunctionCall(id="func_456", name="test_func", args={})
+-    function_response = types.FunctionResponse(
+-        id="func_456", name="test_func", response={}
+-    )
+-
+-    call_event = Event(
+-        invocation_id="inv1",
+-        author="non_transferable",
+-        content=types.Content(
+-            role="model", parts=[types.Part(function_call=function_call)]
+-        ),
+-    )
+-
+-    response_event = Event(
+-        invocation_id="inv2",
+-        author="user",
+-        content=types.Content(
+-            role="user", parts=[types.Part(function_response=function_response)]
+-        ),
+-    )
+-
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[call_event, response_event],
+-    )
+-
+-    self.runner.resumability_config = ResumabilityConfig(is_resumable=True)
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.non_transferable_agent
+-
+-  def test_find_agent_to_run_resumable_unknown_function_call_author_falls_back(
+-      self,
+-  ):
+-    """Resumable routing must not return None for an unknown call author.
+-
+-    When the matching function-call event is authored by something that is not
+-    an agent in the current hierarchy (e.g. "user", or a stale/foreign agent
+-    name carried over from a previous turn/session), `find_agent` returns None.
+-    Previously this None propagated to `build_node`, raising a confusing
+-    "Invalid node type: <class 'NoneType'>" error. We now fall through to the
+-    root agent instead.
+-    """
+-    function_call = types.FunctionCall(id="func_456", name="test_func", args={})
+-    function_response = types.FunctionResponse(
+-        id="func_456", name="test_func", response={}
+-    )
+-
+-    # The function call is authored by "user", which is not an agent name.
+-    call_event = Event(
+-        invocation_id="inv1",
+-        author="user",
+-        content=types.Content(
+-            role="model", parts=[types.Part(function_call=function_call)]
+-        ),
+-    )
+-
+-    response_event = Event(
+-        invocation_id="inv2",
+-        author="user",
+-        content=types.Content(
+-            role="user", parts=[types.Part(function_response=function_response)]
+-        ),
+-    )
+-
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[call_event, response_event],
+-    )
+-
+-    self.runner.resumability_config = ResumabilityConfig(is_resumable=True)
+-
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.root_agent
+-
+-  def test_find_agent_to_run_resumable_stale_function_call_author_falls_back(
+-      self,
+-  ):
+-    """Resumable routing falls back to root for a stale/foreign call author."""
+-    function_call = types.FunctionCall(id="func_789", name="test_func", args={})
+-    function_response = types.FunctionResponse(
+-        id="func_789", name="test_func", response={}
+-    )
+-
+-    # The function call is authored by an agent that is not in the hierarchy.
+-    call_event = Event(
+-        invocation_id="inv1",
+-        author="agent_from_a_previous_session",
+-        content=types.Content(
+-            role="model", parts=[types.Part(function_call=function_call)]
+-        ),
+-    )
+-
+-    response_event = Event(
+-        invocation_id="inv2",
+-        author="user",
+-        content=types.Content(
+-            role="user", parts=[types.Part(function_response=function_response)]
+-        ),
+-    )
+-
+-    session = Session(
+-        id="test_session",
+-        user_id="test_user",
+-        app_name="test_app",
+-        events=[call_event, response_event],
+-    )
+-
+-    self.runner.resumability_config = ResumabilityConfig(is_resumable=True)
++def test_find_agent_to_run_forwards_to_agent_router():
++  """Runner._find_agent_to_run forwards to _agent_router."""
++  root_agent = MockLlmAgent("root_agent")
++  sub_agent = MockLlmAgent("sub_agent", parent_agent=root_agent)
++  root_agent.sub_agents = [sub_agent]
++  runner = Runner(
++      app_name="test_app",
++      agent=root_agent,
++      session_service=InMemorySessionService(),
++  )
++  session = Session(
++      id="test_session",
++      user_id="test_user",
++      app_name="test_app",
++      events=[
++          Event(
++              invocation_id="inv1",
++              author="sub_agent",
++              content=types.Content(
++                  role="model", parts=[types.Part(text="Sub response")]
++              ),
++          )
++      ],
++  )
+ 
+-    result = self.runner._find_agent_to_run(session, self.root_agent)
+-    assert result == self.root_agent
++  result = runner._find_agent_to_run(session, root_agent)
++  assert result == sub_agent
+ 
+-  def test_is_transferable_across_agent_tree_with_llm_agent(self):
+-    """Test _is_transferable_across_agent_tree with LLM agent."""
+-    result = self.runner._is_transferable_across_agent_tree(self.sub_agent1)
+-    assert result is True
+ 
+-  def test_is_transferable_across_agent_tree_with_non_transferable_agent(self):
+-    """Test _is_transferable_across_agent_tree with non-transferable agent."""
+-    result = self.runner._is_transferable_across_agent_tree(
+-        self.non_transferable_agent
+-    )
+-    assert result is False
++def test_is_transferable_across_agent_tree_forwards_to_agent_router():
++  """Runner._is_transferable_across_agent_tree forwards to _agent_router."""
++  root_agent = MockLlmAgent("root_agent")
++  sub_agent = MockLlmAgent("sub_agent", parent_agent=root_agent)
++  runner = Runner(
++      app_name="test_app",
++      agent=root_agent,
++      session_service=InMemorySessionService(),
++  )
+ 
+-  def test_is_transferable_across_agent_tree_with_non_llm_agent(self):
+-    """Test _is_transferable_across_agent_tree with non-LLM agent."""
+-    non_llm_agent = MockAgent("non_llm_agent")
+-    # MockAgent inherits from BaseAgent, not LlmAgent, so it should return False
+-    result = self.runner._is_transferable_across_agent_tree(non_llm_agent)
+-    assert result is False
++  assert runner._is_transferable_across_agent_tree(sub_agent) is True
+ 
+ 
+ @pytest.mark.asyncio

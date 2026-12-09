@@ -1,0 +1,948 @@
+diff --git a/src/google/adk/tools/function_tool.py b/src/google/adk/tools/function_tool.py
+index 692a1f4e..b9916d59 100644
+--- a/src/google/adk/tools/function_tool.py
++++ b/src/google/adk/tools/function_tool.py
+@@ -35,7 +35,8 @@ from ..features import FeatureName
+ from ..features import is_feature_enabled
+ from ..utils import _schema_utils
+ from ..utils._callable_utils import CallableSpec
+-from ..utils._sync_runner import _SYNC_CALLABLE_RUNNER
++from ..utils._callable_utils import unwrap_callable
++from ..utils._sync_runner import _invoke_callable
+ from ..utils._sync_runner import _use_sync_callable_runner as _use_sync_callable_runner
+ from ..utils.variant_utils import GoogleLLMVariant
+ from ._automatic_function_calling_util import build_function_declaration
+@@ -325,13 +326,21 @@ class FunctionTool(BaseTool):
+       return True
+ 
+     # For callables without Python code objects (e.g. C builtins like bin):
++    # Traceback terminates in utils._sync_runner._invoke_callable (or
++    # FunctionTool._invoke_callable / invoke / run_async). We check both the
++    # code object and frame function name to confirm the TypeError originated at
++    # the invocation call-site.
+     curr = tb
+     while curr.tb_next:
+       curr = curr.tb_next
+-    return curr.tb_frame.f_code.co_name in (
+-        "_invoke_callable",
+-        "invoke",
+-        "run_async",
++    return (
++        curr.tb_frame.f_code is _invoke_callable.__code__
++        or curr.tb_frame.f_code.co_name
++        in (
++            "_invoke_callable",
++            "invoke",
++            "run_async",
++        )
+     )
+ 
+   @override
+@@ -491,20 +500,12 @@ You could retry calling this tool, but it is IMPORTANT for you to provide all th
+       self, target: Callable[..., Any], args_to_call: dict[str, Any]
+   ) -> Any:
+     """Invokes a callable, handling both sync and async cases."""
+-
+-    # Functions are callable objects, but not all callable objects are functions
+-    # checking coroutine function is not enough. We also need to check whether
+-    # Callable's __call__ function is a coroutine function
+-    is_async = inspect.iscoroutinefunction(target) or (
+-        hasattr(target, "__call__")
+-        and inspect.iscoroutinefunction(target.__call__)
++    unwrapped = (
++        self._spec.unwrapped_func
++        if target is self.func
++        else unwrap_callable(target)
+     )
+-    if is_async:
+-      return await target(**args_to_call)
+-    runner = _SYNC_CALLABLE_RUNNER.get()
+-    if runner is not None:
+-      return await runner(target, args_to_call)
+-    return target(**args_to_call)
++    return await _invoke_callable(target, args_to_call, unwrapped=unwrapped)
+ 
+   def _get_mandatory_args(
+       self,
+diff --git a/src/google/adk/tools/mcp_tool/mcp_tool.py b/src/google/adk/tools/mcp_tool/mcp_tool.py
+index e748b41e..2b8b99fb 100644
+--- a/src/google/adk/tools/mcp_tool/mcp_tool.py
++++ b/src/google/adk/tools/mcp_tool/mcp_tool.py
+@@ -48,9 +48,12 @@ from ...features import is_feature_enabled
+ from ...flows.llm_flows.context._fencing import fence_schema_descriptions
+ from ...flows.llm_flows.context._fencing import fence_tool_description
+ from ...flows.llm_flows.context._fencing import TOOL_DESCRIPTION_PREAMBLE
++from ...utils._callable_utils import unwrap_callable
+ from ...utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+ from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+ from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
++from ...utils._sync_runner import _invoke_callable
++from ...utils._sync_runner import _is_async_callable
+ from ...utils.context_utils import find_context_parameter
+ # `is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING)` gates the
+ # error-boundary and transport-crash-detection behavior added in this module.
+@@ -181,19 +184,6 @@ def _read_field(model: Any, *names: str) -> Any:
+   )
+ 
+ 
+-def _is_async_callable(target: Any) -> bool:
+-  """Whether calling ``target`` returns a coroutine.
+-
+-  Functions are callable objects, but not all callable objects are functions:
+-  ``iscoroutinefunction`` is False for an instance whose ``__call__`` is async,
+-  so check that too.
+-  """
+-  return inspect.iscoroutinefunction(target) or (
+-      hasattr(target, "__call__")
+-      and inspect.iscoroutinefunction(target.__call__)
+-  )
+-
+-
+ class ProgressFnT(Protocol):
+   """The call signature a progress callback must have.
+ 
+@@ -510,11 +500,9 @@ class McpTool(BaseAuthenticatedTool):
+       self, target: Callable[..., Any], args_to_call: dict[str, Any]
+   ) -> Any:
+     """Invokes a callable, handling both sync and async cases."""
+-
+-    if _is_async_callable(target):
+-      return await target(**args_to_call)
+-    else:
+-      return target(**args_to_call)
++    return await _invoke_callable(
++        target, args_to_call, unwrapped=unwrap_callable(target)
++    )
+ 
+   def _prepare_callable_args(
+       self,
+diff --git a/src/google/adk/utils/_sync_runner.py b/src/google/adk/utils/_sync_runner.py
+index 674c9de6..0d41dc45 100644
+--- a/src/google/adk/utils/_sync_runner.py
++++ b/src/google/adk/utils/_sync_runner.py
+@@ -25,6 +25,7 @@ from __future__ import annotations
+ 
+ from contextlib import contextmanager
+ import contextvars
++import inspect
+ from typing import Any
+ from typing import Awaitable
+ from typing import Callable
+@@ -52,3 +53,37 @@ def _use_sync_callable_runner(
+     yield
+   finally:
+     _SYNC_CALLABLE_RUNNER.reset(token)
++
++
++def _is_async_callable(target: Any) -> bool:
++  """Returns whether calling ``target`` returns a coroutine."""
++  return inspect.iscoroutinefunction(target) or (
++      hasattr(target, "__call__")
++      and inspect.iscoroutinefunction(target.__call__)
++  )
++
++
++async def _invoke_callable(
++    target: Callable[..., Any],
++    kwargs: dict[str, Any],
++    *,
++    unwrapped: Callable[..., Any] | None = None,
++) -> Any:
++  """Invokes a sync or async callable, using the sync runner when configured.
++
++  Note:
++    The function name `_invoke_callable` is part of the traceback frame contract
++    checked by `FunctionTool._is_invocation_type_error` to detect call-site
++    TypeErrors for callables without Python code objects (e.g. C builtins).
++  """
++  check_target = unwrapped or target
++  if _is_async_callable(check_target):
++    return await target(**kwargs)
++  runner = _SYNC_CALLABLE_RUNNER.get()
++  if runner is not None:
++    result = await runner(target, kwargs)
++  else:
++    result = target(**kwargs)
++  if inspect.isawaitable(result):
++    return await result
++  return result
+diff --git a/src/google/adk/workflow/_function_node.py b/src/google/adk/workflow/_function_node.py
+index 126df914..77234a03 100644
+--- a/src/google/adk/workflow/_function_node.py
++++ b/src/google/adk/workflow/_function_node.py
+@@ -39,20 +39,21 @@ from ..auth.auth_tool import AuthConfig
+ from ..events.event import Event
+ from ..events.request_input import RequestInput
+ from ..platform.thread import create_thread
+-from ..tools.tool_confirmation import ToolConfirmation
+ from ..utils._callable_utils import CallableSpec
+ from ..utils._schema_utils import _unwrap_content_payload
+ from ..utils._schema_utils import annotation_expects_str
++from ..utils._sync_runner import _invoke_callable
+ from ..utils._sync_runner import _SYNC_CALLABLE_RUNNER
+ from ..utils.context_utils import Aclosing
+ from ._base_node import BaseNode
+ from ._errors import WorkflowConfigurationError
+ from ._errors import WorkflowDataError
+ from ._retry_config import RetryConfig
+-from .utils._workflow_hitl_utils import confirmation_interrupt_id
++from .utils._workflow_hitl_utils import apply_confirmation_resume
++from .utils._workflow_hitl_utils import auth_interrupt_id
+ from .utils._workflow_hitl_utils import create_auth_request_event
++from .utils._workflow_hitl_utils import create_confirmation_request_input
+ from .utils._workflow_hitl_utils import has_auth_credential
+-from .utils._workflow_hitl_utils import parse_tool_confirmation
+ from .utils._workflow_hitl_utils import process_auth_resume
+ 
+ logger = logging.getLogger("google_adk." + __name__)
+@@ -205,6 +206,10 @@ _GENERATOR_ORIGINS = (
+ )
+ 
+ 
++class _ResolvedParameters(dict[str, Any]):
++  """Marker dict subclass indicating parameters have already been resolved."""
++
++
+ def _warn_on_non_text_parts(
+     content: types.Content, func_name: str, param_name: str
+ ) -> None:
+@@ -222,26 +227,6 @@ def _warn_on_non_text_parts(
+       )
+ 
+ 
+-async def _invoke_callable(
+-    target: Callable[..., Any],
+-    kwargs: dict[str, Any],
+-    *,
+-    unwrapped: Callable[..., Any] | None = None,
+-) -> Any:
+-  """Invokes a sync or async callable, using the sync runner when configured."""
+-  check_target = unwrapped or target
+-  is_async = inspect.iscoroutinefunction(check_target) or (
+-      hasattr(check_target, "__call__")
+-      and inspect.iscoroutinefunction(check_target.__call__)
+-  )
+-  if is_async:
+-    return await target(**kwargs)
+-  runner = _SYNC_CALLABLE_RUNNER.get()
+-  if runner is not None:
+-    return await runner(target, kwargs)
+-  return target(**kwargs)
+-
+-
+ class FunctionNode(BaseNode):
+   """A node that wraps a Python sync/async function or generator.
+ 
+@@ -458,31 +443,32 @@ class FunctionNode(BaseNode):
+     if response_schema is not None:
+       self.output_schema = response_schema
+ 
+-  def _bind_parameters(self, ctx: Context, node_input: Any) -> dict[str, Any]:
+-    """Binds function parameters from the appropriate data source.
+-
+-    In ``'node_input'`` mode, non-context parameters are looked up in the
+-    ``node_input`` dict.  In ``'state'`` mode, the ``node_input`` parameter
+-    is passed through directly and all other non-context parameters are
+-    looked up in ``ctx.state``.
+-    """
+-    from pydantic import BaseModel
++  def _validates_by_resolving(self) -> bool:
++    """Returns whether input validation delegates to _resolve_parameters."""
++    return self.parameter_binding == "node_input" and (
++        self.input_schema is None
++        or isinstance(self.input_schema, (dict, types.Schema))
++    )
+ 
++  def _resolve_parameters(
++      self,
++      node_input: Any,
++      *,
++      state: Any = None,
++  ) -> _ResolvedParameters:
++    """Resolves and coerces non-context function parameters."""
+     input_bound = self.parameter_binding == "node_input"
+-    source: Any
+     if input_bound:
+-      if isinstance(node_input, (dict, BaseModel)):
+-        source = node_input
+-      else:
+-        source = {}
++      source: Any = (
++          node_input if isinstance(node_input, (dict, BaseModel)) else {}
++      )
++      source_name = "node_input"
+     else:
+-      source = ctx.state
+-    source_name = "node_input" if input_bound else "state"
+-
++      source = state if state is not None else {}
++      source_name = "state"
+     kwargs: dict[str, Any] = {}
+     for param_name, param in self._sig.parameters.items():
+       if param_name == self._context_param_name:
+-        kwargs[param_name] = ctx
+         continue
+       if param.kind == inspect.Parameter.VAR_POSITIONAL:
+         continue
+@@ -528,12 +514,12 @@ class FunctionNode(BaseNode):
+           and param_name in self._type_hints
+       ):
+         try:
+-          value = self._coerce_param(
++          kwargs[param_name] = self._coerce_param(
+               param_name,
+               node_input,
+               self._type_hints[param_name],
+           )
+-          has_param = True
++          continue
+         except Exception:
+           pass
+ 
+@@ -553,6 +539,24 @@ class FunctionNode(BaseNode):
+             f' "{self.name}". It was not found in {source_name} and has no'
+             " default value."
+         )
++    return _ResolvedParameters(kwargs)
++
++  def _bind_parameters(self, ctx: Context, node_input: Any) -> dict[str, Any]:
++    """Binds function parameters from the appropriate data source.
++
++    In ``'node_input'`` mode, non-context parameters are looked up in the
++    ``node_input`` dict.  In ``'state'`` mode, the ``node_input`` parameter
++    is passed through directly and all other non-context parameters are
++    looked up in ``ctx.state``.
++    """
++    if self._validates_by_resolving() and isinstance(
++        node_input, _ResolvedParameters
++    ):
++      kwargs: dict[str, Any] = dict(node_input)
++    else:
++      kwargs = dict(self._resolve_parameters(node_input, state=ctx.state))
++    if self._context_param_name in self._sig.parameters:
++      kwargs[self._context_param_name] = ctx
+     return kwargs
+ 
+   def _to_event(
+@@ -633,60 +637,10 @@ class FunctionNode(BaseNode):
+   @override
+   def _validate_input_data(self, data: Any) -> Any:
+     """Validates input data for FunctionNode."""
+-    if self.input_schema is not None and not isinstance(
+-        self.input_schema, (dict, types.Schema)
+-    ):
+-      return super()._validate_input_data(data)
+-
+-    if self.parameter_binding == "node_input":
+-      source: Any = data if isinstance(data, (dict, BaseModel)) else {}
+-      validated: dict[str, Any] = {}
+-      for param_name, param in self._sig.parameters.items():
+-        if param_name == self._context_param_name:
+-          continue
+-        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+-          continue
+-        if param.kind == inspect.Parameter.VAR_KEYWORD:
+-          if isinstance(source, dict):
+-            for k, v in source.items():
+-              if (
+-                  k not in self._sig.parameters
+-                  and k != self._context_param_name
+-              ):
+-                validated[k] = v
+-          continue
+-
+-        has_param = False
+-        value = None
+-        if isinstance(source, BaseModel):
+-          if hasattr(source, param_name):
+-            has_param = True
+-            value = getattr(source, param_name)
+-        else:
+-          try:
+-            if param_name in source:
+-              has_param = True
+-              value = source[param_name]
+-          except (TypeError, KeyError):
+-            pass
+-
+-        if has_param:
+-          if param_name in self._type_hints:
+-            value = self._coerce_param(
+-                param_name,
+-                value,
+-                self._type_hints[param_name],
+-            )
+-          validated[param_name] = value
+-        elif param.default is not inspect.Parameter.empty:
+-          validated[param_name] = param.default
+-        else:
+-          raise WorkflowDataError(
+-              f'Missing value for parameter "{param_name}" of function'
+-              f' "{self.name}". It was not found in node_input and has no'
+-              " default value."
+-          )
+-      return validated
++    if self._validates_by_resolving():
++      if isinstance(data, _ResolvedParameters):
++        return data
++      return self._resolve_parameters(data)
+ 
+     return super()._validate_input_data(data)
+ 
+@@ -793,10 +747,7 @@ class FunctionNode(BaseNode):
+     # --- Confirmation gate ---
+     resumed_confirmation = False
+     if self.require_confirmation:
+-      interrupt_id = confirmation_interrupt_id(ctx.node_path)
+-      if (conf_response := ctx.resume_inputs.get(interrupt_id)) is not None:
+-        resumed_confirmation = True
+-        ctx.tool_confirmation = parse_tool_confirmation(conf_response)
++      resumed_confirmation = apply_confirmation_resume(ctx)
+       if ctx.tool_confirmation is not None:
+         if not ctx.tool_confirmation.confirmed:
+           yield Event(output={"error": "This tool call is rejected."})
+@@ -808,20 +759,16 @@ class FunctionNode(BaseNode):
+         if await self._check_require_confirmation(
+             ctx, node_input=node_input, bound_args=bound_args
+         ):
+-          yield RequestInput(
+-              interrupt_id=interrupt_id,
+-              message=f"Please approve or reject the tool call {self.name}().",
+-              payload={
+-                  "tool_name": self.name,
+-                  "args": _ANY_TYPE_ADAPTER.dump_python(bound_args),
+-              },
+-              response_schema=ToolConfirmation,
++          yield create_confirmation_request_input(
++              node_path=ctx.node_path,
++              tool_name=self.name,
++              args=_ANY_TYPE_ADAPTER.dump_python(bound_args),
+           )
+           return
+ 
+     # --- Auth gate ---
+     if self.auth_config:
+-      interrupt_id = f"wf_auth:{ctx.node_path}"
++      interrupt_id = auth_interrupt_id(ctx.node_path)
+       auth_response = ctx.resume_inputs.get(interrupt_id)
+       if auth_response is not None:
+         await process_auth_resume(
+diff --git a/src/google/adk/workflow/_tool_node.py b/src/google/adk/workflow/_tool_node.py
+index bd1a0dce..e32ebb0f 100644
+--- a/src/google/adk/workflow/_tool_node.py
++++ b/src/google/adk/workflow/_tool_node.py
+@@ -36,18 +36,16 @@ from ..flows.llm_flows.tools import _error_handler as _tool_error_handler
+ from ..platform import uuid as platform_uuid
+ from ..tools._confirmation_utils import apply_confirmation_gate
+ from ..tools.base_tool import BaseTool
+-from ..tools.tool_confirmation import ToolConfirmation
+ from ..utils.content_utils import extract_text_from_content
+ from ._base_node import BaseNode
+ from ._errors import WorkflowDataError
+ from ._retry_config import RetryConfig
+-from .utils._workflow_hitl_utils import confirmation_interrupt_id
++from .utils._workflow_hitl_utils import apply_confirmation_resume
++from .utils._workflow_hitl_utils import auth_interrupt_id
+ from .utils._workflow_hitl_utils import create_auth_request_event
+-from .utils._workflow_hitl_utils import parse_tool_confirmation
++from .utils._workflow_hitl_utils import create_confirmation_request_input
+ from .utils._workflow_hitl_utils import process_auth_resume
+ 
+-_TOOL_AUTH_INTERRUPT_PREFIX = 'wf_auth:'
+-
+ 
+ def _get_tool_auth_config(tool: BaseTool) -> AuthConfig | None:
+   """Returns the AuthConfig attached to a tool or its credential manager."""
+@@ -157,9 +155,8 @@ class _ToolNode(BaseNode):
+       yield response
+       return
+     if isinstance(response, _AuthPending):
+-      auth_interrupt_id = f'{_TOOL_AUTH_INTERRUPT_PREFIX}{ctx.node_path}'
+       yield create_auth_request_event(
+-          response.auth_config, auth_interrupt_id, ctx.state
++          response.auth_config, auth_interrupt_id(ctx.node_path), ctx.state
+       )
+       return
+ 
+@@ -192,7 +189,7 @@ class _ToolNode(BaseNode):
+     """
+     # Set before the callbacks so they see the answers, and outside the tool
+     # error handling so a malformed answer is not reported as a tool failure.
+-    self._apply_confirmation_resume(ctx=ctx)
++    apply_confirmation_resume(ctx)
+     await self._apply_auth_resume(ctx=ctx)
+     plugin_manager = ctx.get_invocation_context().plugin_manager
+     response = await plugin_manager.run_before_tool_callback(
+@@ -244,16 +241,6 @@ class _ToolNode(BaseNode):
+       response = altered_response
+     return response
+ 
+-  def _apply_confirmation_resume(self, *, ctx: Context) -> None:
+-    """Stores the user's answer to this node's confirmation request.
+-
+-    The answer is set on `ctx.tool_confirmation`, so the confirmation gate and
+-    the tool see it the same way they do inside an agent.
+-    """
+-    response = ctx.resume_inputs.get(confirmation_interrupt_id(ctx.node_path))
+-    if response is not None:
+-      ctx.tool_confirmation = parse_tool_confirmation(response)
+-
+   def _take_requested_confirmation(
+       self, *, ctx: Context, args: dict[str, Any]
+   ) -> RequestInput | None:
+@@ -270,20 +257,17 @@ class _ToolNode(BaseNode):
+     )
+     if requested is None:
+       return None
+-    payload: dict[str, Any] = {'tool_name': self.tool.name, 'args': args}
+-    if requested.payload is not None:
+-      payload['confirmation_payload'] = requested.payload
+-    return RequestInput(
+-        interrupt_id=confirmation_interrupt_id(ctx.node_path),
+-        message=requested.hint
+-        or f'Please approve or reject the tool call {self.tool.name}().',
+-        payload=payload,
+-        response_schema=ToolConfirmation,
++    return create_confirmation_request_input(
++        node_path=ctx.node_path,
++        tool_name=self.tool.name,
++        args=args,
++        hint=requested.hint,
++        confirmation_payload=requested.payload,
+     )
+ 
+   async def _apply_auth_resume(self, *, ctx: Context) -> None:
+     """Processes a resumed auth credential response before running the tool."""
+-    interrupt_id = f'{_TOOL_AUTH_INTERRUPT_PREFIX}{ctx.node_path}'
++    interrupt_id = auth_interrupt_id(ctx.node_path)
+     auth_response = ctx.resume_inputs.get(interrupt_id)
+     if auth_response is None:
+       return
+diff --git a/src/google/adk/workflow/utils/_workflow_hitl_utils.py b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+index e55fcd44..2dc7f8b4 100644
+--- a/src/google/adk/workflow/utils/_workflow_hitl_utils.py
++++ b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+@@ -34,6 +34,7 @@ from ...utils._schema_utils import schema_to_json_schema
+ from .._errors import WorkflowDataError
+ 
+ if TYPE_CHECKING:
++  from ...agents.context import Context
+   from ...auth.auth_tool import AuthConfig
+   from ...sessions.state import State
+ 
+@@ -43,6 +44,11 @@ def confirmation_interrupt_id(node_path: str) -> str:
+   return f'wf_tool_confirmation:{node_path}'
+ 
+ 
++def auth_interrupt_id(node_path: str) -> str:
++  """Returns the interrupt id of a node run's auth request."""
++  return f'wf_auth:{node_path}'
++
++
+ def parse_tool_confirmation(response: Any) -> ToolConfirmation:
+   """Parses the user's answer to a tool or node confirmation request.
+ 
+@@ -67,6 +73,35 @@ def parse_tool_confirmation(response: Any) -> ToolConfirmation:
+     ) from e
+ 
+ 
++def apply_confirmation_resume(ctx: Context) -> bool:
++  """Applies resumed tool confirmation input onto ctx if present."""
++  response = ctx.resume_inputs.get(confirmation_interrupt_id(ctx.node_path))
++  if response is None:
++    return False
++  ctx.tool_confirmation = parse_tool_confirmation(response)
++  return True
++
++
++def create_confirmation_request_input(
++    *,
++    node_path: str,
++    tool_name: str,
++    args: dict[str, Any],
++    hint: str | None = None,
++    confirmation_payload: Any = None,
++) -> RequestInput:
++  """Builds a RequestInput asking to approve or reject a tool call."""
++  payload: dict[str, Any] = {'tool_name': tool_name, 'args': args}
++  if confirmation_payload is not None:
++    payload['confirmation_payload'] = confirmation_payload
++  return RequestInput(
++      interrupt_id=confirmation_interrupt_id(node_path),
++      message=hint or f'Please approve or reject the tool call {tool_name}().',
++      payload=payload,
++      response_schema=ToolConfirmation,
++  )
++
++
+ def create_request_input_event(request_input: RequestInput) -> Event:
+   """Creates a RequestInput event from a RequestInput object."""
+   args = request_input.model_dump(exclude={'response_schema'}, by_alias=True)
+diff --git a/tests/unittests/tools/test_function_tool.py b/tests/unittests/tools/test_function_tool.py
+index 6a153276..d0ee81ff 100644
+--- a/tests/unittests/tools/test_function_tool.py
++++ b/tests/unittests/tools/test_function_tool.py
+@@ -31,6 +31,7 @@ from google.adk.tools.function_tool import _build_declaration_cached
+ from google.adk.tools.function_tool import FunctionTool
+ from google.adk.tools.tool_confirmation import ToolConfirmation
+ from google.adk.tools.tool_context import ToolContext
++from google.adk.utils._sync_runner import _use_sync_callable_runner
+ import pydantic
+ import pytest
+ 
+@@ -2047,3 +2048,52 @@ async def test_signatureless_callable_reraises_internal_type_error(
+         args={"required_arg": "trigger_internal_type_error"},
+         tool_context=mock_tool_context,
+     )
++
++
++@pytest.mark.asyncio
++async def test_builtin_callable_returns_error_on_bad_args(
++    mock_tool_context,
++):
++  """A C builtin callable (target_code is None) returns error dict on bad args."""
++  tool = FunctionTool(min)
++
++  result = await tool.run_async(
++      args={"unexpected_kwarg": "val"},
++      tool_context=mock_tool_context,
++  )
++
++  assert "Invoking `min()` failed" in result["error"]
++
++
++@pytest.mark.asyncio
++async def test_partial_async_callable_instance_with_sync_confirmation(
++    mock_tool_context,
++):
++  """FunctionTool awaits functools.partial of an async callable instance."""
++
++  class _AsyncMultiplier:
++
++    async def __call__(self, base: int, factor: int) -> int:
++      return base * factor
++
++  partial_target = functools.partial(_AsyncMultiplier(), 6)
++  partial_target.__name__ = "multiply_six"
++  tool = FunctionTool(
++      partial_target,
++      require_confirmation=lambda factor: False,
++  )
++  runner_targets: list[Any] = []
++
++  async def recording_runner(target: Any, kwargs: dict[str, Any]) -> Any:
++    runner_targets.append(target)
++    return target(**kwargs)
++
++  with _use_sync_callable_runner(recording_runner):
++    result = await tool.run_async(
++        args={"factor": 7},
++        tool_context=mock_tool_context,
++    )
++
++  assert result == 42
++  assert len(runner_targets) == 1
++  assert runner_targets[0] is not partial_target
+diff --git a/tests/unittests/utils/test_sync_runner.py b/tests/unittests/utils/test_sync_runner.py
+new file mode 100644
+index 00000000..80fd9df8
+--- /dev/null
++++ b/tests/unittests/utils/test_sync_runner.py
+@@ -0,0 +1,118 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Unit tests for _sync_runner module."""
++
++from __future__ import annotations
++
++import functools
++from typing import Any
++
++from google.adk.utils._sync_runner import _invoke_callable
++from google.adk.utils._sync_runner import _SYNC_CALLABLE_RUNNER
++from google.adk.utils._sync_runner import _use_sync_callable_runner
++import pytest
++
++
++@pytest.mark.asyncio
++async def test_invoke_callable_sync_without_runner() -> None:
++  """_invoke_callable runs sync functions inline when no runner is bound."""
++
++  def add(a: int, b: int) -> int:
++    return a + b
++
++  assert _SYNC_CALLABLE_RUNNER.get() is None
++  result = await _invoke_callable(add, {'a': 2, 'b': 3})
++  assert result == 5
++
++
++@pytest.mark.asyncio
++async def test_invoke_callable_sync_uses_bound_runner_and_resets() -> None:
++  """_invoke_callable uses the active runner and resets on exit."""
++  calls: list[tuple[Any, dict[str, Any]]] = []
++
++  async def recording_runner(
++      target: Any, kwargs: dict[str, Any]
++  ) -> dict[str, Any]:
++    calls.append((target, dict(kwargs)))
++    return {'ran_via_runner': target(**kwargs)}
++
++  def multiply(x: int, y: int) -> int:
++    return x * y
++
++  with _use_sync_callable_runner(recording_runner):
++    outer_result = await _invoke_callable(multiply, {'x': 4, 'y': 5})
++    with _use_sync_callable_runner(None):
++      cleared_result = await _invoke_callable(multiply, {'x': 2, 'y': 3})
++    resumed_result = await _invoke_callable(multiply, {'x': 6, 'y': 7})
++
++  assert outer_result == {'ran_via_runner': 20}
++  assert cleared_result == 6
++  assert resumed_result == {'ran_via_runner': 42}
++  assert len(calls) == 2
++  assert _SYNC_CALLABLE_RUNNER.get() is None
++
++
++@pytest.mark.asyncio
++async def test_invoke_callable_async_targets_bypass_sync_runner() -> None:
++  """_invoke_callable awaits async callables without using the sync runner."""
++  runner_called = False
++
++  async def forbidden_runner(target: Any, kwargs: dict[str, Any]) -> Any:
++    nonlocal runner_called
++    runner_called = True
++    return target(**kwargs)
++
++  async def async_add(a: int, b: int) -> int:
++    return a + b
++
++  class AsyncCallable:
++
++    async def __call__(self, base: int, value: int = 0) -> int:
++      return (base + value) * 10
++
++  partial_async_callable = functools.partial(AsyncCallable(), 10)
++
++  with _use_sync_callable_runner(forbidden_runner):
++    assert await _invoke_callable(async_add, {'a': 1, 'b': 2}) == 3
++    assert (
++        await _invoke_callable(
++            partial_async_callable,
++            {'value': 5},
++            unwrapped=AsyncCallable.__call__,
++        )
++        == 150
++    )
++    assert await _invoke_callable(AsyncCallable(), {'base': 3}) == 30
++
++  assert not runner_called
++
++
++@pytest.mark.asyncio
++async def test_invoke_callable_awaits_awaitable_from_sync_wrapper() -> None:
++  """_invoke_callable awaits coroutines returned by sync wrapper functions."""
++
++  async def inner_async(x: int) -> int:
++    return x * 3
++
++  def sync_wrapper(x: int):
++    return inner_async(x)
++
++  assert await _invoke_callable(sync_wrapper, {'x': 4}) == 12
++
++  async def passthrough_runner(target: Any, kwargs: dict[str, Any]) -> Any:
++    return target(**kwargs)
++
++  with _use_sync_callable_runner(passthrough_runner):
++    assert await _invoke_callable(sync_wrapper, {'x': 5}) == 15
+diff --git a/tests/unittests/workflow/test_function_node.py b/tests/unittests/workflow/test_function_node.py
+index a9dc909a..c462f66b 100644
+--- a/tests/unittests/workflow/test_function_node.py
++++ b/tests/unittests/workflow/test_function_node.py
+@@ -45,6 +45,8 @@ from google.adk.workflow._workflow import Workflow
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+ from google.genai import types
+ from pydantic import BaseModel
++from pydantic import ConfigDict
++from pydantic import field_validator
+ import pytest
+ 
+ from .. import testing_utils
+@@ -2402,3 +2404,74 @@ async def test_sync_generator_closes_on_no_runner_path() -> None:
+   assert not closed
+   await agen.aclose()
+   assert closed
++
++
++@pytest.mark.asyncio
++async def test_fallback_node_input_coerced_once() -> None:
++  """Fallback node_input parameter is coerced once during binding."""
++  validations = 0
++
++  class _CountingModel(BaseModel):
++    model_config = ConfigDict(revalidate_instances='always')
++    x: int
++
++    @field_validator('x')
++    @classmethod
++    def _count(cls, v: int) -> int:
++      nonlocal validations
++      validations += 1
++      return v
++
++  def process(node_input: _CountingModel) -> int:
++    return node_input.x
++
++  node = FunctionNode(func=process, parameter_binding='node_input')
++  node.input_schema = _CountingModel
++  ctx = mock.MagicMock(spec=Context)
++
++  events = [event async for event in node.run(ctx=ctx, node_input={'x': 25})]
++
++  assert [e.output for e in events] == [25]
++  # Validated once by BaseNode._validate_input_data and once by
++  # _resolve_parameters (not a second time in the has_param branch).
++  assert validations == 2
++
++
++@pytest.mark.asyncio
++async def test_node_input_binding_coerces_parameters_once() -> None:
++  """Running a node_input FunctionNode coerces parameters only once."""
++  validations = 0
++
++  class _CountingModel(BaseModel):
++    model_config = ConfigDict(revalidate_instances='always')
++    x: int
++
++    @field_validator('x')
++    @classmethod
++    def _count(cls, v: int) -> int:
++      nonlocal validations
++      validations += 1
++      return v
++
++  def compute(item: _CountingModel, count: int = 10) -> str:
++    return f'{item.x}:{count}'
++
++  item = _CountingModel(x=7)
++  validations = 0
++  node = FunctionNode(func=compute, parameter_binding='node_input')
++
++  def produce() -> dict[str, Any]:
++    return {'item': item, 'count': 5}
++
++  agent = Workflow(
++      name='test_node_input_binding_coerces_once',
++      edges=[(START, produce), (produce, node)],
++  )
++
++  events, _, _ = await run_workflow(agent)
++
++  assert [e.output for e in get_output_events(events)] == [
++      {'item': item, 'count': 5},
++      '7:5',
++  ]
++  assert validations == 1
+diff --git a/tests/unittests/workflow/utils/test_workflow_hitl_utils.py b/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
+index a146d546..01f64ab2 100644
+--- a/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
++++ b/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
+@@ -25,9 +25,14 @@ from google.adk.auth.auth_handler import AuthHandler
+ from google.adk.events.event import Event
+ from google.adk.events.event import NodeInfo
+ from google.adk.events.request_input import RequestInput
++from google.adk.tools.tool_confirmation import ToolConfirmation
+ from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+ from google.adk.workflow.utils._rehydration_utils import _ChildScanState
++from google.adk.workflow.utils._workflow_hitl_utils import apply_confirmation_resume
++from google.adk.workflow.utils._workflow_hitl_utils import auth_interrupt_id
++from google.adk.workflow.utils._workflow_hitl_utils import confirmation_interrupt_id
+ from google.adk.workflow.utils._workflow_hitl_utils import create_auth_request_event
++from google.adk.workflow.utils._workflow_hitl_utils import create_confirmation_request_input
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_event
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+ from google.adk.workflow.utils._workflow_hitl_utils import has_auth_credential
+@@ -35,6 +40,71 @@ from google.adk.workflow.utils._workflow_hitl_utils import process_auth_resume
+ from google.genai import types
+ import pytest
+ 
++
++def test_interrupt_id_helpers():
++  """Interrupt ID helpers prefix node_path with their respective namespaces."""
++  assert (
++      confirmation_interrupt_id("wf@1/node@1")
++      == "wf_tool_confirmation:wf@1/node@1"
++  )
++  assert auth_interrupt_id("wf@1/node@1") == "wf_auth:wf@1/node@1"
++
++
++def test_apply_confirmation_resume():
++  """apply_confirmation_resume sets ctx.tool_confirmation when resumed."""
++  ctx = MagicMock()
++  ctx.node_path = "wf@1/node@1"
++  ctx.tool_confirmation = None
++  ctx.resume_inputs = {}
++
++  assert apply_confirmation_resume(ctx) is False
++  assert ctx.tool_confirmation is None
++
++  ctx.resume_inputs = {
++      "wf_tool_confirmation:wf@1/node@1": {
++          "confirmed": True,
++          "payload": {"note": "approved"},
++      }
++  }
++  assert apply_confirmation_resume(ctx) is True
++  assert ctx.tool_confirmation == ToolConfirmation(
++      confirmed=True, payload={"note": "approved"}
++  )
++
++
++def test_create_confirmation_request_input():
++  """create_confirmation_request_input builds a ToolConfirmation RequestInput."""
++  default_req = create_confirmation_request_input(
++      node_path="wf@1/node@1",
++      tool_name="delete_item",
++      args={"item_id": 42},
++  )
++  assert default_req.interrupt_id == "wf_tool_confirmation:wf@1/node@1"
++  assert (
++      default_req.message
++      == "Please approve or reject the tool call delete_item()."
++  )
++  assert default_req.payload == {
++      "tool_name": "delete_item",
++      "args": {"item_id": 42},
++  }
++  assert default_req.response_schema is ToolConfirmation
++
++  custom_req = create_confirmation_request_input(
++      node_path="wf@1/node@1",
++      tool_name="delete_item",
++      args={"item_id": 42},
++      hint="Confirm deletion?",
++      confirmation_payload={"reason": "required"},
++  )
++  assert custom_req.message == "Confirm deletion?"
++  assert custom_req.payload == {
++      "tool_name": "delete_item",
++      "args": {"item_id": 42},
++      "confirmation_payload": {"reason": "required"},
++  }
++
++
+ # --- create_request_input_event ---
+ 
+ 

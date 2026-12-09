@@ -1,0 +1,1475 @@
+diff --git a/src/google/adk/flows/llm_flows/prompt/__init__.py b/src/google/adk/flows/llm_flows/prompt/__init__.py
+index a17b7c02..6d8b460f 100644
+--- a/src/google/adk/flows/llm_flows/prompt/__init__.py
++++ b/src/google/adk/flows/llm_flows/prompt/__init__.py
+@@ -16,4 +16,16 @@
+ 
+ from . import _identity
+ from . import _instructions
++from . import _instructions_utils
+ from . import _schema
++from ._instructions_utils import inject_session_state as inject_session_state
++from ._instructions_utils import InstructionProvider as InstructionProvider
++
++__all__ = [
++    'InstructionProvider',
++    '_identity',
++    '_instructions',
++    '_instructions_utils',
++    '_schema',
++    'inject_session_state',
++]
+diff --git a/src/google/adk/flows/llm_flows/prompt/_instructions.py b/src/google/adk/flows/llm_flows/prompt/_instructions.py
+index 0f766804..1c191e22 100644
+--- a/src/google/adk/flows/llm_flows/prompt/_instructions.py
++++ b/src/google/adk/flows/llm_flows/prompt/_instructions.py
+@@ -22,9 +22,9 @@ from typing import TYPE_CHECKING
+ 
+ from typing_extensions import override
+ 
++from . import _instructions_utils as instructions_utils
+ from ....agents.readonly_context import ReadonlyContext
+ from ....events.event import Event
+-from ....utils import instructions_utils
+ from .._base_llm_processor import BaseLlmRequestProcessor
+ from ..context._fencing import QUOTED_CONTENT_ELIDED
+ from ..core._utils import as_llm_agent
+diff --git a/src/google/adk/flows/llm_flows/prompt/_instructions_utils.py b/src/google/adk/flows/llm_flows/prompt/_instructions_utils.py
+new file mode 100644
+index 00000000..4b194df3
+--- /dev/null
++++ b/src/google/adk/flows/llm_flows/prompt/_instructions_utils.py
+@@ -0,0 +1,275 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Utilities for instruction templates and session state injection."""
++
++from __future__ import annotations
++
++import logging
++import re
++from typing import Awaitable
++from typing import Callable
++from typing import Union
++
++from typing_extensions import TypeAlias
++
++from ....agents.readonly_context import ReadonlyContext
++from ....sessions.state import State
++
++__all__ = [
++    'InstructionProvider',
++    'inject_session_state',
++]
++
++logger = logging.getLogger('google_adk.' + __name__)
++
++# Type alias for agent instruction providers: a callable that receives a
++# ReadonlyContext and returns an instruction string (sync or async).
++InstructionProvider: TypeAlias = Callable[
++    [ReadonlyContext], Union[str, Awaitable[str]]
++]
++
++_TEMPLATE_VAR_PATTERN = re.compile(r'{+[^{}]*}+')
++
++
++async def inject_session_state(
++    template: str,
++    readonly_context: ReadonlyContext,
++    use_jinja2: bool = False,
++) -> str:
++  """Populates values in the instruction template, e.g. state, artifact, etc.
++
++  This method is intended to be used in InstructionProvider based instruction
++  and global_instruction which are called with readonly_context.
++
++  e.g.
++  ```
++  ...
++  from google.adk.flows.llm_flows.prompt import inject_session_state
++
++  async def build_instruction(
++      readonly_context: ReadonlyContext,
++  ) -> str:
++    return await inject_session_state(
++        'You can inject a state variable like {var_name} or an artifact '
++        '{artifact.file_name} into the instruction template.',
++        readonly_context,
++    )
++
++  agent = Agent(
++      model="gemini-2.5-flash",
++      name="agent",
++      instruction=build_instruction,
++  )
++  ```
++
++  For more expressive templates with conditionals and loops, set
++  ``use_jinja2=True``.  Session state variables are available directly by
++  name (``{{ var_name }}``) and artifacts can be loaded with the async
++  ``artifact`` helper (``{{ artifact("file_name") }}``).
++
++  e.g.
++  ```
++  async def build_instruction(
++      readonly_context: ReadonlyContext,
++  ) -> str:
++    return await inject_session_state(
++        '{% if user_name %}Hello {{ user_name }}!{% endif %}',
++        readonly_context,
++        use_jinja2=True,
++    )
++  ```
++
++  Args:
++    template: The instruction template.
++    readonly_context: The read-only context.
++    use_jinja2: If True, render the template with Jinja2 instead of the
++      default regex-based engine.  Defaults to False for backward
++      compatibility.  Jinja2 is an optional dependency and must be installed
++      separately to use this.
++
++  Returns:
++    The instruction template with values populated.
++  """
++  if use_jinja2:
++    return await _render_with_jinja2(template, readonly_context)
++  return await _render_with_regex(template, readonly_context)
++
++
++async def _render_with_regex(
++    template: str,
++    readonly_context: ReadonlyContext,
++) -> str:
++  """Renders *template* using the legacy regex-based substitution engine."""
++
++  # The substitution pattern requires a '{', so a template without one can
++  # never match. Return it as-is to avoid the regex scan on every LLM call,
++  # which is the common case for static instructions.
++  if '{' not in template:
++    return template
++
++  invocation_context = readonly_context._invocation_context
++
++  async def _async_sub(
++      pattern: re.Pattern[str],
++      repl_async_fn: Callable[[re.Match[str]], Awaitable[str]],
++      string: str,
++  ) -> str:
++    result = []
++    last_end = 0
++    for match in re.finditer(pattern, string):
++      result.append(string[last_end : match.start()])
++      replacement = await repl_async_fn(match)
++      result.append(replacement)
++      last_end = match.end()
++    result.append(string[last_end:])
++    return ''.join(result)
++
++  async def _replace_match(match: re.Match[str]) -> str:
++    var_name = match.group().lstrip('{').rstrip('}').strip()
++    optional = False
++    if var_name.endswith('?'):
++      optional = True
++      var_name = var_name.removesuffix('?')
++    if var_name.startswith('artifact.'):
++      var_name = var_name.removeprefix('artifact.')
++      if invocation_context.artifact_service is None:
++        raise ValueError('Artifact service is not initialized.')
++      artifact = await invocation_context.artifact_service.load_artifact(
++          app_name=invocation_context.session.app_name,
++          user_id=invocation_context.session.user_id,
++          session_id=invocation_context.session.id,
++          filename=var_name,
++      )
++      if artifact is None:
++        if optional:
++          logger.debug(
++              'Artifact %s not found, replacing with empty string', var_name
++          )
++          return ''
++        else:
++          raise KeyError(
++              f"Artifact '{var_name}' not found in agent"
++              f" '{readonly_context.agent_name}'."
++          )
++      return str(artifact)
++    else:
++      if not _is_valid_state_name(var_name):
++        return str(match.group())
++      if var_name in invocation_context.session.state:
++        value = invocation_context.session.state[var_name]
++        if value is None:
++          return ''
++        return str(value)
++      else:
++        if optional:
++          logger.debug(
++              'Context variable %s not found, replacing with empty string',
++              var_name,
++          )
++          return ''
++        else:
++          raise KeyError(
++              f'Context variable not found: `{var_name}` in agent'
++              f" '{readonly_context.agent_name}'."
++          )
++
++  return await _async_sub(_TEMPLATE_VAR_PATTERN, _replace_match, template)
++
++
++async def _render_with_jinja2(
++    template: str,
++    readonly_context: ReadonlyContext,
++) -> str:
++  """Renders *template* using a Jinja2 environment.
++
++  Session state variables are exposed as top-level template variables.
++  Artifacts can be loaded with the ``artifact(filename)`` async callable
++  available inside the template.
++
++  Jinja2 is not a required dependency, so it is imported here rather than at
++  module scope, where it would be pulled in by every import of this package.
++
++  Args:
++    template: A Jinja2 template string.
++    readonly_context: The read-only context.
++
++  Returns:
++    The rendered string.
++
++  Raises:
++    ImportError: If the optional jinja2 package is not installed.
++  """
++  try:
++    import jinja2
++  except ImportError as e:
++    raise ImportError(
++        'Rendering an instruction with Jinja2 requires the optional jinja2'
++        ' package. Install it with: pip install jinja2'
++    ) from e
++
++  invocation_context = readonly_context._invocation_context
++
++  async def _load_artifact(filename: str) -> str:
++    if invocation_context.artifact_service is None:
++      raise ValueError('Artifact service is not initialized.')
++    artifact = await invocation_context.artifact_service.load_artifact(
++        app_name=invocation_context.session.app_name,
++        user_id=invocation_context.session.user_id,
++        session_id=invocation_context.session.id,
++        filename=filename,
++    )
++    if artifact is None:
++      raise KeyError(
++          f"Artifact '{filename}' not found in agent"
++          f" '{readonly_context.agent_name}'."
++      )
++    return str(artifact)
++
++  env = jinja2.Environment(
++      enable_async=True,
++      undefined=jinja2.StrictUndefined,
++      autoescape=False,
++  )
++  jinja_template = env.from_string(template)
++
++  context_vars = dict(invocation_context.session.state)
++  context_vars['artifact'] = _load_artifact
++
++  return await jinja_template.render_async(**context_vars)
++
++
++def _is_valid_state_name(var_name: str) -> bool:
++  """Checks if the variable name is a valid state name.
++
++  Valid state is either:
++    - Valid identifier
++    - <Valid prefix>:<Valid identifier>
++  All the others will just return as it is.
++
++  Args:
++    var_name: The variable name to check.
++
++  Returns:
++    True if the variable name is a valid state name, False otherwise.
++  """
++  parts = var_name.split(':')
++  if len(parts) == 1:
++    return var_name.isidentifier()
++
++  if len(parts) == 2:
++    prefixes = [State.APP_PREFIX, State.USER_PREFIX, State.TEMP_PREFIX]
++    if (parts[0] + ':') in prefixes:
++      return parts[1].isidentifier()
++  return False
+diff --git a/src/google/adk/utils/instructions_utils.py b/src/google/adk/utils/instructions_utils.py
+index f15509c6..f5cad412 100644
+--- a/src/google/adk/utils/instructions_utils.py
++++ b/src/google/adk/utils/instructions_utils.py
+@@ -12,258 +12,24 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-from __future__ import annotations
++"""Backward-compatibility shim for instruction templates and state injection.
+ 
+-import logging
+-import re
+-from typing import Awaitable
+-from typing import Callable
+-from typing import Union
++Core implementation has moved to
++google.adk.flows.llm_flows.prompt._instructions_utils.
++"""
+ 
+-from typing_extensions import TypeAlias
++from __future__ import annotations
+ 
+-from ..agents.readonly_context import ReadonlyContext
+-from ..sessions.state import State
++from ..agents.readonly_context import ReadonlyContext as ReadonlyContext
++from ..flows.llm_flows.prompt._instructions_utils import _is_valid_state_name as _is_valid_state_name
++from ..flows.llm_flows.prompt._instructions_utils import _render_with_jinja2 as _render_with_jinja2
++from ..flows.llm_flows.prompt._instructions_utils import _render_with_regex as _render_with_regex
++from ..flows.llm_flows.prompt._instructions_utils import _TEMPLATE_VAR_PATTERN as _TEMPLATE_VAR_PATTERN
++from ..flows.llm_flows.prompt._instructions_utils import inject_session_state as inject_session_state
++from ..flows.llm_flows.prompt._instructions_utils import InstructionProvider as InstructionProvider
+ 
+ __all__ = [
+     'InstructionProvider',
++    'ReadonlyContext',
+     'inject_session_state',
+ ]
+-
+-logger = logging.getLogger('google_adk.' + __name__)
+-
+-# Type alias for agent instruction providers: a callable that receives a
+-# ReadonlyContext and returns an instruction string (sync or async).
+-InstructionProvider: TypeAlias = Callable[
+-    [ReadonlyContext], Union[str, Awaitable[str]]
+-]
+-
+-_TEMPLATE_VAR_PATTERN = re.compile(r'{+[^{}]*}+')
+-
+-
+-async def inject_session_state(
+-    template: str,
+-    readonly_context: ReadonlyContext,
+-    use_jinja2: bool = False,
+-) -> str:
+-  """Populates values in the instruction template, e.g. state, artifact, etc.
+-
+-  This method is intended to be used in InstructionProvider based instruction
+-  and global_instruction which are called with readonly_context.
+-
+-  e.g.
+-  ```
+-  ...
+-  from google.adk.utils.instructions_utils import inject_session_state
+-
+-  async def build_instruction(
+-      readonly_context: ReadonlyContext,
+-  ) -> str:
+-    return await inject_session_state(
+-        'You can inject a state variable like {var_name} or an artifact '
+-        '{artifact.file_name} into the instruction template.',
+-        readonly_context,
+-    )
+-
+-  agent = Agent(
+-      model="gemini-2.5-flash",
+-      name="agent",
+-      instruction=build_instruction,
+-  )
+-  ```
+-
+-  For more expressive templates with conditionals and loops, set
+-  ``use_jinja2=True``.  Session state variables are available directly by
+-  name (``{{ var_name }}``) and artifacts can be loaded with the async
+-  ``artifact`` helper (``{{ artifact("file_name") }}``).
+-
+-  e.g.
+-  ```
+-  async def build_instruction(
+-      readonly_context: ReadonlyContext,
+-  ) -> str:
+-    return await inject_session_state(
+-        '{% if user_name %}Hello {{ user_name }}!{% endif %}',
+-        readonly_context,
+-        use_jinja2=True,
+-    )
+-  ```
+-
+-  Args:
+-    template: The instruction template.
+-    readonly_context: The read-only context.
+-    use_jinja2: If True, render the template with Jinja2 instead of the
+-      default regex-based engine.  Defaults to False for backward
+-      compatibility.  Jinja2 is an optional dependency and must be installed
+-      separately to use this.
+-
+-  Returns:
+-    The instruction template with values populated.
+-  """
+-  if use_jinja2:
+-    return await _render_with_jinja2(template, readonly_context)
+-  return await _render_with_regex(template, readonly_context)
+-
+-
+-async def _render_with_regex(
+-    template: str,
+-    readonly_context: ReadonlyContext,
+-) -> str:
+-  """Renders *template* using the legacy regex-based substitution engine."""
+-
+-  # The substitution pattern requires a '{', so a template without one can
+-  # never match. Return it as-is to avoid the regex scan on every LLM call,
+-  # which is the common case for static instructions.
+-  if '{' not in template:
+-    return template
+-
+-  invocation_context = readonly_context._invocation_context
+-
+-  async def _async_sub(pattern, repl_async_fn, string) -> str:
+-    result = []
+-    last_end = 0
+-    for match in re.finditer(pattern, string):
+-      result.append(string[last_end : match.start()])
+-      replacement = await repl_async_fn(match)
+-      result.append(replacement)
+-      last_end = match.end()
+-    result.append(string[last_end:])
+-    return ''.join(result)
+-
+-  async def _replace_match(match) -> str:
+-    var_name = match.group().lstrip('{').rstrip('}').strip()
+-    optional = False
+-    if var_name.endswith('?'):
+-      optional = True
+-      var_name = var_name.removesuffix('?')
+-    if var_name.startswith('artifact.'):
+-      var_name = var_name.removeprefix('artifact.')
+-      if invocation_context.artifact_service is None:
+-        raise ValueError('Artifact service is not initialized.')
+-      artifact = await invocation_context.artifact_service.load_artifact(
+-          app_name=invocation_context.session.app_name,
+-          user_id=invocation_context.session.user_id,
+-          session_id=invocation_context.session.id,
+-          filename=var_name,
+-      )
+-      if artifact is None:
+-        if optional:
+-          logger.debug(
+-              'Artifact %s not found, replacing with empty string', var_name
+-          )
+-          return ''
+-        else:
+-          raise KeyError(
+-              f"Artifact '{var_name}' not found in agent"
+-              f" '{readonly_context.agent_name}'."
+-          )
+-      return str(artifact)
+-    else:
+-      if not _is_valid_state_name(var_name):
+-        return match.group()
+-      if var_name in invocation_context.session.state:
+-        value = invocation_context.session.state[var_name]
+-        if value is None:
+-          return ''
+-        return str(value)
+-      else:
+-        if optional:
+-          logger.debug(
+-              'Context variable %s not found, replacing with empty string',
+-              var_name,
+-          )
+-          return ''
+-        else:
+-          raise KeyError(
+-              f'Context variable not found: `{var_name}` in agent'
+-              f" '{readonly_context.agent_name}'."
+-          )
+-
+-  return await _async_sub(_TEMPLATE_VAR_PATTERN, _replace_match, template)
+-
+-
+-async def _render_with_jinja2(
+-    template: str,
+-    readonly_context: ReadonlyContext,
+-) -> str:
+-  """Renders *template* using a Jinja2 environment.
+-
+-  Session state variables are exposed as top-level template variables.
+-  Artifacts can be loaded with the ``artifact(filename)`` async callable
+-  available inside the template.
+-
+-  Jinja2 is not a required dependency, so it is imported here rather than at
+-  module scope, where it would be pulled in by every import of this package.
+-
+-  Args:
+-    template: A Jinja2 template string.
+-    readonly_context: The read-only context.
+-
+-  Returns:
+-    The rendered string.
+-
+-  Raises:
+-    ImportError: If the optional jinja2 package is not installed.
+-  """
+-  try:
+-    import jinja2
+-  except ImportError as e:
+-    raise ImportError(
+-        'Rendering an instruction with Jinja2 requires the optional jinja2'
+-        ' package. Install it with: pip install jinja2'
+-    ) from e
+-
+-  invocation_context = readonly_context._invocation_context
+-
+-  async def _load_artifact(filename: str) -> str:
+-    if invocation_context.artifact_service is None:
+-      raise ValueError('Artifact service is not initialized.')
+-    artifact = await invocation_context.artifact_service.load_artifact(
+-        app_name=invocation_context.session.app_name,
+-        user_id=invocation_context.session.user_id,
+-        session_id=invocation_context.session.id,
+-        filename=filename,
+-    )
+-    if artifact is None:
+-      raise KeyError(
+-          f"Artifact '{filename}' not found in agent"
+-          f" '{readonly_context.agent_name}'."
+-      )
+-    return str(artifact)
+-
+-  env = jinja2.Environment(
+-      enable_async=True,
+-      undefined=jinja2.StrictUndefined,
+-      autoescape=False,
+-  )
+-  jinja_template = env.from_string(template)
+-
+-  context_vars = dict(invocation_context.session.state)
+-  context_vars['artifact'] = _load_artifact
+-
+-  return await jinja_template.render_async(**context_vars)
+-
+-
+-def _is_valid_state_name(var_name):
+-  """Checks if the variable name is a valid state name.
+-
+-  Valid state is either:
+-    - Valid identifier
+-    - <Valid prefix>:<Valid identifier>
+-  All the others will just return as it is.
+-
+-  Args:
+-    var_name: The variable name to check.
+-
+-  Returns:
+-    True if the variable name is a valid state name, False otherwise.
+-  """
+-  parts = var_name.split(':')
+-  if len(parts) == 1:
+-    return var_name.isidentifier()
+-
+-  if len(parts) == 2:
+-    prefixes = [State.APP_PREFIX, State.USER_PREFIX, State.TEMP_PREFIX]
+-    if (parts[0] + ':') in prefixes:
+-      return parts[1].isidentifier()
+-  return False
+diff --git a/tests/unittests/flows/llm_flows/prompt/test_instructions_utils.py b/tests/unittests/flows/llm_flows/prompt/test_instructions_utils.py
+new file mode 100644
+index 00000000..942e492e
+--- /dev/null
++++ b/tests/unittests/flows/llm_flows/prompt/test_instructions_utils.py
+@@ -0,0 +1,449 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import importlib.util
++import sys
++from unittest import mock
++
++from google.adk.agents.llm_agent import Agent
++from google.adk.agents.llm_agent import InstructionProvider as LlmAgentInstructionProvider
++from google.adk.agents.readonly_context import ReadonlyContext
++from google.adk.flows.llm_flows.prompt import _instructions_utils as instructions_utils
++from google.adk.flows.llm_flows.prompt._instructions_utils import _is_valid_state_name
++from google.adk.flows.llm_flows.prompt._instructions_utils import InstructionProvider
++from google.adk.sessions.session import Session
++import pytest
++
++from .... import testing_utils
++
++
++class MockArtifactService:
++
++  def __init__(self, artifacts: dict):
++    self.artifacts = artifacts
++
++  async def load_artifact(self, app_name, user_id, session_id, filename):
++    if filename in self.artifacts:
++      return self.artifacts[filename]
++    else:
++      return None
++
++
++async def _create_test_readonly_context(
++    state: dict = None,
++    artifact_service: MockArtifactService = None,
++    app_name: str = "test_app",
++    user_id: str = "test_user",
++    session_id: str = "test_session_id",
++) -> ReadonlyContext:
++  agent = Agent(
++      model="gemini-2.5-flash",
++      name="agent",
++      instruction="test",
++  )
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent
++  )
++  invocation_context.session = Session(
++      state=state if state else {},
++      app_name=app_name,
++      user_id=user_id,
++      id=session_id,
++  )
++
++  invocation_context.artifact_service = artifact_service
++  return ReadonlyContext(invocation_context)
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state():
++  instruction_template = "Hello {user_name}, you are in {app_state} state."
++  invocation_context = await _create_test_readonly_context(
++      state={"user_name": "Foo", "app_state": "active"}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Hello Foo, you are in active state."
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_without_placeholders_returns_template():
++  instruction_template = "A static instruction with no placeholders."
++  invocation_context = await _create_test_readonly_context(
++      state={"user_name": "Foo"}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == instruction_template
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_artifact():
++  instruction_template = "The artifact content is: {artifact.my_file}"
++  mock_artifact_service = MockArtifactService(
++      {"my_file": "This is my artifact content."}
++  )
++  invocation_context = await _create_test_readonly_context(
++      artifact_service=mock_artifact_service
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert (
++      populated_instruction
++      == "The artifact content is: This is my artifact content."
++  )
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_optional_state():
++  instruction_template = "Optional value: {optional_value?}"
++  invocation_context = await _create_test_readonly_context()
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Optional value: "
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_missing_state_raises_key_error():
++  instruction_template = "Hello {missing_key}!"
++  invocation_context = await _create_test_readonly_context(
++      state={"user_name": "Foo"}
++  )
++
++  with pytest.raises(
++      KeyError,
++      match=r"Context variable not found: `missing_key` in agent 'agent'\.",
++  ):
++    await instructions_utils.inject_session_state(
++        instruction_template, invocation_context
++    )
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_missing_artifact_raises_key_error():
++  instruction_template = "The artifact content is: {artifact.missing_file}"
++  mock_artifact_service = MockArtifactService(
++      {"my_file": "This is my artifact content."}
++  )
++  invocation_context = await _create_test_readonly_context(
++      artifact_service=mock_artifact_service
++  )
++
++  with pytest.raises(
++      KeyError, match=r"Artifact 'missing_file' not found in agent 'agent'\."
++  ):
++    await instructions_utils.inject_session_state(
++        instruction_template, invocation_context
++    )
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_invalid_state_name_returns_original():
++  instruction_template = "Hello {invalid-key}!"
++  invocation_context = await _create_test_readonly_context(
++      state={"user_name": "Foo"}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Hello {invalid-key}!"
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_invalid_prefix_state_name_returns_original():
++  instruction_template = "Hello {invalid:key}!"
++  invocation_context = await _create_test_readonly_context(
++      state={"user_name": "Foo"}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Hello {invalid:key}!"
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_valid_prefix_state():
++  instruction_template = "Hello {app:user_name}!"
++  invocation_context = await _create_test_readonly_context(
++      state={"app:user_name": "Foo"}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Hello Foo!"
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_multiple_variables_and_artifacts():
++  instruction_template = """
++    Hello {user_name},
++    You are {user_age} years old.
++    Your favorite color is {favorite_color?}.
++    The artifact says: {artifact.my_file}
++    And another optional artifact: {artifact.other_file}
++    """
++  mock_artifact_service = MockArtifactService({
++      "my_file": "This is my artifact content.",
++      "other_file": "This is another artifact content.",
++  })
++  invocation_context = await _create_test_readonly_context(
++      state={"user_name": "Foo", "user_age": 30, "favorite_color": "blue"},
++      artifact_service=mock_artifact_service,
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  expected_instruction = """
++    Hello Foo,
++    You are 30 years old.
++    Your favorite color is blue.
++    The artifact says: This is my artifact content.
++    And another optional artifact: This is another artifact content.
++    """
++  assert populated_instruction == expected_instruction
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_empty_artifact_name_raises_key_error():
++  instruction_template = "The artifact content is: {artifact.}"
++  mock_artifact_service = MockArtifactService(
++      {"my_file": "This is my artifact content."}
++  )
++  invocation_context = await _create_test_readonly_context(
++      artifact_service=mock_artifact_service
++  )
++
++  with pytest.raises(
++      KeyError, match=r"Artifact '' not found in agent 'agent'\."
++  ):
++    await instructions_utils.inject_session_state(
++        instruction_template, invocation_context
++    )
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_artifact_service_not_initialized_raises_value_error():
++  instruction_template = "The artifact content is: {artifact.my_file}"
++  invocation_context = await _create_test_readonly_context()
++  with pytest.raises(ValueError, match="Artifact service is not initialized."):
++    await instructions_utils.inject_session_state(
++        instruction_template, invocation_context
++    )
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_optional_missing_artifact_returns_empty():
++  instruction_template = "Optional artifact: {artifact.missing_file?}"
++  mock_artifact_service = MockArtifactService(
++      {"my_file": "This is my artifact content."}
++  )
++  invocation_context = await _create_test_readonly_context(
++      artifact_service=mock_artifact_service
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Optional artifact: "
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_none_state_value_returns_empty():
++  instruction_template = "Value: {test_key}"
++  invocation_context = await _create_test_readonly_context(
++      state={"test_key": None}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Value: "
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_with_optional_missing_state_returns_empty():
++  instruction_template = "Optional value: {missing_key?}"
++  invocation_context = await _create_test_readonly_context()
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context
++  )
++  assert populated_instruction == "Optional value: "
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_basic_variable():
++  instruction_template = (
++      "Hello {{ user_name }}, you are in {{ app_state }} state."
++  )
++  invocation_context = await _create_test_readonly_context(
++      state={"user_name": "Foo", "app_state": "active"}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context, use_jinja2=True
++  )
++  assert populated_instruction == "Hello Foo, you are in active state."
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_conditional():
++  instruction_template = "{% if show_hint %}Hint: read the docs.{% endif %}"
++  invocation_context = await _create_test_readonly_context(
++      state={"show_hint": True}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context, use_jinja2=True
++  )
++  assert populated_instruction == "Hint: read the docs."
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_for_loop():
++  instruction_template = "{% for item in items %}{{ item }} {% endfor %}"
++  invocation_context = await _create_test_readonly_context(
++      state={"items": ["a", "b", "c"]}
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context, use_jinja2=True
++  )
++  assert populated_instruction == "a b c "
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_artifact():
++  instruction_template = "Content: {{ artifact('my_file') }}"
++  mock_artifact_service = MockArtifactService({"my_file": "artifact data"})
++  invocation_context = await _create_test_readonly_context(
++      artifact_service=mock_artifact_service
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context, use_jinja2=True
++  )
++  assert populated_instruction == "Content: artifact data"
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_missing_artifact_raises_key_error():
++  instruction_template = "Content: {{ artifact('missing_file') }}"
++  mock_artifact_service = MockArtifactService({})
++  invocation_context = await _create_test_readonly_context(
++      artifact_service=mock_artifact_service
++  )
++
++  with pytest.raises(
++      KeyError, match=r"Artifact 'missing_file' not found in agent 'agent'\."
++  ):
++    await instructions_utils.inject_session_state(
++        instruction_template, invocation_context, use_jinja2=True
++    )
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_undefined_variable_raises():
++  instruction_template = "Hello {{ missing_var }}!"
++  invocation_context = await _create_test_readonly_context()
++
++  with pytest.raises(Exception):
++    await instructions_utils.inject_session_state(
++        instruction_template, invocation_context, use_jinja2=True
++    )
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_artifact_with_filter():
++  instruction_template = "Content: {{ artifact('my_file') | upper }}"
++  mock_artifact_service = MockArtifactService({"my_file": "artifact data"})
++  invocation_context = await _create_test_readonly_context(
++      artifact_service=mock_artifact_service
++  )
++
++  populated_instruction = await instructions_utils.inject_session_state(
++      instruction_template, invocation_context, use_jinja2=True
++  )
++  assert populated_instruction == "Content: ARTIFACT DATA"
++
++
++def test_module_imports_without_jinja2_installed():
++  # Jinja2 ships only in the eval and test extras, but this module is on the
++  # import path of google.adk.agents, so a module-scope import of it would
++  # break every install that does not pull in those extras.
++  spec = importlib.util.find_spec(
++      "google.adk.flows.llm_flows.prompt._instructions_utils"
++  )
++  module = importlib.util.module_from_spec(spec)
++
++  with mock.patch.dict(sys.modules, {"jinja2": None}):
++    spec.loader.exec_module(module)
++
++
++@pytest.mark.asyncio
++async def test_inject_session_state_jinja2_without_jinja2_installed():
++  invocation_context = await _create_test_readonly_context()
++
++  with mock.patch.dict(sys.modules, {"jinja2": None}):
++    with pytest.raises(ImportError, match="pip install jinja2"):
++      await instructions_utils.inject_session_state(
++          "Hello {{ name }}", invocation_context, use_jinja2=True
++      )
++
++
++def test_module_exposes_instruction_provider_alias():
++  assert instructions_utils.InstructionProvider is InstructionProvider
++
++
++def test_llm_agent_reexports_same_instruction_provider():
++  # Existing importers rely on `from ...llm_agent import InstructionProvider`;
++  # it must remain the exact same object after moving the alias here.
++  assert LlmAgentInstructionProvider is InstructionProvider
++
++
++def test_is_valid_state_name():
++  assert _is_valid_state_name("valid_name") is True
++  assert _is_valid_state_name("app:valid_name") is True
++  assert _is_valid_state_name("user:valid_name") is True
++  assert _is_valid_state_name("temp:valid_name") is True
++  assert _is_valid_state_name("invalid:prefix:name") is False
++  assert _is_valid_state_name("invalid-identifier!") is False
++
++
++def test_prompt_package_reexports():
++  from google.adk.flows.llm_flows import prompt
++
++  assert prompt.inject_session_state is instructions_utils.inject_session_state
++  assert prompt.InstructionProvider is instructions_utils.InstructionProvider
++
++
++def test_utils_shim_reexports():
++  from google.adk.utils import instructions_utils as shim
++
++  assert shim.inject_session_state is instructions_utils.inject_session_state
++  assert shim.InstructionProvider is instructions_utils.InstructionProvider
++  assert shim.ReadonlyContext is ReadonlyContext
++  assert shim._is_valid_state_name is _is_valid_state_name
+diff --git a/tests/unittests/utils/test_instructions_utils.py b/tests/unittests/utils/test_instructions_utils.py
+deleted file mode 100644
+index 6ff8f1dc..00000000
+--- a/tests/unittests/utils/test_instructions_utils.py
++++ /dev/null
+@@ -1,421 +0,0 @@
+-# Copyright 2026 Google LLC
+-#
+-# Licensed under the Apache License, Version 2.0 (the "License");
+-# you may not use this file except in compliance with the License.
+-# You may obtain a copy of the License at
+-#
+-#     http://www.apache.org/licenses/LICENSE-2.0
+-#
+-# Unless required by applicable law or agreed to in writing, software
+-# distributed under the License is distributed on an "AS IS" BASIS,
+-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-# See the License for the specific language governing permissions and
+-# limitations under the License.
+-
+-import importlib.util
+-import sys
+-from unittest import mock
+-
+-from google.adk.agents.llm_agent import Agent
+-from google.adk.agents.llm_agent import InstructionProvider as LlmAgentInstructionProvider
+-from google.adk.agents.readonly_context import ReadonlyContext
+-from google.adk.sessions.session import Session
+-from google.adk.utils import instructions_utils
+-from google.adk.utils.instructions_utils import InstructionProvider
+-import pytest
+-
+-from .. import testing_utils
+-
+-
+-class MockArtifactService:
+-
+-  def __init__(self, artifacts: dict):
+-    self.artifacts = artifacts
+-
+-  async def load_artifact(self, app_name, user_id, session_id, filename):
+-    if filename in self.artifacts:
+-      return self.artifacts[filename]
+-    else:
+-      return None
+-
+-
+-async def _create_test_readonly_context(
+-    state: dict = None,
+-    artifact_service: MockArtifactService = None,
+-    app_name: str = "test_app",
+-    user_id: str = "test_user",
+-    session_id: str = "test_session_id",
+-) -> ReadonlyContext:
+-  agent = Agent(
+-      model="gemini-2.5-flash",
+-      name="agent",
+-      instruction="test",
+-  )
+-  invocation_context = await testing_utils.create_invocation_context(
+-      agent=agent
+-  )
+-  invocation_context.session = Session(
+-      state=state if state else {},
+-      app_name=app_name,
+-      user_id=user_id,
+-      id=session_id,
+-  )
+-
+-  invocation_context.artifact_service = artifact_service
+-  return ReadonlyContext(invocation_context)
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state():
+-  instruction_template = "Hello {user_name}, you are in {app_state} state."
+-  invocation_context = await _create_test_readonly_context(
+-      state={"user_name": "Foo", "app_state": "active"}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Hello Foo, you are in active state."
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_without_placeholders_returns_template():
+-  instruction_template = "A static instruction with no placeholders."
+-  invocation_context = await _create_test_readonly_context(
+-      state={"user_name": "Foo"}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == instruction_template
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_artifact():
+-  instruction_template = "The artifact content is: {artifact.my_file}"
+-  mock_artifact_service = MockArtifactService(
+-      {"my_file": "This is my artifact content."}
+-  )
+-  invocation_context = await _create_test_readonly_context(
+-      artifact_service=mock_artifact_service
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert (
+-      populated_instruction
+-      == "The artifact content is: This is my artifact content."
+-  )
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_optional_state():
+-  instruction_template = "Optional value: {optional_value?}"
+-  invocation_context = await _create_test_readonly_context()
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Optional value: "
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_missing_state_raises_key_error():
+-  instruction_template = "Hello {missing_key}!"
+-  invocation_context = await _create_test_readonly_context(
+-      state={"user_name": "Foo"}
+-  )
+-
+-  with pytest.raises(
+-      KeyError,
+-      match=r"Context variable not found: `missing_key` in agent 'agent'\.",
+-  ):
+-    await instructions_utils.inject_session_state(
+-        instruction_template, invocation_context
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_missing_artifact_raises_key_error():
+-  instruction_template = "The artifact content is: {artifact.missing_file}"
+-  mock_artifact_service = MockArtifactService(
+-      {"my_file": "This is my artifact content."}
+-  )
+-  invocation_context = await _create_test_readonly_context(
+-      artifact_service=mock_artifact_service
+-  )
+-
+-  with pytest.raises(
+-      KeyError, match=r"Artifact 'missing_file' not found in agent 'agent'\."
+-  ):
+-    await instructions_utils.inject_session_state(
+-        instruction_template, invocation_context
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_invalid_state_name_returns_original():
+-  instruction_template = "Hello {invalid-key}!"
+-  invocation_context = await _create_test_readonly_context(
+-      state={"user_name": "Foo"}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Hello {invalid-key}!"
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_invalid_prefix_state_name_returns_original():
+-  instruction_template = "Hello {invalid:key}!"
+-  invocation_context = await _create_test_readonly_context(
+-      state={"user_name": "Foo"}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Hello {invalid:key}!"
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_valid_prefix_state():
+-  instruction_template = "Hello {app:user_name}!"
+-  invocation_context = await _create_test_readonly_context(
+-      state={"app:user_name": "Foo"}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Hello Foo!"
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_multiple_variables_and_artifacts():
+-  instruction_template = """
+-    Hello {user_name},
+-    You are {user_age} years old.
+-    Your favorite color is {favorite_color?}.
+-    The artifact says: {artifact.my_file}
+-    And another optional artifact: {artifact.other_file}
+-    """
+-  mock_artifact_service = MockArtifactService({
+-      "my_file": "This is my artifact content.",
+-      "other_file": "This is another artifact content.",
+-  })
+-  invocation_context = await _create_test_readonly_context(
+-      state={"user_name": "Foo", "user_age": 30, "favorite_color": "blue"},
+-      artifact_service=mock_artifact_service,
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  expected_instruction = """
+-    Hello Foo,
+-    You are 30 years old.
+-    Your favorite color is blue.
+-    The artifact says: This is my artifact content.
+-    And another optional artifact: This is another artifact content.
+-    """
+-  assert populated_instruction == expected_instruction
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_empty_artifact_name_raises_key_error():
+-  instruction_template = "The artifact content is: {artifact.}"
+-  mock_artifact_service = MockArtifactService(
+-      {"my_file": "This is my artifact content."}
+-  )
+-  invocation_context = await _create_test_readonly_context(
+-      artifact_service=mock_artifact_service
+-  )
+-
+-  with pytest.raises(
+-      KeyError, match=r"Artifact '' not found in agent 'agent'\."
+-  ):
+-    await instructions_utils.inject_session_state(
+-        instruction_template, invocation_context
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_artifact_service_not_initialized_raises_value_error():
+-  instruction_template = "The artifact content is: {artifact.my_file}"
+-  invocation_context = await _create_test_readonly_context()
+-  with pytest.raises(ValueError, match="Artifact service is not initialized."):
+-    await instructions_utils.inject_session_state(
+-        instruction_template, invocation_context
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_optional_missing_artifact_returns_empty():
+-  instruction_template = "Optional artifact: {artifact.missing_file?}"
+-  mock_artifact_service = MockArtifactService(
+-      {"my_file": "This is my artifact content."}
+-  )
+-  invocation_context = await _create_test_readonly_context(
+-      artifact_service=mock_artifact_service
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Optional artifact: "
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_none_state_value_returns_empty():
+-  instruction_template = "Value: {test_key}"
+-  invocation_context = await _create_test_readonly_context(
+-      state={"test_key": None}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Value: "
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_with_optional_missing_state_returns_empty():
+-  instruction_template = "Optional value: {missing_key?}"
+-  invocation_context = await _create_test_readonly_context()
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context
+-  )
+-  assert populated_instruction == "Optional value: "
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_basic_variable():
+-  instruction_template = (
+-      "Hello {{ user_name }}, you are in {{ app_state }} state."
+-  )
+-  invocation_context = await _create_test_readonly_context(
+-      state={"user_name": "Foo", "app_state": "active"}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context, use_jinja2=True
+-  )
+-  assert populated_instruction == "Hello Foo, you are in active state."
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_conditional():
+-  instruction_template = "{% if show_hint %}Hint: read the docs.{% endif %}"
+-  invocation_context = await _create_test_readonly_context(
+-      state={"show_hint": True}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context, use_jinja2=True
+-  )
+-  assert populated_instruction == "Hint: read the docs."
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_for_loop():
+-  instruction_template = "{% for item in items %}{{ item }} {% endfor %}"
+-  invocation_context = await _create_test_readonly_context(
+-      state={"items": ["a", "b", "c"]}
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context, use_jinja2=True
+-  )
+-  assert populated_instruction == "a b c "
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_artifact():
+-  instruction_template = "Content: {{ artifact('my_file') }}"
+-  mock_artifact_service = MockArtifactService({"my_file": "artifact data"})
+-  invocation_context = await _create_test_readonly_context(
+-      artifact_service=mock_artifact_service
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context, use_jinja2=True
+-  )
+-  assert populated_instruction == "Content: artifact data"
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_missing_artifact_raises_key_error():
+-  instruction_template = "Content: {{ artifact('missing_file') }}"
+-  mock_artifact_service = MockArtifactService({})
+-  invocation_context = await _create_test_readonly_context(
+-      artifact_service=mock_artifact_service
+-  )
+-
+-  with pytest.raises(
+-      KeyError, match=r"Artifact 'missing_file' not found in agent 'agent'\."
+-  ):
+-    await instructions_utils.inject_session_state(
+-        instruction_template, invocation_context, use_jinja2=True
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_undefined_variable_raises():
+-  instruction_template = "Hello {{ missing_var }}!"
+-  invocation_context = await _create_test_readonly_context()
+-
+-  with pytest.raises(Exception):
+-    await instructions_utils.inject_session_state(
+-        instruction_template, invocation_context, use_jinja2=True
+-    )
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_artifact_with_filter():
+-  instruction_template = "Content: {{ artifact('my_file') | upper }}"
+-  mock_artifact_service = MockArtifactService({"my_file": "artifact data"})
+-  invocation_context = await _create_test_readonly_context(
+-      artifact_service=mock_artifact_service
+-  )
+-
+-  populated_instruction = await instructions_utils.inject_session_state(
+-      instruction_template, invocation_context, use_jinja2=True
+-  )
+-  assert populated_instruction == "Content: ARTIFACT DATA"
+-
+-
+-def test_module_imports_without_jinja2_installed():
+-  # Jinja2 ships only in the eval and test extras, but this module is on the
+-  # import path of google.adk.agents, so a module-scope import of it would
+-  # break every install that does not pull in those extras.
+-  spec = importlib.util.find_spec("google.adk.utils.instructions_utils")
+-  module = importlib.util.module_from_spec(spec)
+-
+-  with mock.patch.dict(sys.modules, {"jinja2": None}):
+-    spec.loader.exec_module(module)
+-
+-
+-@pytest.mark.asyncio
+-async def test_inject_session_state_jinja2_without_jinja2_installed():
+-  invocation_context = await _create_test_readonly_context()
+-
+-  with mock.patch.dict(sys.modules, {"jinja2": None}):
+-    with pytest.raises(ImportError, match="pip install jinja2"):
+-      await instructions_utils.inject_session_state(
+-          "Hello {{ name }}", invocation_context, use_jinja2=True
+-      )
+-
+-
+-def test_module_exposes_instruction_provider_alias():
+-  assert instructions_utils.InstructionProvider is InstructionProvider
+-
+-
+-def test_llm_agent_reexports_same_instruction_provider():
+-  # Existing importers rely on `from ...llm_agent import InstructionProvider`;
+-  # it must remain the exact same object after moving the alias here.
+-  assert LlmAgentInstructionProvider is InstructionProvider

@@ -1,0 +1,127 @@
+diff --git a/frappe/core/doctype/mapreduce_job/mapreduce_job.json b/frappe/core/doctype/mapreduce_job/mapreduce_job.json
+index 11cba18d59..cefdc844c2 100644
+--- a/frappe/core/doctype/mapreduce_job/mapreduce_job.json
++++ b/frappe/core/doctype/mapreduce_job/mapreduce_job.json
+@@ -7,13 +7,14 @@
+  "engine": "InnoDB",
+  "field_order": [
+   "section_break_ruuv",
++  "document_type",
++  "document_name",
+   "map",
+   "reduce",
++  "callback",
+   "data",
+   "result",
+-  "amended_from",
+-  "document_type",
+-  "document_name"
++  "amended_from"
+  ],
+  "fields": [
+   {
+@@ -68,13 +69,18 @@
+    "no_copy": 1,
+    "options": "document_type",
+    "read_only": 1
++  },
++  {
++   "fieldname": "callback",
++   "fieldtype": "Data",
++   "label": "Callback"
+   }
+  ],
+  "grid_page_length": 50,
+  "index_web_pages_for_search": 1,
+  "is_submittable": 1,
+  "links": [],
+- "modified": "2026-08-31 16:14:11.899790",
++ "modified": "2026-09-01 16:32:52.553573",
+  "modified_by": "Administrator",
+  "module": "Core",
+  "name": "MapReduce Job",
+diff --git a/frappe/core/doctype/mapreduce_job/mapreduce_job.py b/frappe/core/doctype/mapreduce_job/mapreduce_job.py
+index 6d55f49bcb..0d162ffefd 100644
+--- a/frappe/core/doctype/mapreduce_job/mapreduce_job.py
++++ b/frappe/core/doctype/mapreduce_job/mapreduce_job.py
+@@ -4,6 +4,8 @@
+ import frappe
+ from frappe import qb
+ from frappe.model.document import Document
++from frappe.query_builder.functions import Count
++from frappe.utils import cint
+ 
+ 
+ class MapReduceJob(Document):
+@@ -16,6 +18,7 @@ class MapReduceJob(Document):
+ 		from frappe.types import DF
+ 
+ 		amended_from: DF.Link | None
++		callback: DF.Data | None
+ 		data: DF.JSON | None
+ 		document_name: DF.DynamicLink | None
+ 		document_type: DF.Link | None
+@@ -98,7 +101,7 @@ def task_execution_flow(current_task: str):
+ def atomically_schedule_tasks(job, count):
+ 	frappe.db.commit()
+ 	mpt = qb.DocType("MapReduce Task")
+-	for x in (
++	if queued := (
+ 		qb.from_(mpt)
+ 		.select(mpt.name)
+ 		.where(mpt.status.eq("Queued") & mpt.master.eq(job))
+@@ -107,10 +110,28 @@ def atomically_schedule_tasks(job, count):
+ 		.for_update(skip_locked=True)
+ 		.run(as_dict=True, pluck="name")
+ 	):
+-		frappe.db.set_value("MapReduce Task", x, "status", "Running")
+-		frappe.enqueue(
+-			method="frappe.core.doctype.mapreduce_job.mapreduce_job.task_execution_flow",
+-			enqueue_after_commit=True,
+-			current_task=x,
+-		)
++		for x in queued:
++			frappe.db.set_value("MapReduce Task", x, "status", "Running")
++			frappe.enqueue(
++				method="frappe.core.doctype.mapreduce_job.mapreduce_job.task_execution_flow",
++				enqueue_after_commit=True,
++				current_task=x,
++			)
++	else:
++		total = frappe.db.count("MapReduce Task", {"master": job})
++		completed = frappe.db.count("MapReduce Task", {"master": job, "status": "Completed"})
++		if total == completed:
++			# execute callback
++			if callback := frappe.db.get_value("MapReduce Job", filters={"name": job}, fieldname="callback"):
++				result, ref_dt, ref_dn = frappe.db.get_value(
++					"MapReduce Job",
++					filters={"name": job},
++					fieldname=["result", "document_type", "document_name"],
++				)
++				result = frappe.parse_json(result)
++
++				frappe.call(callback, result, ref_dt, ref_dn) if ref_dt and ref_dn else frappe.call(
++					callback, result
++				)
++
+ 	frappe.db.commit()
+diff --git a/frappe/utils/background_jobs.py b/frappe/utils/background_jobs.py
+index e119211f72..545c328e51 100644
+--- a/frappe/utils/background_jobs.py
++++ b/frappe/utils/background_jobs.py
+@@ -806,6 +806,7 @@ def _start_sentry():
+ def mapreduce(
+ 	map_method: str | Callable,
+ 	reduce_method: str | Callable,
++	callback_method: str | Callable,
+ 	data: str,
+ 	document_type: str,
+ 	document_name: str,
+@@ -813,6 +814,7 @@ def mapreduce(
+ 	doc = frappe.new_doc("MapReduce Job")
+ 	doc.map = map_method
+ 	doc.reduce = reduce_method
++	doc.callback = callback_method
+ 	doc.data = frappe.json.dumps(data)
+ 	doc.document_type = document_type
+ 	doc.document_name = document_name

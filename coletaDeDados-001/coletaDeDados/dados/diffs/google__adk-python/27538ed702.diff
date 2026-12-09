@@ -1,0 +1,1007 @@
+diff --git a/src/google/adk/flows/llm_flows/base_llm_flow.py b/src/google/adk/flows/llm_flows/base_llm_flow.py
+index e3464dd4..7b1ad1f2 100644
+--- a/src/google/adk/flows/llm_flows/base_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/base_llm_flow.py
+@@ -23,29 +23,28 @@ from typing import TYPE_CHECKING
+ 
+ from google.adk.platform import time as platform_time
+ from google.genai import types
+-from opentelemetry import context as otel_context
+ from opentelemetry import trace
+ 
+ from . import _live_llm_flow
+ from . import functions
+-from ...agents._streaming_mode import StreamingMode
+ from ...agents.base_agent import BaseAgent
+ from ...agents.invocation_context import InvocationContext
+-from ...agents.readonly_context import ReadonlyContext
+ from ...events.event import Event
+ from ...live._audio_cache_manager import AudioCacheManager
+-from ...live.live_request_queue import LiveRequestQueue
+ from ...models.base_llm_connection import BaseLlmConnection
+ from ...models.llm_request import LlmRequest
+ from ...models.llm_response import LlmResponse
+-from ...telemetry.tracing import trace_call_llm
+-from ...telemetry.tracing import tracer
+-from ...utils._runner_utils import _with_caller_context
+ from ...utils.context_utils import Aclosing
+ from .core._finalizer import finalize_model_response_event
+ from .core._finalizer import handle_after_model_callback
+ from .core._finalizer import handle_before_model_callback
+ from .core._finalizer import run_and_handle_error
++from .core._model_call import ADK_AGENT_NAME_LABEL_KEY
++from .core._model_call import apply_empty_response_policy
++from .core._model_call import call_llm_async
++from .core._model_call import NO_CONTENT_ERROR_CODE
++from .core._model_call import NO_CONTENT_ERROR_MESSAGE
++from .core._model_call import resolve_llm
+ from .core._resume import decide_step_resume
+ from .core._resume import ResumeAction
+ from .core._utils import as_llm_agent as _as_llm_agent
+@@ -86,12 +85,9 @@ if TYPE_CHECKING:
+ 
+ logger = logging.getLogger('google_adk.' + __name__)
+ 
+-_ADK_AGENT_NAME_LABEL_KEY = 'adk_agent_name'
+-
+-_NO_CONTENT_ERROR_CODE = 'MODEL_RETURNED_NO_CONTENT'
+-_NO_CONTENT_ERROR_MESSAGE = (
+-    'The model returned no content (finish_reason=STOP with empty parts).'
+-)
++_ADK_AGENT_NAME_LABEL_KEY = ADK_AGENT_NAME_LABEL_KEY
++_NO_CONTENT_ERROR_CODE = NO_CONTENT_ERROR_CODE
++_NO_CONTENT_ERROR_MESSAGE = NO_CONTENT_ERROR_MESSAGE
+ 
+ # Timing configuration
+ DEFAULT_TRANSFER_AGENT_DELAY = 1.0
+@@ -389,29 +385,7 @@ class BaseLlmFlow(ABC):
+       A generator of events.
+     """
+ 
+-    # A non-streaming turn that finishes with STOP but has no content parts would
+-    # otherwise be skipped below and become a silent empty final response;
+-    # surface it as an actionable error instead. Streaming is excluded
+-    # because a terminal finish-only chunk legitimately follows content already
+-    # streamed in earlier chunks.
+-    #
+-    # This must run before the response processors. Emptiness is a property of
+-    # what the model returned, so it can only be judged before local processing
+-    # touches the response: a processor may clear the content deliberately to
+-    # signal that the flow should continue, as the code execution processor does
+-    # once it has run the code and emitted its result.
+-    run_config = _require_run_config(invocation_context)
+-    if (
+-        not llm_response.partial
+-        and llm_response.error_code is None
+-        and llm_response.finish_reason == types.FinishReason.STOP
+-        and (not llm_response.content or not llm_response.content.parts)
+-        and run_config.streaming_mode != StreamingMode.SSE
+-    ):
+-      llm_response.error_code = _NO_CONTENT_ERROR_CODE
+-      llm_response.error_message = (
+-          llm_response.error_message or _NO_CONTENT_ERROR_MESSAGE
+-      )
++    apply_empty_response_policy(invocation_context, llm_response)
+ 
+     # Runs processors.
+     async with Aclosing(
+@@ -585,121 +559,10 @@ class BaseLlmFlow(ABC):
+       llm_request: LlmRequest,
+       model_response_event: Event,
+   ) -> AsyncGenerator[LlmResponse, None]:
+-
+-    agent = _as_llm_agent(invocation_context)
+-    run_config = _require_run_config(invocation_context)
+-    # Spans opened for the model call stay attached to the ambient context
+-    # while this generator is suspended at a yield, so without this the
+-    # caller's post-processing -- tool calls, agent transfers -- is traced as
+-    # a child of the model call instead of a sibling of it.
+-    caller_context = otel_context.get_current()
+-
+-    async def _call_llm_with_tracing() -> AsyncGenerator[LlmResponse, None]:
+-      with tracer.start_as_current_span('call_llm') as span:
+-        # Runs before_model_callback inside the call_llm span so
+-        # plugins observe the same span as after/error callbacks.
+-        if response := await self._handle_before_model_callback(
+-            invocation_context, llm_request, model_response_event
+-        ):
+-          # The model was never called, but the span still has to carry its
+-          # attributes: trace consumers key off the event id attribute and
+-          # drop spans that lack it.
+-          trace_call_llm(
+-              invocation_context,
+-              model_response_event.id,
+-              llm_request,
+-              response,
+-              span,
+-          )
+-          yield response
+-          return
+-
+-        llm_request.config = llm_request.config or types.GenerateContentConfig()
+-        llm_request.config.labels = llm_request.config.labels or {}
+-
+-        # Add agent name as a label to the llm_request. This will help
+-        # with slicing billing reports on a per-agent basis.
+-        if _ADK_AGENT_NAME_LABEL_KEY not in llm_request.config.labels:
+-          llm_request.config.labels[_ADK_AGENT_NAME_LABEL_KEY] = agent.name
+-
+-        # Calls the LLM.
+-        llm = await self._get_llm(invocation_context)
+-
+-        # Check if we can make this llm call or not. If the current
+-        # call pushes the counter beyond the max set value, then the
+-        # execution is stopped right here, and exception is thrown.
+-        invocation_context.increment_llm_call_count()
+-
+-        if run_config.support_cfc:
+-          if invocation_context.live_request_queue is None:
+-            invocation_context.live_request_queue = LiveRequestQueue()
+-          async with Aclosing(
+-              self._run_and_handle_error(
+-                  self.run_live(invocation_context),
+-                  invocation_context,
+-                  llm_request,
+-                  model_response_event,
+-                  call_llm_span=span,
+-              )
+-          ) as agen:
+-            async for event in agen:
+-              # Rebind to call_llm span for after_model_callback.
+-              with trace.use_span(span, end_on_exit=False):
+-                if altered := (
+-                    await self._handle_after_model_callback(
+-                        invocation_context,
+-                        event,
+-                        model_response_event,
+-                    )
+-                ):
+-                  event = altered
+-              # only yield partial response in SSE streaming mode
+-              if (
+-                  run_config.streaming_mode == StreamingMode.SSE
+-                  or not event.partial
+-              ):
+-                yield event
+-              if event.turn_complete:
+-                queue = invocation_context.live_request_queue
+-                assert queue is not None
+-                queue.close()
+-        else:
+-          responses_generator = llm.generate_content_async(
+-              llm_request,
+-              stream=run_config.streaming_mode == StreamingMode.SSE,
+-          )
+-          async with Aclosing(
+-              self._run_and_handle_error(
+-                  responses_generator,
+-                  invocation_context,
+-                  llm_request,
+-                  model_response_event,
+-                  call_llm_span=span,
+-              )
+-          ) as agen:
+-            async for llm_response in agen:
+-              trace_call_llm(
+-                  invocation_context,
+-                  model_response_event.id,
+-                  llm_request,
+-                  llm_response,
+-                  span,
+-              )
+-              # Rebind to call_llm span for after_model_callback.
+-              with trace.use_span(span, end_on_exit=False):
+-                if altered := (
+-                    await self._handle_after_model_callback(
+-                        invocation_context,
+-                        llm_response,
+-                        model_response_event,
+-                    )
+-                ):
+-                  llm_response = altered
+-
+-              yield llm_response
+-
+     async with Aclosing(
+-        _with_caller_context(_call_llm_with_tracing(), caller_context)
++        call_llm_async(
++            self, invocation_context, llm_request, model_response_event
++        )
+     ) as agen:
+       async for event in agen:
+         yield event
+@@ -771,67 +634,5 @@ class BaseLlmFlow(ABC):
+     )
+ 
+   async def _get_llm(self, invocation_context: InvocationContext) -> BaseLlm:
+-    """Resolves the model this invocation should call.
+-
+-    Resolution goes through the agent's async accessors, so that it can
+-    depend on the invocation and can await. An agent that supplies only the
+-    synchronous properties is read through those instead.
+-
+-    A conformance replay overrides both, because the model it substitutes has
+-    to be the one the recording was made against.
+-
+-    Args:
+-      invocation_context: The invocation being served.
+-
+-    Returns:
+-      The model to call for this invocation.
+-
+-    Raises:
+-      TypeError: If the agent supplies no model at all, by either name.
+-    """
+-    agent = _as_llm_agent(invocation_context)
+-
+-    # Check for conformance test replay mode
+-    if config := invocation_context.session.state.get('_adk_replay_config'):
+-      from ...cli.conformance._conformance_test_google_llm import _ConformanceTestGemini
+-
+-      # Models are stateless, so the current replay state is cached in the
+-      # session state to maintain the state across model calls
+-      # key: (agent_name, user_message_index)
+-      # value: replay index
+-      user_message_index = config.get('user_message_index')
+-      replay_indexes = config.get('_adk_replay_indexes', {})
+-      if (agent.name, user_message_index) not in replay_indexes:
+-        replay_indexes[(agent.name, user_message_index)] = 0
+-      current_replay_index = replay_indexes[(agent.name, user_message_index)]
+-
+-      config['current_replay_index'] = current_replay_index
+-      config['agent_name'] = agent.name
+-      model = _ConformanceTestGemini(
+-          config=config,
+-      )
+-
+-      replay_indexes[(agent.name, user_message_index)] = (
+-          current_replay_index + 1
+-      )
+-      config['_adk_replay_indexes'] = replay_indexes
+-      return model
+-
+-    ctx = ReadonlyContext(invocation_context)
+-
+-    # An agent from outside this package may supply the LlmAgent surface
+-    # without subclassing it, and predates the async accessors, so fall back
+-    # to the property it does have. See `as_llm_agent`.
+-    if invocation_context.live_request_queue is not None:
+-      if hasattr(agent, 'canonical_live_model_async'):
+-        return await agent.canonical_live_model_async(ctx)
+-      return agent.canonical_live_model
+-
+-    if not hasattr(agent, 'canonical_model'):
+-      raise TypeError(
+-          'Expected agent to have canonical_model attribute,'
+-          f' but got {type(agent)}'
+-      )
+-    if hasattr(agent, 'canonical_model_async'):
+-      return await agent.canonical_model_async(ctx)
+-    return agent.canonical_model
++    """Resolves the model this invocation should call."""
++    return await resolve_llm(invocation_context)
+diff --git a/src/google/adk/flows/llm_flows/core/_model_call.py b/src/google/adk/flows/llm_flows/core/_model_call.py
+new file mode 100644
+index 00000000..4e2ed39e
+--- /dev/null
++++ b/src/google/adk/flows/llm_flows/core/_model_call.py
+@@ -0,0 +1,268 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Model resolution, invocation, tracing, and empty-response policy helpers."""
++
++from __future__ import annotations
++
++from typing import AsyncGenerator
++from typing import TYPE_CHECKING
++
++from google.genai import types
++from opentelemetry import context as otel_context
++from opentelemetry import trace
++
++from ....agents._streaming_mode import StreamingMode
++from ....agents.invocation_context import InvocationContext
++from ....agents.readonly_context import ReadonlyContext
++from ....events.event import Event
++from ....live.live_request_queue import LiveRequestQueue
++from ....models.llm_request import LlmRequest
++from ....models.llm_response import LlmResponse
++from ....telemetry.tracing import trace_call_llm
++from ....telemetry.tracing import tracer
++from ....utils._runner_utils import _with_caller_context
++from ....utils.context_utils import Aclosing
++from ._utils import as_llm_agent as _as_llm_agent
++from ._utils import require_run_config as _require_run_config
++
++if TYPE_CHECKING:
++  from ....models.base_llm import BaseLlm
++  from ..base_llm_flow import BaseLlmFlow
++
++ADK_AGENT_NAME_LABEL_KEY = 'adk_agent_name'
++
++NO_CONTENT_ERROR_CODE = 'MODEL_RETURNED_NO_CONTENT'
++NO_CONTENT_ERROR_MESSAGE = (
++    'The model returned no content (finish_reason=STOP with empty parts).'
++)
++
++
++def apply_empty_response_policy(
++    invocation_context: InvocationContext,
++    llm_response: LlmResponse,
++) -> None:
++  """Marks non-streaming empty STOP responses with NO_CONTENT_ERROR_CODE.
++
++  A non-streaming turn that finishes with STOP but has no content parts would
++  otherwise be skipped and become a silent empty final response; surface it as
++  an actionable error instead. Streaming is excluded because a terminal
++  finish-only chunk legitimately follows content already streamed in earlier
++  chunks.
++
++  This must run before the response processors. Emptiness is a property of
++  what the model returned, so it can only be judged before local processing
++  touches the response: a processor may clear the content deliberately to
++  signal that the flow should continue, as the code execution processor does
++  once it has run the code and emitted its result.
++  """
++  run_config = _require_run_config(invocation_context)
++  if (
++      not llm_response.partial
++      and llm_response.error_code is None
++      and llm_response.finish_reason == types.FinishReason.STOP
++      and (not llm_response.content or not llm_response.content.parts)
++      and run_config.streaming_mode != StreamingMode.SSE
++  ):
++    llm_response.error_code = NO_CONTENT_ERROR_CODE
++    llm_response.error_message = (
++        llm_response.error_message or NO_CONTENT_ERROR_MESSAGE
++    )
++
++
++async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
++  """Resolves the model this invocation should call.
++
++  Resolution goes through the agent's async accessors, so that it can
++  depend on the invocation and can await. An agent that supplies only the
++  synchronous properties is read through those instead.
++
++  A conformance replay overrides both, because the model it substitutes has
++  to be the one the recording was made against.
++
++  Args:
++    invocation_context: The invocation being served.
++
++  Returns:
++    The model to call for this invocation.
++
++  Raises:
++    TypeError: If the agent supplies no model at all, by either name.
++  """
++  agent = _as_llm_agent(invocation_context)
++
++  # Check for conformance test replay mode
++  if config := invocation_context.session.state.get('_adk_replay_config'):
++    from ....cli.conformance._conformance_test_google_llm import _ConformanceTestGemini
++
++    # Models are stateless, so the current replay state is cached in the
++    # session state to maintain the state across model calls
++    # key: (agent_name, user_message_index)
++    # value: replay index
++    user_message_index = config.get('user_message_index')
++    replay_indexes = config.get('_adk_replay_indexes', {})
++    if (agent.name, user_message_index) not in replay_indexes:
++      replay_indexes[(agent.name, user_message_index)] = 0
++    current_replay_index = replay_indexes[(agent.name, user_message_index)]
++
++    config['current_replay_index'] = current_replay_index
++    config['agent_name'] = agent.name
++    model = _ConformanceTestGemini(
++        config=config,
++    )
++
++    replay_indexes[(agent.name, user_message_index)] = current_replay_index + 1
++    config['_adk_replay_indexes'] = replay_indexes
++    return model
++
++  ctx = ReadonlyContext(invocation_context)
++
++  # An agent from outside this package may supply the LlmAgent surface
++  # without subclassing it, and predates the async accessors, so fall back
++  # to the property it does have. See `as_llm_agent`.
++  if invocation_context.live_request_queue is not None:
++    if hasattr(agent, 'canonical_live_model_async'):
++      return await agent.canonical_live_model_async(ctx)
++    return agent.canonical_live_model
++
++  if not hasattr(agent, 'canonical_model'):
++    raise TypeError(
++        'Expected agent to have canonical_model attribute,'
++        f' but got {type(agent)}'
++    )
++  if hasattr(agent, 'canonical_model_async'):
++    return await agent.canonical_model_async(ctx)
++  return agent.canonical_model
++
++
++async def call_llm_async(
++    flow: BaseLlmFlow,
++    invocation_context: InvocationContext,
++    llm_request: LlmRequest,
++    model_response_event: Event,
++) -> AsyncGenerator[LlmResponse, None]:
++  """Invokes the resolved LLM with tracing, callbacks, and error handling."""
++  agent = _as_llm_agent(invocation_context)
++  run_config = _require_run_config(invocation_context)
++  # Spans opened for the model call stay attached to the ambient context
++  # while this generator is suspended at a yield, so without this the
++  # caller's post-processing -- tool calls, agent transfers -- is traced as
++  # a child of the model call instead of a sibling of it.
++  caller_context = otel_context.get_current()
++
++  async def _call_llm_with_tracing() -> AsyncGenerator[LlmResponse, None]:
++    with tracer.start_as_current_span('call_llm') as span:
++      # Runs before_model_callback inside the call_llm span so
++      # plugins observe the same span as after/error callbacks.
++      if response := await flow._handle_before_model_callback(
++          invocation_context, llm_request, model_response_event
++      ):
++        # The model was never called, but the span still has to carry its
++        # attributes: trace consumers key off the event id attribute and
++        # drop spans that lack it.
++        trace_call_llm(
++            invocation_context,
++            model_response_event.id,
++            llm_request,
++            response,
++            span,
++        )
++        yield response
++        return
++
++      llm_request.config = llm_request.config or types.GenerateContentConfig()
++      llm_request.config.labels = llm_request.config.labels or {}
++
++      # Add agent name as a label to the llm_request. This will help
++      # with slicing billing reports on a per-agent basis.
++      if ADK_AGENT_NAME_LABEL_KEY not in llm_request.config.labels:
++        llm_request.config.labels[ADK_AGENT_NAME_LABEL_KEY] = agent.name
++
++      # Calls the LLM.
++      llm = await flow._get_llm(invocation_context)
++
++      # Check if we can make this llm call or not. If the current
++      # call pushes the counter beyond the max set value, then the
++      # execution is stopped right here, and exception is thrown.
++      invocation_context.increment_llm_call_count()
++
++      if run_config.support_cfc:
++        if invocation_context.live_request_queue is None:
++          invocation_context.live_request_queue = LiveRequestQueue()
++        async with Aclosing(
++            flow._run_and_handle_error(
++                flow.run_live(invocation_context),
++                invocation_context,
++                llm_request,
++                model_response_event,
++                call_llm_span=span,
++            )
++        ) as agen:
++          async for event in agen:
++            # Rebind to call_llm span for after_model_callback.
++            with trace.use_span(span, end_on_exit=False):
++              if altered := await flow._handle_after_model_callback(
++                  invocation_context,
++                  event,
++                  model_response_event,
++              ):
++                event = altered
++            # only yield partial response in SSE streaming mode
++            if (
++                run_config.streaming_mode == StreamingMode.SSE
++                or not event.partial
++            ):
++              yield event
++            if event.turn_complete:
++              queue = invocation_context.live_request_queue
++              assert queue is not None
++              queue.close()
++      else:
++        responses_generator = llm.generate_content_async(
++            llm_request,
++            stream=run_config.streaming_mode == StreamingMode.SSE,
++        )
++        async with Aclosing(
++            flow._run_and_handle_error(
++                responses_generator,
++                invocation_context,
++                llm_request,
++                model_response_event,
++                call_llm_span=span,
++            )
++        ) as agen:
++          async for llm_response in agen:
++            trace_call_llm(
++                invocation_context,
++                model_response_event.id,
++                llm_request,
++                llm_response,
++                span,
++            )
++            # Rebind to call_llm span for after_model_callback.
++            with trace.use_span(span, end_on_exit=False):
++              if altered := await flow._handle_after_model_callback(
++                  invocation_context,
++                  llm_response,
++                  model_response_event,
++              ):
++                llm_response = altered
++
++            yield llm_response
++
++  async with Aclosing(
++      _with_caller_context(_call_llm_with_tracing(), caller_context)
++  ) as agen:
++    async for event in agen:
++      yield event
+diff --git a/tests/unittests/flows/llm_flows/core/test_model_call.py b/tests/unittests/flows/llm_flows/core/test_model_call.py
+new file mode 100644
+index 00000000..55ecfc4b
+--- /dev/null
++++ b/tests/unittests/flows/llm_flows/core/test_model_call.py
+@@ -0,0 +1,250 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Unit tests for flows.llm_flows.core._model_call."""
++
++from __future__ import annotations
++
++from google.adk.agents.base_agent import BaseAgent
++from google.adk.agents.invocation_context import LlmCallsLimitExceededError
++from google.adk.agents.llm_agent import Agent
++from google.adk.agents.run_config import RunConfig
++from google.adk.agents.run_config import StreamingMode
++from google.adk.events.event import Event
++from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
++from google.adk.flows.llm_flows.core import _model_call
++from google.adk.live.live_request_queue import LiveRequestQueue
++from google.adk.models.base_llm import BaseLlm
++from google.adk.models.llm_request import LlmRequest
++from google.adk.models.llm_response import LlmResponse
++from google.adk.models.registry import LLMRegistry
++from google.adk.utils.context_utils import Aclosing
++from google.genai import types
++import pytest
++
++from .... import testing_utils
++
++
++class _FlowForTesting(BaseLlmFlow):
++  """Minimal BaseLlmFlow implementation for model call tests."""
++
++
++class _CfcFlowForTesting(BaseLlmFlow):
++  """BaseLlmFlow subclass that stubs run_live so the CFC branch can be driven."""
++
++  async def run_live(self, invocation_context):
++    del invocation_context
++    yield Event(
++        author='root_agent',
++        content=types.Content(
++            role='model', parts=[types.Part.from_text(text='live_hello')]
++        ),
++        turn_complete=True,
++    )
++
++
++class _SyncOnlyAgent(BaseAgent):
++  """An agent supplying the LlmAgent model surface without subclassing it."""
++
++  @property
++  def canonical_model(self) -> BaseLlm:
++    return LLMRegistry.new_llm('gemini-2.5-flash')
++
++  @property
++  def canonical_live_model(self) -> BaseLlm:
++    return LLMRegistry.new_llm('gemini-2.0-flash')
++
++
++async def _drive_one_llm_call(flow: BaseLlmFlow, invocation_context) -> None:
++  """Runs `call_llm_async` once, draining whatever it yields."""
++  model_response_event = Event(
++      id=Event.new_id(),
++      invocation_id=invocation_context.invocation_id,
++      author='root_agent',
++  )
++  async with Aclosing(
++      _model_call.call_llm_async(
++          flow,
++          invocation_context,
++          LlmRequest(model='mock'),
++          model_response_event,
++      )
++  ) as agen:
++    async for _ in agen:
++      pass
++
++
++# --- Tests for apply_empty_response_policy ---
++
++
++@pytest.mark.asyncio
++async def test_apply_empty_response_policy_marks_empty_stop_in_non_streaming():
++  agent = Agent(name='test_agent', tools=[])
++  ctx = await testing_utils.create_invocation_context(agent=agent)
++  response = LlmResponse(
++      content=types.Content(role='model', parts=[]),
++      finish_reason=types.FinishReason.STOP,
++      partial=False,
++  )
++
++  _model_call.apply_empty_response_policy(ctx, response)
++
++  assert response.error_code == _model_call.NO_CONTENT_ERROR_CODE
++  assert response.error_message == _model_call.NO_CONTENT_ERROR_MESSAGE
++
++
++@pytest.mark.asyncio
++async def test_apply_empty_response_policy_skips_sse_streaming():
++  agent = Agent(name='test_agent', tools=[])
++  ctx = await testing_utils.create_invocation_context(
++      agent=agent,
++      run_config=RunConfig(streaming_mode=StreamingMode.SSE),
++  )
++  response = LlmResponse(
++      content=types.Content(role='model', parts=[]),
++      finish_reason=types.FinishReason.STOP,
++      partial=False,
++  )
++
++  _model_call.apply_empty_response_policy(ctx, response)
++
++  assert response.error_code is None
++
++
++@pytest.mark.asyncio
++async def test_apply_empty_response_policy_leaves_non_empty_response_untouched():
++  agent = Agent(name='test_agent', tools=[])
++  ctx = await testing_utils.create_invocation_context(agent=agent)
++  response = LlmResponse(
++      content=types.Content(
++          role='model', parts=[types.Part.from_text(text='ok')]
++      ),
++      finish_reason=types.FinishReason.STOP,
++      partial=False,
++  )
++
++  _model_call.apply_empty_response_policy(ctx, response)
++
++  assert response.error_code is None
++
++
++# --- Tests for resolve_llm ---
++
++
++@pytest.mark.asyncio
++async def test_resolve_llm_reads_an_agent_that_has_only_the_sync_properties():
++  agent = _SyncOnlyAgent(name='sync_only')
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent
++  )
++
++  llm = await _model_call.resolve_llm(invocation_context)
++
++  assert llm.model == 'gemini-2.5-flash'
++
++
++@pytest.mark.asyncio
++async def test_resolve_llm_reads_live_model_when_live_queue_present():
++  agent = _SyncOnlyAgent(name='sync_only')
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent
++  )
++  invocation_context.live_request_queue = LiveRequestQueue()
++
++  llm = await _model_call.resolve_llm(invocation_context)
++
++  assert llm.model == 'gemini-2.0-flash'
++
++
++@pytest.mark.asyncio
++async def test_resolve_llm_rejects_an_agent_with_no_model_at_all():
++  agent = BaseAgent(name='no_model')
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent
++  )
++
++  with pytest.raises(TypeError, match='canonical_model'):
++    await _model_call.resolve_llm(invocation_context)
++
++
++# --- Tests for call_llm_async ---
++
++
++@pytest.mark.asyncio
++async def test_call_llm_async_stamps_agent_name_label_and_yields_response():
++  mock_model = testing_utils.MockModel.create(responses=['hello'])
++  agent = Agent(name='billing_agent', model=mock_model)
++  flow = _FlowForTesting()
++  ctx = await testing_utils.create_invocation_context(
++      agent=agent, user_content='hi'
++  )
++  llm_request = LlmRequest(model='mock')
++  event = Event(id=Event.new_id(), invocation_id=ctx.invocation_id, author='a')
++
++  responses = [
++      r async for r in _model_call.call_llm_async(flow, ctx, llm_request, event)
++  ]
++
++  assert len(responses) == 1
++  assert (
++      llm_request.config.labels[_model_call.ADK_AGENT_NAME_LABEL_KEY]
++      == 'billing_agent'
++  )
++
++
++@pytest.mark.asyncio
++async def test_llm_calls_are_counted_against_max_llm_calls():
++  """The cap applies on the ordinary (non-CFC) path."""
++  agent = Agent(
++      name='root_agent',
++      model=testing_utils.MockModel.create(responses=['a', 'b', 'c']),
++  )
++  flow = _FlowForTesting()
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent,
++      user_content='test',
++      run_config=RunConfig(max_llm_calls=2),
++  )
++
++  await _drive_one_llm_call(flow, invocation_context)
++  await _drive_one_llm_call(flow, invocation_context)
++  assert invocation_context._invocation_cost_manager._number_of_llm_calls == 2
++
++  with pytest.raises(LlmCallsLimitExceededError):
++    await _drive_one_llm_call(flow, invocation_context)
++
++
++@pytest.mark.asyncio
++async def test_cfc_llm_calls_are_counted_against_max_llm_calls():
++  """support_cfc must not exempt a run from the max_llm_calls spend cap."""
++  agent = Agent(
++      name='root_agent', model=testing_utils.MockModel.create(responses=[])
++  )
++  flow = _CfcFlowForTesting()
++  invocation_context = await testing_utils.create_invocation_context(
++      agent=agent,
++      user_content='test',
++      run_config=RunConfig(
++          support_cfc=True,
++          streaming_mode=StreamingMode.SSE,
++          max_llm_calls=2,
++      ),
++  )
++
++  await _drive_one_llm_call(flow, invocation_context)
++  await _drive_one_llm_call(flow, invocation_context)
++  assert invocation_context._invocation_cost_manager._number_of_llm_calls == 2
++
++  with pytest.raises(LlmCallsLimitExceededError):
++    await _drive_one_llm_call(flow, invocation_context)
+diff --git a/tests/unittests/flows/llm_flows/test_base_llm_flow.py b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+index 4152fd5d..4960e76e 100644
+--- a/tests/unittests/flows/llm_flows/test_base_llm_flow.py
++++ b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+@@ -2930,37 +2930,6 @@ async def test_resume_short_circuit_skips_partial_function_call():
+   assert not any(e.actions and e.actions.transfer_to_agent for e in events)
+ 
+ 
+-class _CfcFlowForTesting(BaseLlmFlow):
+-  """BaseLlmFlow subclass that stubs run_live so the CFC branch can be driven."""
+-
+-  async def run_live(self, invocation_context):
+-    yield Event(
+-        author='root_agent',
+-        content=types.Content(
+-            role='model', parts=[types.Part.from_text(text='live_hello')]
+-        ),
+-        turn_complete=True,
+-    )
+-
+-
+-async def _drive_one_llm_call(flow, invocation_context):
+-  """Runs `_call_llm_async` once, draining whatever it yields."""
+-  model_response_event = Event(
+-      id=Event.new_id(),
+-      invocation_id=invocation_context.invocation_id,
+-      author='root_agent',
+-  )
+-  async with Aclosing(
+-      flow._call_llm_async(
+-          invocation_context,
+-          LlmRequest(model='mock'),
+-          model_response_event,
+-      )
+-  ) as agen:
+-    async for _ in agen:
+-      pass
+-
+-
+ @pytest.mark.asyncio
+ async def test_preprocess_final_response_skips_llm_call():
+   """A final response from preprocessing must finish the current step."""
+@@ -3055,31 +3024,6 @@ async def test_preprocess_non_function_response_does_not_skip_llm_call():
+   assert events[1].content.parts[0].text == 'Analysis done.'
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_cfc_llm_calls_are_counted_against_max_llm_calls():
+-  """support_cfc must not exempt a run from the max_llm_calls spend cap."""
+-  agent = Agent(
+-      name='root_agent', model=testing_utils.MockModel.create(responses=[])
+-  )
+-  flow = _CfcFlowForTesting()
+-  invocation_context = await testing_utils.create_invocation_context(
+-      agent=agent,
+-      user_content='test',
+-      run_config=RunConfig(
+-          support_cfc=True,
+-          streaming_mode=StreamingMode.SSE,
+-          max_llm_calls=2,
+-      ),
+-  )
+-
+-  await _drive_one_llm_call(flow, invocation_context)
+-  await _drive_one_llm_call(flow, invocation_context)
+-  assert invocation_context._invocation_cost_manager._number_of_llm_calls == 2
+-
+-  with pytest.raises(LlmCallsLimitExceededError):
+-    await _drive_one_llm_call(flow, invocation_context)
+-
+-
+ @pytest.mark.asyncio
+ async def test_cfc_run_async_does_not_duplicate_function_calls():
+   """support_cfc=True in run_async must invoke tool functions exactly once."""
+@@ -3142,28 +3086,6 @@ async def test_cfc_run_async_does_not_duplicate_function_calls():
+   assert len(events) == 3
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_llm_calls_are_counted_against_max_llm_calls():
+-  """The cap still applies on the ordinary (non-CFC) path."""
+-  agent = Agent(
+-      name='root_agent',
+-      model=testing_utils.MockModel.create(responses=['a', 'b', 'c']),
+-  )
+-  flow = BaseLlmFlowForTesting()
+-  invocation_context = await testing_utils.create_invocation_context(
+-      agent=agent,
+-      user_content='test',
+-      run_config=RunConfig(max_llm_calls=2),
+-  )
+-
+-  await _drive_one_llm_call(flow, invocation_context)
+-  await _drive_one_llm_call(flow, invocation_context)
+-  assert invocation_context._invocation_cost_manager._number_of_llm_calls == 2
+-
+-  with pytest.raises(LlmCallsLimitExceededError):
+-    await _drive_one_llm_call(flow, invocation_context)
+-
+-
+ @pytest.mark.asyncio
+ async def test_search_agent_in_hierarchy_without_bypass_does_not_inject_transfer():
+   """A sub-agent using built-in google_search must not receive transfer_to_agent."""
+@@ -3465,40 +3387,63 @@ async def test_eof_connection_ends_the_run_instead_of_spinning():
+   assert receive_calls == 1
+ 
+ 
+-class _SyncOnlyAgent(BaseAgent):
+-  """An agent supplying the LlmAgent model surface without subclassing it.
+-
+-  `core._utils.as_llm_agent` documents that flows drive agents shaped
+-  like this, so resolving a model must not require the async accessors.
+-  """
+-
+-  @property
+-  def canonical_model(self) -> BaseLlm:
+-    return LLMRegistry.new_llm('gemini-2.5-flash')
+-
+-  @property
+-  def canonical_live_model(self) -> BaseLlm:
+-    return LLMRegistry.new_llm('gemini-2.5-flash')
+-
+-
+ @pytest.mark.asyncio
+-async def test_get_llm_reads_an_agent_that_has_only_the_sync_properties():
+-  agent = _SyncOnlyAgent(name='sync_only')
++async def test_base_llm_flow_delegates_to_core_model_call():
++  """Tests that BaseLlmFlow delegates model call and resolution helpers to core._model_call."""
++  from google.adk.flows.llm_flows.core import _model_call
++
++  flow = BaseLlmFlowForTesting()
++  agent = Agent(name='test_agent', tools=[])
+   invocation_context = await testing_utils.create_invocation_context(
+       agent=agent
+   )
++  event = Event(
++      invocation_id=invocation_context.invocation_id,
++      author=agent.name,
++  )
++  llm_request = LlmRequest()
++  sentinel_response = LlmResponse(
++      content=types.Content(parts=[types.Part.from_text(text='sentinel')])
++  )
++  sentinel_llm = LLMRegistry.new_llm('gemini-2.5-flash')
+ 
+-  llm = await BaseLlmFlow()._get_llm(invocation_context)
++  with mock.patch(
++      'google.adk.flows.llm_flows.base_llm_flow.resolve_llm',
++      new_callable=AsyncMock,
++      return_value=sentinel_llm,
++  ) as mock_resolve:
++    result = await flow._get_llm(invocation_context)
++    assert result is sentinel_llm
++    mock_resolve.assert_awaited_once_with(invocation_context)
+ 
+-  assert llm.model == 'gemini-2.5-flash'
++  async def mock_call_gen(*args, **kwargs):
++    del args, kwargs
++    yield sentinel_response
+ 
++  with mock.patch(
++      'google.adk.flows.llm_flows.base_llm_flow.call_llm_async',
++      side_effect=mock_call_gen,
++  ) as mock_call:
++    results = [
++        resp
++        async for resp in flow._call_llm_async(
++            invocation_context, llm_request, event
++        )
++    ]
++    assert results == [sentinel_response]
++    mock_call.assert_called_once_with(
++        flow, invocation_context, llm_request, event
++    )
+ 
+-@pytest.mark.asyncio
+-async def test_get_llm_rejects_an_agent_with_no_model_at_all():
+-  agent = BaseAgent(name='no_model')
+-  invocation_context = await testing_utils.create_invocation_context(
+-      agent=agent
++  empty_stop_response = LlmResponse(
++      finish_reason=types.FinishReason.STOP,
++      partial=False,
+   )
+-
+-  with pytest.raises(TypeError, match='canonical_model'):
+-    await BaseLlmFlow()._get_llm(invocation_context)
++  with mock.patch(
++      'google.adk.flows.llm_flows.base_llm_flow.apply_empty_response_policy'
++  ) as mock_apply:
++    async for _ in flow._postprocess_async(
++        invocation_context, llm_request, empty_stop_response, event
++    ):
++      pass
++    mock_apply.assert_called_once_with(invocation_context, empty_stop_response)

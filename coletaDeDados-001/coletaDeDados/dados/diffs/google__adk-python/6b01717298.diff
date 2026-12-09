@@ -1,0 +1,3046 @@
+diff --git a/src/google/adk/plugins/bigquery_agent_analytics_plugin.py b/src/google/adk/plugins/bigquery_agent_analytics_plugin.py
+index c6f23305..8204df79 100644
+--- a/src/google/adk/plugins/bigquery_agent_analytics_plugin.py
++++ b/src/google/adk/plugins/bigquery_agent_analytics_plugin.py
+@@ -32,6 +32,7 @@ from datetime import timezone
+ import decimal
+ import enum
+ import functools
++import importlib.resources
+ import inspect
+ import json
+ import logging
+@@ -629,8 +630,8 @@ def _format_content(
+   """
+   # NOTE: Keep these part prefixes ("text: '...'", "call: ...", "resp: ...",
+   # "Executable code (...): ...", "Code execution result (...): ...", "other")
+-  # and the " | " delimiter in sync with the ``response_events`` CTE in
+-  # ``_EVAL_VIEW_CTES_SQL`` and
++  # and the " | " delimiter in sync with the ``ResponseEvents`` CTE in
++  # ``bigquery_agent_analytics_sql/eval_view_ctes_v1.sql`` and
+   # ``TestEvalViews.test_eval_response_text_patterns_unwrap_format_content``.
+   if content is None or not content.parts:
+     return "None", False
+@@ -5441,7 +5442,7 @@ WHERE
+ #   prefer terminal rows, which keeps streamed usage from being counted
+ #   twice.
+ # - ``_format_content`` renders text parts as ``text: '...'`` joined by
+-#   `` | ``; ``response_events`` strips that ``_format_content`` wrapper back
++#   `` | ``; ``ResponseEvents`` strips that ``_format_content`` wrapper back
+ #   to plain text (kept in sync with ``_format_content`` by
+ #   ``TestEvalViews.test_eval_response_text_patterns_unwrap_format_content``).
+ #   Any other ``_format_content`` output (``None``, or one with a non-text
+@@ -5455,7 +5456,7 @@ WHERE
+ # - An agent's ``instruction`` comes from its latest AGENT_STARTING event.
+ #   Where none logged one (a callable ``InstructionProvider`` is not logged as
+ #   text), it falls back to ``logged_system_prompt`` from
+-#   ``session_agent_prompts``, the earliest non-empty ``system_prompt`` logged
++#   ``SessionAgentPrompts``, the earliest non-empty ``system_prompt`` logged
+ #   for that agent in the session's LLM_REQUEST events.
+ # - ``trace`` holds only ``agents`` and ``turns``, and every nested object uses
+ #   proto field names only, because unknown fields are rejected.
+@@ -5510,763 +5511,109 @@ _EVAL_VIEW_EVENTS_BY_MODE = {
+     "conversation_only": _EVAL_VIEW_CORE_EVENTS,
+ }
+ 
+-_EVAL_VIEW_CTES_SQL = """\
+-WITH
+-  raw_events AS (
+-    SELECT
+-      timestamp,
+-      event_id,
+-      event_type,
+-      agent,
+-      session_id,
+-      invocation_id,
+-      user_id,
+-      content,
+-      {content_parts_column},
+-      {attributes_column},
+-      {latency_ms_column},
+-      status,
+-      error_message,
+-      is_truncated
+-    FROM
+-      `{full_table_id}`
+-    WHERE
+-      session_id IS NOT NULL
+-      AND invocation_id IS NOT NULL
+-  ),
+-  typed_events AS (
+-    SELECT
+-      *,
+-      COALESCE(
+-        agent, JSON_VALUE(attributes, '$.root_agent_name'), 'root_agent'
+-      ) AS author,
+-      JSON_VALUE(content, '$.tool') AS tool_name,
+-      TO_JSON_STRING(JSON_QUERY(content, '$.args')) AS tool_args_json,
+-      CASE
+-        WHEN event_type != 'USER_MESSAGE_RECEIVED' THEN NULL
+-        WHEN COALESCE(ARRAY_LENGTH(content_parts), 0) > 0 THEN (
+-          SELECT
+-            STRING_AGG(p.text, '\\n' ORDER BY p.part_index)
+-          FROM
+-            UNNEST(content_parts) AS p
+-          WHERE
+-            p.mime_type = 'text/plain'
+-            AND COALESCE(p.storage_mode, 'INLINE') = 'INLINE'
+-            AND COALESCE(p.part_attributes, '{{}}') = '{{}}'
+-            AND p.text IS NOT NULL
+-            AND p.text NOT IN ('', '[BINARY DATA]', '[UPLOAD FAILED]')
+-        )
+-        WHEN NOT REGEXP_CONTAINS(
+-          COALESCE(
+-            JSON_VALUE(content, '$.text_summary'),
+-            JSON_VALUE(content, '$'),
+-            ''
+-          ),
+-          r'^Function response: '
+-        ) THEN NULLIF(
+-          COALESCE(
+-            JSON_VALUE(content, '$.text_summary'), JSON_VALUE(content, '$')
+-          ),
+-          ''
+-        )
+-        ELSE NULL
+-      END AS message_text,
+-      (
+-        event_type = 'USER_MESSAGE_RECEIVED'
+-        AND (
+-          REGEXP_CONTAINS(
+-            COALESCE(
+-              JSON_VALUE(content, '$.text_summary'),
+-              JSON_VALUE(content, '$'),
+-              ''
+-            ),
+-            r'^Function response: '
+-          )
+-          OR EXISTS(
+-            SELECT 1
+-            FROM UNNEST(content_parts) AS p
+-            WHERE
+-              JSON_QUERY(p.part_attributes, '$.function_response')
+-              IS NOT NULL
+-          )
+-        )
+-      ) AS is_function_response,
+-      IF(
+-        event_type = 'AGENT_RESPONSE',
+-        COALESCE(
+-          IF(
+-            JSON_TYPE(JSON_QUERY(content, '$.text_summary')) = 'string'
+-              AND TRIM(JSON_VALUE(content, '$.text_summary')) != '',
+-            JSON_VALUE(content, '$.text_summary'),
+-            NULL
+-          ),
+-          NULLIF(JSON_VALUE(content, '$.response'), ''),
+-          IF(
+-            JSON_TYPE(JSON_QUERY(content, '$.response'))
+-              IN ('object', 'array'),
+-            TO_JSON_STRING(JSON_QUERY(content, '$.response')),
+-            NULL
+-          )
+-        ),
+-        NULL
+-      ) AS formatted_response,
+-      (
+-        event_type = 'LLM_RESPONSE'
+-        AND (
+-          JSON_VALUE(attributes, '$.finish_reason') IS NOT NULL
+-          OR JSON_VALUE(attributes, '$.cache_type') IS NOT NULL
+-        )
+-      ) AS is_final_llm_response,
+-      SAFE_CAST(JSON_VALUE(content, '$.usage.total') AS INT64) AS usage_total,
+-      SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64)
+-        AS usage_prompt,
+-      SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64)
+-        AS usage_completion,
+-      SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms
+-    FROM
+-      raw_events
+-  ),
+-  response_events AS (
+-    SELECT
+-      *,
+-      (
+-        event_type = 'TOOL_STARTING'
+-        AND COALESCE(tool_name, '') != 'transfer_to_agent'
+-      ) AS is_tool_call,
+-      CASE
+-        WHEN
+-          REGEXP_CONTAINS(formatted_response, r"(?s)^text: '.*'$")
+-          AND NOT REGEXP_CONTAINS(
+-            formatted_response,
+-            r" [|] (?:call: |resp: |Executable code |Code execution result )"
+-          )
+-          AND NOT REGEXP_CONTAINS(formatted_response, r" [|] other(?: [|] |$)")
+-          THEN NULLIF(
+-            REGEXP_REPLACE(
+-              REGEXP_REPLACE(formatted_response, r"^text: '|'$", ''),
+-              r"' [|] text: '",
+-              CHR(10)
+-            ),
+-            ''
+-          )
+-        WHEN
+-          NOT REGEXP_CONTAINS(
+-            formatted_response,
+-            r"^(?:call: |resp: |Executable code |Code execution result )"
+-          )
+-          AND NOT REGEXP_CONTAINS(
+-            formatted_response, r"^(?:None$|text: '|other(?: [|] |$))"
+-          )
+-          THEN NULLIF(formatted_response, '')
+-      END AS response_text
+-    FROM
+-      typed_events
+-  ),
+-  annotated_events AS (
+-    SELECT
+-      *,
+-      (
+-        COUNTIF(is_final_llm_response)
+-          OVER (PARTITION BY session_id, invocation_id)
+-      ) > 0 AS turn_has_final_llm_response,
+-      ROW_NUMBER() OVER (
+-        PARTITION BY session_id, invocation_id, is_tool_call
+-        ORDER BY timestamp, event_id
+-      ) - ROW_NUMBER() OVER (
+-        PARTITION BY
+-          session_id, invocation_id, is_tool_call, tool_name, tool_args_json
+-        ORDER BY timestamp, event_id
+-      ) AS tool_call_island
+-    FROM
+-      response_events
+-  ),
+-  trace_events AS (
+-    SELECT
+-      session_id,
+-      invocation_id,
+-      timestamp,
+-      event_id,
+-      event_type,
+-      user_id,
+-      agent,
+-      JSON_VALUE(attributes, '$.root_agent_name') AS root_agent_name,
+-      status,
+-      error_message,
+-      is_truncated,
+-      message_text,
+-      response_text,
+-      is_function_response,
+-      is_tool_call,
+-      IF(is_tool_call, NULLIF(tool_name, ''), NULL) AS invoked_tool_name,
+-      IF(
+-        is_tool_call,
+-        COUNT(*) OVER (
+-          PARTITION BY
+-            session_id,
+-            invocation_id,
+-            is_tool_call,
+-            tool_name,
+-            tool_args_json,
+-            tool_call_island
+-        ),
+-        NULL
+-      ) AS tool_call_run_length,
+-      (
+-        event_type = 'LLM_RESPONSE'
+-        AND (is_final_llm_response OR NOT turn_has_final_llm_response)
+-      ) AS is_usage_row,
+-      usage_total,
+-      usage_prompt,
+-      usage_completion,
+-      total_ms,
+-      CASE
+-        WHEN event_type = 'USER_MESSAGE_RECEIVED' THEN 1
+-        WHEN
+-          event_type IN (
+-            'TOOL_STARTING',
+-            'HITL_CREDENTIAL_REQUEST',
+-            'HITL_CONFIRMATION_REQUEST',
+-            'HITL_INPUT_REQUEST'
+-          )
+-          THEN 2
+-        WHEN event_type = 'AGENT_TRANSFER' THEN 3
+-        WHEN
+-          event_type IN (
+-            'TOOL_COMPLETED',
+-            'HITL_CREDENTIAL_REQUEST_COMPLETED',
+-            'HITL_CONFIRMATION_REQUEST_COMPLETED',
+-            'HITL_INPUT_REQUEST_COMPLETED'
+-          )
+-          THEN 4
+-        ELSE 5
+-      END AS event_seq,
+-      CASE event_type
+-        WHEN 'USER_MESSAGE_RECEIVED' THEN 'user'
+-        WHEN 'AGENT_TRANSFER'
+-          THEN COALESCE(JSON_VALUE(content, '$.from_agent'), author)
+-        ELSE author
+-      END AS event_author,
+-      CASE
+-        WHEN event_type = 'USER_MESSAGE_RECEIVED' AND message_text IS NOT NULL
+-          THEN JSON_OBJECT(
+-            'role', 'user',
+-            'parts', JSON_ARRAY(JSON_OBJECT('text', message_text))
+-          )
+-        WHEN
+-          (
+-            is_tool_call
+-            AND COALESCE(tool_name, '') NOT IN (
+-              'adk_request_credential',
+-              'adk_request_confirmation',
+-              'adk_request_input'
+-            )
+-          )
+-          OR event_type IN (
+-            'HITL_CREDENTIAL_REQUEST',
+-            'HITL_CONFIRMATION_REQUEST',
+-            'HITL_INPUT_REQUEST'
+-          )
+-          THEN JSON_OBJECT(
+-            'role', 'model',
+-            'parts', JSON_ARRAY(
+-              JSON_OBJECT(
+-                'function_call', JSON_OBJECT(
+-                  'name', COALESCE(tool_name, ''),
+-                  'args', IF(
+-                    JSON_TYPE(JSON_QUERY(content, '$.args')) = 'object',
+-                    JSON_QUERY(content, '$.args'),
+-                    JSON_OBJECT()
+-                  )
+-                )
+-              )
+-            )
+-          )
+-        WHEN event_type = 'AGENT_TRANSFER'
+-          THEN JSON_OBJECT(
+-            'role', 'model',
+-            'parts', JSON_ARRAY(
+-              JSON_OBJECT(
+-                'function_call', JSON_OBJECT(
+-                  'name', 'transfer_to_agent',
+-                  'args', JSON_OBJECT(
+-                    'agent_name',
+-                    COALESCE(JSON_VALUE(content, '$.to_agent'), '')
+-                  )
+-                )
+-              )
+-            )
+-          )
+-        WHEN
+-          (
+-            event_type = 'TOOL_COMPLETED'
+-            AND COALESCE(tool_name, '') NOT IN (
+-              'transfer_to_agent',
+-              'adk_request_credential',
+-              'adk_request_confirmation',
+-              'adk_request_input'
+-            )
+-          )
+-          OR event_type IN (
+-            'HITL_CREDENTIAL_REQUEST_COMPLETED',
+-            'HITL_CONFIRMATION_REQUEST_COMPLETED',
+-            'HITL_INPUT_REQUEST_COMPLETED'
+-          )
+-          THEN JSON_OBJECT(
+-            'role', 'user',
+-            'parts', JSON_ARRAY(
+-              JSON_OBJECT(
+-                'function_response', JSON_OBJECT(
+-                  'name', COALESCE(tool_name, ''),
+-                  'response', IF(
+-                    JSON_TYPE(JSON_QUERY(content, '$.result')) = 'object',
+-                    JSON_QUERY(content, '$.result'),
+-                    JSON_OBJECT('result', JSON_QUERY(content, '$.result'))
+-                  )
+-                )
+-              )
+-            )
+-          )
+-        WHEN event_type = 'AGENT_RESPONSE' AND response_text IS NOT NULL
+-          THEN JSON_OBJECT(
+-            'role', 'model',
+-            'parts', JSON_ARRAY(JSON_OBJECT('text', response_text))
+-          )
+-      END AS event_content
+-    FROM
+-      annotated_events
+-  ),
+-  turn_rollup AS (
+-    SELECT
+-      session_id,
+-      invocation_id,
+-      ARRAY_AGG(
+-        user_id IGNORE NULLS ORDER BY timestamp LIMIT 1
+-      )[SAFE_OFFSET(0)] AS user_id,
+-      ARRAY_AGG(
+-        root_agent_name IGNORE NULLS ORDER BY timestamp LIMIT 1
+-      )[SAFE_OFFSET(0)] AS first_root_agent_name,
+-      ARRAY_AGG(
+-        agent IGNORE NULLS ORDER BY timestamp LIMIT 1
+-      )[SAFE_OFFSET(0)] AS first_agent,
+-      MIN(timestamp) AS turn_start_timestamp,
+-      MAX(timestamp) AS turn_end_timestamp,
+-      COUNTIF(is_tool_call) AS tool_call_count,
+-      COUNTIF(event_type = 'TOOL_ERROR') AS tool_error_count,
+-      COUNTIF(event_type = 'LLM_ERROR') AS llm_error_count,
+-      COUNTIF(event_type = 'AGENT_ERROR') AS agent_error_count,
+-      COALESCE(
+-        LOGICAL_OR(
+-          status = 'ERROR'
+-          OR (COALESCE(status, '') != 'OK' AND error_message IS NOT NULL)
+-          OR (event_type = 'LLM_RESPONSE' AND error_message IS NOT NULL)
+-        ),
+-        FALSE
+-      ) AS has_error,
+-      LOGICAL_OR(COALESCE(is_truncated, FALSE)) AS has_truncated_content,
+-      COALESCE(MAX(tool_call_run_length), 0) >= 3 AS has_tool_loop,
+-      COALESCE(MAX(tool_call_run_length), 0)
+-        AS max_consecutive_identical_tool_calls,
+-      COALESCE(
+-        ARRAY_AGG(
+-          DISTINCT invoked_tool_name IGNORE NULLS ORDER BY invoked_tool_name
+-        ),
+-        ARRAY<STRING>[]
+-      ) AS distinct_tools_used,
+-      COALESCE(SUM(IF(is_usage_row, usage_prompt, NULL)), 0)
+-        AS total_prompt_tokens,
+-      COALESCE(SUM(IF(is_usage_row, usage_completion, NULL)), 0)
+-        AS total_completion_tokens,
+-      COALESCE(SUM(IF(is_usage_row, usage_total, NULL)), 0) AS total_tokens,
+-      COALESCE(
+-        MAX(IF(event_type = 'INVOCATION_COMPLETED', total_ms, NULL)),
+-        MAX(IF(event_type = 'AGENT_COMPLETED', total_ms, NULL))
+-      ) AS turn_latency_ms,
+-      (
+-        COUNTIF(event_type = 'INVOCATION_COMPLETED') > 0
+-        AND COUNTIF(
+-          event_type = 'AGENT_RESPONSE' AND response_text IS NOT NULL
+-        ) = 0
+-        AND COUNTIF(
+-          event_type IN (
+-            'TOOL_PAUSED',
+-            'HITL_CREDENTIAL_REQUEST',
+-            'HITL_CONFIRMATION_REQUEST',
+-            'HITL_INPUT_REQUEST'
+-          )
+-        ) > 0
+-      ) AS is_paused,
+-      (
+-        COUNTIF(event_type = 'INVOCATION_COMPLETED') > 0
+-        AND COUNTIF(
+-          event_type = 'AGENT_RESPONSE' AND response_text IS NOT NULL
+-        ) > 0
+-      ) AS is_complete,
+-      COUNTIF(
+-        event_type = 'USER_MESSAGE_RECEIVED' AND message_text IS NOT NULL
+-      ) > 0 AS has_user_message,
+-      COUNTIF(is_function_response) > 0 AS has_function_response,
+-      ARRAY_AGG(
+-        IF(
+-          event_content IS NULL,
+-          NULL,
+-          JSON_OBJECT(
+-            'author', event_author,
+-            'content', event_content,
+-            'event_time',
+-            FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp)
+-          )
+-        )
+-        IGNORE NULLS
+-        ORDER BY timestamp, event_seq, event_id
+-      ) AS events
+-    FROM
+-      trace_events
+-    GROUP BY
+-      session_id,
+-      invocation_id
+-  ),
+-  turns AS (
+-    SELECT
+-      *,
+-      COALESCE(first_root_agent_name, first_agent) AS root_agent,
+-      ROW_NUMBER() OVER (
+-        PARTITION BY session_id
+-        ORDER BY turn_start_timestamp, invocation_id
+-      ) - 1 AS turn_index,
+-      IF(
+-        COALESCE(ARRAY_LENGTH(events), 0) > 0, TO_JSON(events), JSON_ARRAY()
+-      ) AS events_json,
+-      (
+-        has_user_message
+-        AND is_complete
+-        AND COALESCE(ARRAY_LENGTH(events), 0) > 0
+-      ) AS eval_ready,
+-      (
+-        (
+-          has_user_message
+-          OR (
+-            has_function_response
+-            AND COALESCE(
+-              LAG(is_paused) OVER (
+-                PARTITION BY session_id
+-                ORDER BY turn_start_timestamp, invocation_id
+-              ),
+-              FALSE
+-            )
+-          )
+-        )
+-        AND (
+-          is_complete
+-          OR (
+-            is_paused
+-            AND COALESCE(
+-              LEAD(has_function_response) OVER (
+-                PARTITION BY session_id
+-                ORDER BY turn_start_timestamp, invocation_id
+-              ),
+-              FALSE
+-            )
+-          )
+-        )
+-        AND COALESCE(ARRAY_LENGTH(events), 0) > 0
+-      ) AS session_turn_eval_ready
+-    FROM
+-      turn_rollup
+-  ),
+-  agent_rows AS (
+-    SELECT
+-      session_id,
+-      invocation_id,
+-      agent AS agent_id,
+-      timestamp,
+-      IF(
+-        event_type = 'AGENT_STARTING',
+-        COALESCE(
+-          JSON_VALUE(content, '$.text_summary'),
+-          IF(
+-            REGEXP_CONTAINS(
+-              JSON_VALUE(content, '$'),
+-              r'^(?:<(?:function|bound method) |<.+ at 0x[0-9a-fA-F]+>|functools\\.partial\\()'
+-            ),
+-            NULL,
+-            JSON_VALUE(content, '$')
+-          ),
+-          JSON_VALUE(attributes, '$.static_instruction')
+-        ),
+-        NULL
+-      ) AS instruction,
+-      IF(
+-        event_type = 'AGENT_STARTING',
+-        JSON_VALUE(attributes, '$.agent_description'),
+-        NULL
+-      ) AS description,
+-      IF(
+-        event_type = 'AGENT_STARTING'
+-        AND JSON_TYPE(JSON_QUERY(attributes, '$.sub_agents')) = 'array',
+-        JSON_QUERY(attributes, '$.sub_agents'),
+-        NULL
+-      ) AS sub_agents,
+-      IF(
+-        event_type = 'LLM_REQUEST'
+-        AND JSON_TYPE(JSON_QUERY(attributes, '$.tools')) = 'array',
+-        JSON_QUERY(attributes, '$.tools'),
+-        NULL
+-      ) AS tool_declarations
+-    FROM
+-      raw_events
+-    WHERE
+-      agent IS NOT NULL
+-  ),
+-  agent_latest AS (
+-    SELECT
+-      {scope_columns},
+-      agent_id,
+-      ARRAY_AGG(
+-        instruction IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+-      )[SAFE_OFFSET(0)] AS instruction,
+-      ARRAY_AGG(
+-        description IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+-      )[SAFE_OFFSET(0)] AS description,
+-      ARRAY_AGG(
+-        sub_agents IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+-      )[SAFE_OFFSET(0)] AS sub_agents,
+-      ARRAY_AGG(
+-        tool_declarations IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+-      )[SAFE_OFFSET(0)] AS tool_declarations
+-    FROM
+-      agent_rows
+-    GROUP BY
+-      {scope_columns},
+-      agent_id
+-  ),
+-  agent_tool_declarations AS (
+-    SELECT
+-      {scope_columns},
+-      agent_id,
+-      ARRAY_AGG(
+-        IF(
+-          JSON_TYPE(JSON_QUERY(declaration, '$.parameters')) = 'object',
+-          JSON_OBJECT(
+-            'name', JSON_VALUE(declaration, '$.name'),
+-            'description',
+-            COALESCE(JSON_VALUE(declaration, '$.description'), ''),
+-            'parameters_json_schema', JSON_QUERY(declaration, '$.parameters')
+-          ),
+-          JSON_OBJECT(
+-            'name', JSON_VALUE(declaration, '$.name'),
+-            'description',
+-            COALESCE(JSON_VALUE(declaration, '$.description'), '')
+-          )
+-        )
+-        ORDER BY declaration_offset
+-      ) AS function_declarations
+-    FROM
+-      agent_latest,
+-      UNNEST(JSON_QUERY_ARRAY(tool_declarations)) AS declaration
+-        WITH OFFSET AS declaration_offset
+-    WHERE
+-      JSON_VALUE(declaration, '$.name') IS NOT NULL
+-    GROUP BY
+-      {scope_columns},
+-      agent_id
+-  ),
+-  session_agent_prompts AS (
+-    SELECT
+-      session_id,
+-      agent AS agent_id,
+-      ARRAY_AGG(
+-        IF(
+-          JSON_TYPE(JSON_QUERY(content, '$.system_prompt')) = 'string'
+-            AND TRIM(JSON_VALUE(content, '$.system_prompt')) != '',
+-          JSON_VALUE(content, '$.system_prompt'),
+-          NULL
+-        )
+-        IGNORE NULLS
+-        ORDER BY timestamp, event_id
+-        LIMIT 1
+-      )[SAFE_OFFSET(0)] AS logged_system_prompt
+-    FROM
+-      raw_events
+-    WHERE
+-      event_type = 'LLM_REQUEST'
+-      AND agent IS NOT NULL
+-    GROUP BY
+-      session_id,
+-      agent
+-  ),
+-  agent_configs AS (
+-    SELECT
+-      {scope_columns},
+-      agent_id,
+-      JSON_OBJECT(
+-        'agent_id', agent_id,
+-        'instruction',
+-        COALESCE(NULLIF(instruction, ''), logged_system_prompt, ''),
+-        'description', COALESCE(description, ''),
+-        'sub_agents', COALESCE(sub_agents, JSON_ARRAY()),
+-        'tools', IF(
+-          function_declarations IS NULL,
+-          JSON_ARRAY(),
+-          JSON_ARRAY(
+-            JSON_OBJECT(
+-              'function_declarations', TO_JSON(function_declarations)
+-            )
+-          )
+-        )
+-      ) AS agent_config
+-    FROM
+-      agent_latest
+-    LEFT JOIN
+-      session_agent_prompts
+-      USING (session_id, agent_id)
+-    LEFT JOIN
+-      agent_tool_declarations
+-      USING ({scope_columns}, agent_id)
+-  ),
+-  agent_maps AS (
+-    SELECT
+-      {scope_columns},
+-      JSON_OBJECT(
+-        ARRAY_AGG(agent_id ORDER BY agent_id),
+-        ARRAY_AGG(agent_config ORDER BY agent_id)
+-      ) AS agents
+-    FROM
+-      agent_configs
+-    GROUP BY
+-      {scope_columns}
+-  )"""
+-
+-_EVAL_SESSION_VIEW_SQL_TEMPLATE = """\
+-CREATE OR REPLACE VIEW `{view_ref}` AS
+-{ctes},
+-  session_rollup AS (
+-    SELECT
+-      session_id,
+-      ARRAY_AGG(
+-        user_id IGNORE NULLS ORDER BY turn_start_timestamp LIMIT 1
+-      )[SAFE_OFFSET(0)] AS user_id,
+-      COALESCE(
+-        ARRAY_AGG(
+-          first_root_agent_name IGNORE NULLS
+-          ORDER BY turn_start_timestamp
+-          LIMIT 1
+-        )[SAFE_OFFSET(0)],
+-        ARRAY_AGG(
+-          first_agent IGNORE NULLS ORDER BY turn_start_timestamp LIMIT 1
+-        )[SAFE_OFFSET(0)]
+-      ) AS root_agent,
+-      MIN(turn_start_timestamp) AS session_start_timestamp,
+-      MAX(turn_end_timestamp) AS session_end_timestamp,
+-      COUNT(DISTINCT invocation_id) AS turn_count,
+-      SUM(tool_call_count) AS tool_call_count,
+-      SUM(tool_error_count) AS tool_error_count,
+-      SUM(llm_error_count) AS llm_error_count,
+-      SUM(agent_error_count) AS agent_error_count,
+-      LOGICAL_OR(has_error) AS has_error,
+-      LOGICAL_OR(has_truncated_content) AS has_truncated_content,
+-      LOGICAL_OR(has_tool_loop) AS has_tool_loop,
+-      MAX(max_consecutive_identical_tool_calls)
+-        AS max_consecutive_identical_tool_calls,
+-      ARRAY_CONCAT_AGG(distinct_tools_used) AS tools_used_by_turn,
+-      SUM(total_prompt_tokens) AS total_prompt_tokens,
+-      SUM(total_completion_tokens) AS total_completion_tokens,
+-      SUM(total_tokens) AS total_tokens,
+-      SUM(turn_latency_ms) AS total_latency_ms,
+-      LOGICAL_AND(session_turn_eval_ready) AS eval_ready,
+-      ARRAY_AGG(
+-        JSON_OBJECT(
+-          'turn_index', turn_index,
+-          'turn_id', invocation_id,
+-          'events', events_json
+-        )
+-        ORDER BY turn_index
+-      ) AS turn_traces
+-    FROM
+-      turns
+-    GROUP BY
+-      session_id
++# The eval SQL templates live in ``bigquery_agent_analytics_sql/``, the one
++# copy of that SQL, which services that cannot import this module embed and
++# run too.  Each file is a block of ``--`` comment lines (the license and the
++# substitution contract), a blank line, and then the template, which has
++# ``{name}`` placeholders and no doubled braces, so ``str.format`` and any
++# other textual replacement give the same SQL.  The builders below load a
++# template with ``_load_eval_sql_template``, which drops the header, and
++# format it.
++_EVAL_SQL_DIRNAME = "bigquery_agent_analytics_sql"
++
++
++def _read_eval_sql_file(filename: str) -> str:
++  """Reads a file of ``bigquery_agent_analytics_sql/`` beside this module.
++
++  The directory is looked up beside this file's unresolved path first: a build
++  may link this file and the templates into one tree, as Blaze does with
++  runfiles that point into its content-addressed cache, and the target of a
++  link has no neighbours there.  It is then looked up beside the resolved
++  path, for a checkout that links this file alone, and last among the
++  package's resources, for an install that keeps them in an archive.
++
++  Args:
++    filename: The bare file name.
++
++  Returns:
++    The text of the file.  It is read in text mode, which turns the CRLF line
++    breaks of a Windows checkout into newlines.
++
++  Raises:
++    OSError: The file cannot be found or read.
++  """
++  module_path = pathlib.Path(os.path.abspath(__file__))
++  for directory in (module_path.parent, module_path.resolve().parent):
++    path = directory / _EVAL_SQL_DIRNAME / filename
++    if path.is_file():
++      return path.read_text(encoding="utf-8")
++  resource = (
++      importlib.resources.files(__package__ or "google.adk.plugins")
++      .joinpath(_EVAL_SQL_DIRNAME)
++      .joinpath(filename)
++  )
++  if resource.is_file():
++    return resource.read_text(encoding="utf-8")
++  raise FileNotFoundError(
++      f"Cannot find {_EVAL_SQL_DIRNAME}/{filename} beside {__file__} or among"
++      " the package's resources."
+   )
+-SELECT
+-  s.session_id AS session_id,
+-  s.user_id AS user_id,
+-  s.root_agent AS root_agent,
+-  s.session_start_timestamp AS session_start_timestamp,
+-  s.session_end_timestamp AS session_end_timestamp,
+-  s.turn_count AS turn_count,
+-  s.tool_call_count AS tool_call_count,
+-  s.tool_error_count AS tool_error_count,
+-  s.llm_error_count AS llm_error_count,
+-  s.agent_error_count AS agent_error_count,
+-  s.has_error AS has_error,
+-  s.has_truncated_content AS has_truncated_content,
+-  s.has_tool_loop AS has_tool_loop,
+-  s.max_consecutive_identical_tool_calls
+-    AS max_consecutive_identical_tool_calls,
+-  ARRAY(
+-    SELECT DISTINCT tool FROM UNNEST(s.tools_used_by_turn) AS tool ORDER BY tool
+-  ) AS distinct_tools_used,
+-  s.total_prompt_tokens AS total_prompt_tokens,
+-  s.total_completion_tokens AS total_completion_tokens,
+-  s.total_tokens AS total_tokens,
+-  s.total_latency_ms AS total_latency_ms,
+-  s.eval_ready AS eval_ready,
+-  JSON_OBJECT(
+-    'agents', COALESCE(m.agents, JSON_OBJECT()),
+-    'turns', TO_JSON(s.turn_traces)
+-  ) AS trace
+-FROM
+-  session_rollup AS s
+-LEFT JOIN
+-  agent_maps AS m
+-  ON m.session_id = s.session_id
+-"""
+ 
+-_EVAL_TURN_VIEW_SQL_TEMPLATE = """\
+-CREATE OR REPLACE VIEW `{view_ref}` AS
+-{ctes}
+-SELECT
+-  t.session_id AS session_id,
+-  t.invocation_id AS invocation_id,
+-  t.turn_index AS turn_index,
+-  t.user_id AS user_id,
+-  t.root_agent AS root_agent,
+-  t.turn_start_timestamp AS turn_start_timestamp,
+-  t.turn_end_timestamp AS turn_end_timestamp,
+-  t.tool_call_count AS tool_call_count,
+-  t.tool_error_count AS tool_error_count,
+-  t.llm_error_count AS llm_error_count,
+-  t.agent_error_count AS agent_error_count,
+-  t.has_error AS has_error,
+-  t.has_truncated_content AS has_truncated_content,
+-  t.has_tool_loop AS has_tool_loop,
+-  t.max_consecutive_identical_tool_calls
+-    AS max_consecutive_identical_tool_calls,
+-  t.distinct_tools_used AS distinct_tools_used,
+-  t.total_prompt_tokens AS total_prompt_tokens,
+-  t.total_completion_tokens AS total_completion_tokens,
+-  t.total_tokens AS total_tokens,
+-  t.turn_latency_ms AS turn_latency_ms,
+-  t.eval_ready AS eval_ready,
+-  JSON_OBJECT(
+-    'agents', COALESCE(m.agents, JSON_OBJECT()),
+-    'turns', JSON_ARRAY(
+-      JSON_OBJECT(
+-        'turn_index', 0,
+-        'turn_id', t.invocation_id,
+-        'events', t.events_json
+-      )
++
++@functools.lru_cache(maxsize=None)
++def _load_eval_sql_template(filename: str) -> str:
++  """Loads an eval SQL template of ``bigquery_agent_analytics_sql/``.
++
++  A template file is a block of ``--`` comment lines (the license and the
++  substitution contract), a blank line, and then the template.  The header is
++  dropped: it names the placeholders, so it must not be formatted.  Each file
++  is read once.
++
++  Args:
++    filename: The bare file name, such as ``eval_view_ctes_v1.sql``.
++
++  Returns:
++    The template text that follows the header.
++
++  Raises:
++    OSError: The file cannot be found or read.
++    ValueError: ``filename`` is not a bare file name, or the file does not
++      begin with a block of ``--`` comment lines and a blank line.
++  """
++  if (
++      not filename
++      or filename in {".", ".."}
++      or pathlib.PurePath(filename).name != filename
++  ):
++    raise ValueError(f"filename must be a bare file name; got {filename!r}.")
++  text = _read_eval_sql_file(filename)
++  header, separator, template = text.partition("\n\n")
++  header_lines = header.splitlines()
++  if not (
++      separator
++      and header_lines
++      and all(line.startswith("--") for line in header_lines)
++  ):
++    raise ValueError(
++        f"{filename} must begin with a block of '--' comment lines (the"
++        " license header) and a blank line."
+     )
+-  ) AS trace
+-FROM
+-  turns AS t
+-LEFT JOIN
+-  agent_maps AS m
+-  ON m.session_id = t.session_id AND m.invocation_id = t.invocation_id
+-"""
++  return template
++
++
++# A character that cannot be part of the table name that the eval SQL quotes in
++# backticks: a backtick would end the name early, a backslash would start an
++# escape sequence, and a control or line-break character would split it.  A
++# space is legal: BigQuery allows one in a table name.
++_EVAL_TABLE_ID_UNQUOTABLE_RE = re.compile(
++    r"[`\\\x00-\x1f\x7f-\x9f\u2028\u2029]"
++)
+ 
+ 
+ def _eval_view_dataset_ref(
+-    full_table_id: str, denied_columns: frozenset[str]
++    full_table_id: str,
++    denied_columns: frozenset[str],
++    view_prefix: str = "v",
+ ) -> str:
+   """Validates the eval view inputs and returns the table's dataset ref."""
+   if "content" in denied_columns:
+@@ -6280,6 +5627,17 @@ def _eval_view_dataset_ref(
+         "full_table_id must be a dataset-qualified table name such as"
+         f" 'project.dataset.table'; got {full_table_id!r}."
+     )
++  if _EVAL_TABLE_ID_UNQUOTABLE_RE.search(full_table_id):
++    raise ValueError(
++        "full_table_id must not contain a backtick, backslash, control or"
++        " line-break character, because the SQL quotes it in backticks; got"
++        f" {full_table_id!r}."
++    )
++  if not view_prefix or _EVAL_TABLE_ID_UNQUOTABLE_RE.search(view_prefix):
++    raise ValueError(
++        "view_prefix must be a non-empty string without a backtick, backslash,"
++        f" control or line-break character; got {view_prefix!r}."
++    )
+   return dataset_ref
+ 
+ 
+@@ -6295,8 +5653,14 @@ def _build_eval_view_ctes(
+       empty array or NULL JSON, so the SQL never references it.
+     scope_columns: The columns that scope ``trace.agents``: ``session_id``
+       for the session view, ``session_id, invocation_id`` for the turn view.
++
++  Returns:
++    The ``WITH`` clause, without a trailing newline.
++
++  Raises:
++    OSError: The template file cannot be found or read.
+   """
+-  return _EVAL_VIEW_CTES_SQL.format(
++  ctes = _load_eval_sql_template("eval_view_ctes_v1.sql").format(
+       full_table_id=full_table_id,
+       content_parts_column=(
+           "ARRAY<STRUCT<part_index INT64, mime_type STRING, text STRING,"
+@@ -6316,6 +5680,9 @@ def _build_eval_view_ctes(
+       ),
+       scope_columns=scope_columns,
+   )
++  # The template ends in a newline, as its file does; the view templates
++  # continue the chain after it.
++  return ctes.rstrip("\n")
+ 
+ 
+ def _build_eval_session_view_sql(
+@@ -6338,10 +5705,14 @@ def _build_eval_session_view_sql(
+     A ``CREATE OR REPLACE VIEW`` statement.
+ 
+   Raises:
+-    ValueError: ``content`` is denied, or ``full_table_id`` has no dataset.
++    ValueError: ``content`` is denied, ``full_table_id`` has no dataset or
++      has a backtick, backslash, control or line-break character, or
++      ``view_prefix`` is empty or has one of those characters.
+   """
+-  dataset_ref = _eval_view_dataset_ref(full_table_id, denied_columns)
+-  return _EVAL_SESSION_VIEW_SQL_TEMPLATE.format(
++  dataset_ref = _eval_view_dataset_ref(
++      full_table_id, denied_columns, view_prefix
++  )
++  return _load_eval_sql_template("eval_session_view_v1.sql").format(
+       view_ref=f"{dataset_ref}.{view_prefix}_eval_session",
+       ctes=_build_eval_view_ctes(full_table_id, denied_columns, "session_id"),
+   )
+@@ -6369,10 +5740,14 @@ def _build_eval_turn_view_sql(
+     A ``CREATE OR REPLACE VIEW`` statement.
+ 
+   Raises:
+-    ValueError: ``content`` is denied, or ``full_table_id`` has no dataset.
++    ValueError: ``content`` is denied, ``full_table_id`` has no dataset or
++      has a backtick, backslash, control or line-break character, or
++      ``view_prefix`` is empty or has one of those characters.
+   """
+-  dataset_ref = _eval_view_dataset_ref(full_table_id, denied_columns)
+-  return _EVAL_TURN_VIEW_SQL_TEMPLATE.format(
++  dataset_ref = _eval_view_dataset_ref(
++      full_table_id, denied_columns, view_prefix
++  )
++  return _load_eval_sql_template("eval_turn_view_v1.sql").format(
+       view_ref=f"{dataset_ref}.{view_prefix}_eval_turn",
+       ctes=_build_eval_view_ctes(
+           full_table_id, denied_columns, "session_id, invocation_id"
+@@ -6575,9 +5950,6 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
+       else:
+         logger.warning(f"Unknown configuration parameter: {key}")
+ 
+-    if not self.config.view_prefix:
+-      raise ValueError("view_prefix must be a non-empty string.")
+-
+     # Pre-parse the custom_metadata allowlist into exact keys + prefixes.
+     self._custom_metadata_exact, self._custom_metadata_prefixes = (
+         _parse_custom_metadata_allowlist(self.config.custom_metadata_allowlist)
+@@ -6605,6 +5977,17 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
+       self._validate_eval_view_config(from_init=True)
+ 
+     self.table_id = table_id or self.config.table_id
++    for name, value in (
++        ("project_id", self.project_id),
++        ("dataset_id", self.dataset_id),
++        ("table_id", self.table_id),
++        ("view_prefix", self.config.view_prefix),
++    ):
++      if not value or _EVAL_TABLE_ID_UNQUOTABLE_RE.search(value):
++        raise ValueError(
++            f"{name} must be a non-empty string without a backtick, backslash,"
++            f" control or line-break character; got {value!r}."
++        )
+     self.location = location
+ 
+     self._surface = _get_telemetry_surface()
+diff --git a/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_session_view_v1.sql b/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_session_view_v1.sql
+new file mode 100644
+index 00000000..24fafb37
+--- /dev/null
++++ b/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_session_view_v1.sql
+@@ -0,0 +1,122 @@
++-- Copyright 2026 Google LLC
++--
++-- Licensed under the Apache License, Version 2.0 (the "License");
++-- you may not use this file except in compliance with the License.
++-- You may obtain a copy of the License at
++--
++--     http://www.apache.org/licenses/LICENSE-2.0
++--
++-- Unless required by applicable law or agreed to in writing, software
++-- distributed under the License is distributed on an "AS IS" BASIS,
++-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++-- See the License for the specific language governing permissions and
++-- limitations under the License.
++--
++-- Eval session view of the BigQuery Agent Analytics plugin: one row per
++-- session, with the session's AgentData trace and its metrics.
++--
++-- Substitution contract: strip this header (everything up to the first blank
++-- line), then replace each placeholder named below, a name in single braces,
++-- with plain text.  Strip it first: the header names the placeholders, and a
++-- value that spans lines would break out of its comment.  The template has no
++-- doubled braces and declares no query parameters, so Python's str.format and
++-- any other textual replacement produce the same SQL.
++--
++-- Placeholders and their legal values:
++--
++-- {view_ref}
++--     The view to create, as project.dataset.view_name.  The template wraps it
++--     in backticks, so it has no backtick, backslash, control or line-break
++--     character.
++-- {ctes}
++--     The text of eval_view_ctes_v1.sql after its header, with its
++--     placeholders replaced and session_id as its scope columns: a WITH clause
++--     that ends after its last CTE, with no trailing comma, which this
++--     template continues.  That file lists its placeholders.
++--
++-- Versioning: the _v1 in the file name is the version of this contract.  A
++-- backward-compatible fix, which keeps the placeholders and the output
++-- columns, edits the file in place; a change to either needs a new _v2 file.
++
++CREATE OR REPLACE VIEW `{view_ref}` AS
++{ctes},
++  -- One row per session, rolled up from its turns.
++  SessionRollup AS (
++    SELECT
++      session_id,
++      ARRAY_AGG(
++        user_id IGNORE NULLS ORDER BY turn_start_timestamp LIMIT 1
++      )[SAFE_OFFSET(0)] AS user_id,
++      COALESCE(
++        ARRAY_AGG(
++          first_root_agent_name IGNORE NULLS
++          ORDER BY turn_start_timestamp
++          LIMIT 1
++        )[SAFE_OFFSET(0)],
++        ARRAY_AGG(
++          first_agent IGNORE NULLS ORDER BY turn_start_timestamp LIMIT 1
++        )[SAFE_OFFSET(0)]
++      ) AS root_agent,
++      MIN(turn_start_timestamp) AS session_start_timestamp,
++      MAX(turn_end_timestamp) AS session_end_timestamp,
++      COUNT(DISTINCT invocation_id) AS turn_count,
++      SUM(tool_call_count) AS tool_call_count,
++      SUM(tool_error_count) AS tool_error_count,
++      SUM(llm_error_count) AS llm_error_count,
++      SUM(agent_error_count) AS agent_error_count,
++      LOGICAL_OR(has_error) AS has_error,
++      LOGICAL_OR(has_truncated_content) AS has_truncated_content,
++      LOGICAL_OR(has_tool_loop) AS has_tool_loop,
++      MAX(max_consecutive_identical_tool_calls)
++        AS max_consecutive_identical_tool_calls,
++      ARRAY_CONCAT_AGG(distinct_tools_used) AS tools_used_by_turn,
++      SUM(total_prompt_tokens) AS total_prompt_tokens,
++      SUM(total_completion_tokens) AS total_completion_tokens,
++      SUM(total_tokens) AS total_tokens,
++      SUM(turn_latency_ms) AS total_latency_ms,
++      LOGICAL_AND(session_turn_eval_ready) AS eval_ready,
++      ARRAY_AGG(
++        JSON_OBJECT(
++          'turn_index', turn_index,
++          'turn_id', invocation_id,
++          'events', events_json
++        )
++        ORDER BY turn_index
++      ) AS turn_traces
++    FROM
++      Turns
++    GROUP BY
++      session_id
++  )
++SELECT
++  s.session_id,
++  s.user_id,
++  s.root_agent,
++  s.session_start_timestamp,
++  s.session_end_timestamp,
++  s.turn_count,
++  s.tool_call_count,
++  s.tool_error_count,
++  s.llm_error_count,
++  s.agent_error_count,
++  s.has_error,
++  s.has_truncated_content,
++  s.has_tool_loop,
++  s.max_consecutive_identical_tool_calls,
++  ARRAY(
++    SELECT DISTINCT tool FROM UNNEST(s.tools_used_by_turn) AS tool ORDER BY tool
++  ) AS distinct_tools_used,
++  s.total_prompt_tokens,
++  s.total_completion_tokens,
++  s.total_tokens,
++  s.total_latency_ms,
++  s.eval_ready,
++  JSON_OBJECT(
++    'agents', COALESCE(m.agents, JSON_OBJECT()),
++    'turns', TO_JSON(s.turn_traces)
++  ) AS trace
++FROM
++  SessionRollup AS s
++LEFT JOIN
++  AgentMaps AS m
++  ON m.session_id = s.session_id;
+diff --git a/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_turn_view_v1.sql b/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_turn_view_v1.sql
+new file mode 100644
+index 00000000..5629ca25
+--- /dev/null
++++ b/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_turn_view_v1.sql
+@@ -0,0 +1,82 @@
++-- Copyright 2026 Google LLC
++--
++-- Licensed under the Apache License, Version 2.0 (the "License");
++-- you may not use this file except in compliance with the License.
++-- You may obtain a copy of the License at
++--
++--     http://www.apache.org/licenses/LICENSE-2.0
++--
++-- Unless required by applicable law or agreed to in writing, software
++-- distributed under the License is distributed on an "AS IS" BASIS,
++-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++-- See the License for the specific language governing permissions and
++-- limitations under the License.
++--
++-- Eval turn view of the BigQuery Agent Analytics plugin: one row per
++-- (session_id, invocation_id) turn, with the turn's AgentData trace and its
++-- metrics.  An agent's instruction in a turn comes from its latest
++-- AGENT_STARTING event in that turn, and falls back to the first system prompt
++-- that its session logged for the agent.
++--
++-- Substitution contract: strip this header (everything up to the first blank
++-- line), then replace each placeholder named below, a name in single braces,
++-- with plain text.  Strip it first: the header names the placeholders, and a
++-- value that spans lines would break out of its comment.  The template has no
++-- doubled braces and declares no query parameters, so Python's str.format and
++-- any other textual replacement produce the same SQL.
++--
++-- Placeholders and their legal values:
++--
++-- {view_ref}
++--     The view to create, as project.dataset.view_name.  The template wraps it
++--     in backticks, so it has no backtick, backslash, control or line-break
++--     character.
++-- {ctes}
++--     The text of eval_view_ctes_v1.sql after its header, with its
++--     placeholders replaced and session_id, invocation_id as its scope
++--     columns: a WITH clause that ends after its last CTE, with no trailing
++--     comma, which this template continues.  That file lists its placeholders.
++--
++-- Versioning: the _v1 in the file name is the version of this contract.  A
++-- backward-compatible fix, which keeps the placeholders and the output
++-- columns, edits the file in place; a change to either needs a new _v2 file.
++
++CREATE OR REPLACE VIEW `{view_ref}` AS
++{ctes}
++SELECT
++  t.session_id,
++  t.invocation_id,
++  t.turn_index,
++  t.user_id,
++  t.root_agent,
++  t.turn_start_timestamp,
++  t.turn_end_timestamp,
++  t.tool_call_count,
++  t.tool_error_count,
++  t.llm_error_count,
++  t.agent_error_count,
++  t.has_error,
++  t.has_truncated_content,
++  t.has_tool_loop,
++  t.max_consecutive_identical_tool_calls,
++  t.distinct_tools_used,
++  t.total_prompt_tokens,
++  t.total_completion_tokens,
++  t.total_tokens,
++  t.turn_latency_ms,
++  t.eval_ready,
++  JSON_OBJECT(
++    'agents', COALESCE(m.agents, JSON_OBJECT()),
++    'turns', JSON_ARRAY(
++      JSON_OBJECT(
++        'turn_index', 0,
++        'turn_id', t.invocation_id,
++        'events', t.events_json
++      )
++    )
++  ) AS trace
++FROM
++  Turns AS t
++LEFT JOIN
++  AgentMaps AS m
++  ON m.session_id = t.session_id AND m.invocation_id = t.invocation_id;
+diff --git a/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_view_ctes_v1.sql b/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_view_ctes_v1.sql
+new file mode 100644
+index 00000000..1cc381a6
+--- /dev/null
++++ b/src/google/adk/plugins/bigquery_agent_analytics_sql/eval_view_ctes_v1.sql
+@@ -0,0 +1,726 @@
++-- Copyright 2026 Google LLC
++--
++-- Licensed under the Apache License, Version 2.0 (the "License");
++-- you may not use this file except in compliance with the License.
++-- You may obtain a copy of the License at
++--
++--     http://www.apache.org/licenses/LICENSE-2.0
++--
++-- Unless required by applicable law or agreed to in writing, software
++-- distributed under the License is distributed on an "AS IS" BASIS,
++-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++-- See the License for the specific language governing permissions and
++-- limitations under the License.
++--
++-- Shared CTE chain of the BigQuery Agent Analytics eval session and eval turn
++-- views.  It rebuilds the events of each session or turn into an AgentData
++-- trace and the metrics beside it; the view templates continue it.
++--
++-- Substitution contract: strip this header (everything up to the first blank
++-- line), then replace each placeholder named below, a name in single braces,
++-- with plain text.  Strip it first: the header names the placeholders, and a
++-- value that spans lines would break out of its comment.  The template has no
++-- doubled braces and declares no query parameters, so Python's str.format and
++-- any other textual replacement produce the same SQL.
++--
++-- Placeholders and their legal values:
++--
++-- {full_table_id}
++--     The events table as project.dataset.table.  The template wraps it in
++--     backticks, so it has no backtick, backslash, control or line-break
++--     character.
++-- {content_parts_column}
++--     content_parts, or, when that column is withheld from the reader,
++--     ARRAY<STRUCT<part_index INT64, mime_type STRING, text STRING,
++--     part_attributes STRING, storage_mode STRING>>[] AS content_parts.
++-- {attributes_column}
++--     attributes, or CAST(NULL AS JSON) AS attributes when it is withheld.
++-- {latency_ms_column}
++--     latency_ms, or CAST(NULL AS JSON) AS latency_ms when it is withheld.
++-- {scope_columns}
++--     session_id for one trace per session, or session_id, invocation_id for
++--     one trace per turn.
++--
++-- Versioning: the _v1 in the file name is the version of this contract.  A
++-- backward-compatible fix, which keeps the placeholders and the output
++-- columns, edits the file in place; a change to either needs a new _v2 file.
++
++WITH
++  -- The events of the sessions to read, one row per event.  Every later step
++  -- reads these rows rather than the table, so a filter here narrows them all.
++  RawEvents AS (
++    SELECT
++      timestamp,
++      event_id,
++      event_type,
++      agent,
++      session_id,
++      invocation_id,
++      user_id,
++      content,
++      {content_parts_column},
++      {attributes_column},
++      {latency_ms_column},
++      status,
++      error_message,
++      is_truncated
++    FROM
++      `{full_table_id}`
++    WHERE
++      session_id IS NOT NULL
++      AND invocation_id IS NOT NULL
++  ),
++  -- Each event with the fields that later steps read parsed out of its JSON
++  -- payload: its author, the tool name and args, the user text, the model
++  -- response before it is unwrapped, and the token and latency numbers.
++  TypedEvents AS (
++    SELECT
++      *,
++      COALESCE(
++        agent, JSON_VALUE(attributes, '$.root_agent_name'), 'root_agent'
++      ) AS author,
++      JSON_VALUE(content, '$.tool') AS tool_name,
++      TO_JSON_STRING(JSON_QUERY(content, '$.args')) AS tool_args_json,
++      CASE
++        WHEN event_type != 'USER_MESSAGE_RECEIVED' THEN NULL
++        WHEN COALESCE(ARRAY_LENGTH(content_parts), 0) > 0 THEN (
++          SELECT
++            STRING_AGG(p.text, '\n' ORDER BY p.part_index)
++          FROM
++            UNNEST(content_parts) AS p
++          WHERE
++            p.mime_type = 'text/plain'
++            AND COALESCE(p.storage_mode, 'INLINE') = 'INLINE'
++            AND COALESCE(
++              p.part_attributes, TO_JSON_STRING(JSON_OBJECT())
++            ) = TO_JSON_STRING(JSON_OBJECT())
++            AND p.text IS NOT NULL
++            AND p.text NOT IN ('', '[BINARY DATA]', '[UPLOAD FAILED]')
++        )
++        WHEN NOT REGEXP_CONTAINS(
++          COALESCE(
++            JSON_VALUE(content, '$.text_summary'),
++            JSON_VALUE(content, '$'),
++            ''
++          ),
++          r'^Function response: '
++        ) THEN NULLIF(
++          COALESCE(
++            JSON_VALUE(content, '$.text_summary'), JSON_VALUE(content, '$')
++          ),
++          ''
++        )
++        ELSE NULL
++      END AS message_text,
++      (
++        event_type = 'USER_MESSAGE_RECEIVED'
++        AND (
++          REGEXP_CONTAINS(
++            COALESCE(
++              JSON_VALUE(content, '$.text_summary'),
++              JSON_VALUE(content, '$'),
++              ''
++            ),
++            r'^Function response: '
++          )
++          OR EXISTS(
++            SELECT 1
++            FROM UNNEST(content_parts) AS p
++            WHERE
++              JSON_QUERY(p.part_attributes, '$.function_response')
++              IS NOT NULL
++          )
++        )
++      ) AS is_function_response,
++      IF(
++        event_type = 'AGENT_RESPONSE',
++        COALESCE(
++          IF(
++            JSON_TYPE(JSON_QUERY(content, '$.text_summary')) = 'string'
++              AND TRIM(JSON_VALUE(content, '$.text_summary')) != '',
++            JSON_VALUE(content, '$.text_summary'),
++            NULL
++          ),
++          NULLIF(JSON_VALUE(content, '$.response'), ''),
++          IF(
++            JSON_TYPE(JSON_QUERY(content, '$.response'))
++              IN ('object', 'array'),
++            TO_JSON_STRING(JSON_QUERY(content, '$.response')),
++            NULL
++          )
++        ),
++        NULL
++      ) AS formatted_response,
++      (
++        event_type = 'LLM_RESPONSE'
++        AND (
++          JSON_VALUE(attributes, '$.finish_reason') IS NOT NULL
++          OR JSON_VALUE(attributes, '$.cache_type') IS NOT NULL
++        )
++      ) AS is_final_llm_response,
++      SAFE_CAST(JSON_VALUE(content, '$.usage.total') AS INT64) AS usage_total,
++      SAFE_CAST(JSON_VALUE(content, '$.usage.prompt') AS INT64)
++        AS usage_prompt,
++      SAFE_CAST(JSON_VALUE(content, '$.usage.completion') AS INT64)
++        AS usage_completion,
++      SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms
++    FROM
++      RawEvents
++  ),
++  -- Marks the real tool calls and unwraps the text of each model response.
++  -- A transfer is not a tool call.
++  ResponseEvents AS (
++    SELECT
++      *,
++      (
++        event_type = 'TOOL_STARTING'
++        AND COALESCE(tool_name, '') != 'transfer_to_agent'
++      ) AS is_tool_call,
++      -- The text parts that _format_content renders become plain text, and a
++      -- response with any other part has no text.
++      CASE
++        WHEN
++          REGEXP_CONTAINS(formatted_response, r"(?s)^text: '.*'$")
++          AND NOT REGEXP_CONTAINS(
++            formatted_response,
++            r' [|] (?:call: |resp: |Executable code |Code execution result )'
++          )
++          AND NOT REGEXP_CONTAINS(formatted_response, r' [|] other(?: [|] |$)')
++          THEN NULLIF(
++            REGEXP_REPLACE(
++              REGEXP_REPLACE(formatted_response, r"^text: '|'$", ''),
++              r"' [|] text: '",
++              CHR(10)
++            ),
++            ''
++          )
++        WHEN
++          NOT REGEXP_CONTAINS(
++            formatted_response,
++            r'^(?:call: |resp: |Executable code |Code execution result )'
++          )
++          AND NOT REGEXP_CONTAINS(
++            formatted_response, r"^(?:None$|text: '|other(?: [|] |$))"
++          )
++          THEN NULLIF(formatted_response, '')
++        ELSE NULL
++      END AS response_text
++    FROM
++      TypedEvents
++  ),
++  -- Adds two marks to each event: whether its turn has a final model
++  -- response, which picks the rows that count tokens, and the island number
++  -- that a run of consecutive identical tool calls shares.
++  AnnotatedEvents AS (
++    SELECT
++      *,
++      LOGICAL_OR(is_final_llm_response) OVER (
++        PARTITION BY session_id, invocation_id
++      ) AS turn_has_final_llm_response,
++      ROW_NUMBER() OVER (
++        PARTITION BY session_id, invocation_id, is_tool_call
++        ORDER BY timestamp, event_id
++      ) - ROW_NUMBER() OVER (
++        PARTITION BY
++          session_id, invocation_id, is_tool_call, tool_name, tool_args_json
++        ORDER BY timestamp, event_id
++      ) AS tool_call_island
++    FROM
++      ResponseEvents
++  ),
++  -- Each event as a step of the AgentData trace: its author, its place among
++  -- the events that share its timestamp, and its content as user text, a
++  -- function call, a function response or model text, if it has any.
++  TraceEvents AS (
++    SELECT
++      session_id,
++      invocation_id,
++      timestamp,
++      event_id,
++      event_type,
++      user_id,
++      agent,
++      JSON_VALUE(attributes, '$.root_agent_name') AS root_agent_name,
++      status,
++      error_message,
++      is_truncated,
++      message_text,
++      response_text,
++      is_function_response,
++      is_tool_call,
++      IF(is_tool_call, NULLIF(tool_name, ''), NULL) AS invoked_tool_name,
++      IF(
++        is_tool_call,
++        COUNT(*) OVER (
++          PARTITION BY
++            session_id,
++            invocation_id,
++            is_tool_call,
++            tool_name,
++            tool_args_json,
++            tool_call_island
++        ),
++        NULL
++      ) AS tool_call_run_length,
++      (
++        event_type = 'LLM_RESPONSE'
++        AND (is_final_llm_response OR NOT turn_has_final_llm_response)
++      ) AS is_usage_row,
++      usage_total,
++      usage_prompt,
++      usage_completion,
++      total_ms,
++      -- Orders the events that share a timestamp: the user message, a call, a
++      -- transfer, a response, and then the rest.
++      CASE
++        WHEN event_type = 'USER_MESSAGE_RECEIVED' THEN 1
++        WHEN
++          event_type IN (
++            'TOOL_STARTING',
++            'HITL_CREDENTIAL_REQUEST',
++            'HITL_CONFIRMATION_REQUEST',
++            'HITL_INPUT_REQUEST'
++          )
++          THEN 2
++        WHEN event_type = 'AGENT_TRANSFER' THEN 3
++        WHEN
++          event_type IN (
++            'TOOL_COMPLETED',
++            'HITL_CREDENTIAL_REQUEST_COMPLETED',
++            'HITL_CONFIRMATION_REQUEST_COMPLETED',
++            'HITL_INPUT_REQUEST_COMPLETED'
++          )
++          THEN 4
++        ELSE 5
++      END AS event_seq,
++      CASE event_type
++        WHEN 'USER_MESSAGE_RECEIVED' THEN 'user'
++        WHEN 'AGENT_TRANSFER'
++          THEN COALESCE(JSON_VALUE(content, '$.from_agent'), author)
++        ELSE author
++      END AS event_author,
++      CASE
++        WHEN event_type = 'USER_MESSAGE_RECEIVED' AND message_text IS NOT NULL
++          THEN JSON_OBJECT(
++            'role', 'user',
++            'parts', JSON_ARRAY(JSON_OBJECT('text', message_text))
++          )
++        WHEN
++          (
++            is_tool_call
++            AND COALESCE(tool_name, '') NOT IN (
++              'adk_request_credential',
++              'adk_request_confirmation',
++              'adk_request_input'
++            )
++          )
++          OR event_type IN (
++            'HITL_CREDENTIAL_REQUEST',
++            'HITL_CONFIRMATION_REQUEST',
++            'HITL_INPUT_REQUEST'
++          )
++          THEN JSON_OBJECT(
++            'role', 'model',
++            'parts', JSON_ARRAY(
++              JSON_OBJECT(
++                'function_call', JSON_OBJECT(
++                  'name', COALESCE(tool_name, ''),
++                  'args', IF(
++                    JSON_TYPE(JSON_QUERY(content, '$.args')) = 'object',
++                    JSON_QUERY(content, '$.args'),
++                    JSON_OBJECT()
++                  )
++                )
++              )
++            )
++          )
++        WHEN event_type = 'AGENT_TRANSFER'
++          THEN JSON_OBJECT(
++            'role', 'model',
++            'parts', JSON_ARRAY(
++              JSON_OBJECT(
++                'function_call', JSON_OBJECT(
++                  'name', 'transfer_to_agent',
++                  'args', JSON_OBJECT(
++                    'agent_name',
++                    COALESCE(JSON_VALUE(content, '$.to_agent'), '')
++                  )
++                )
++              )
++            )
++          )
++        WHEN
++          (
++            event_type = 'TOOL_COMPLETED'
++            AND COALESCE(tool_name, '') NOT IN (
++              'transfer_to_agent',
++              'adk_request_credential',
++              'adk_request_confirmation',
++              'adk_request_input'
++            )
++          )
++          OR event_type IN (
++            'HITL_CREDENTIAL_REQUEST_COMPLETED',
++            'HITL_CONFIRMATION_REQUEST_COMPLETED',
++            'HITL_INPUT_REQUEST_COMPLETED'
++          )
++          THEN JSON_OBJECT(
++            'role', 'user',
++            'parts', JSON_ARRAY(
++              JSON_OBJECT(
++                'function_response', JSON_OBJECT(
++                  'name', COALESCE(tool_name, ''),
++                  'response', IF(
++                    JSON_TYPE(JSON_QUERY(content, '$.result')) = 'object',
++                    JSON_QUERY(content, '$.result'),
++                    JSON_OBJECT('result', JSON_QUERY(content, '$.result'))
++                  )
++                )
++              )
++            )
++          )
++        WHEN event_type = 'AGENT_RESPONSE' AND response_text IS NOT NULL
++          THEN JSON_OBJECT(
++            'role', 'model',
++            'parts', JSON_ARRAY(JSON_OBJECT('text', response_text))
++          )
++        ELSE NULL
++      END AS event_content
++    FROM
++      AnnotatedEvents
++  ),
++  -- One row per turn, with its trace events in order and its metrics: tool
++  -- calls and errors, token totals, latency, and whether it paused or
++  -- finished.
++  TurnRollup AS (
++    SELECT
++      session_id,
++      invocation_id,
++      ARRAY_AGG(
++        user_id IGNORE NULLS ORDER BY timestamp LIMIT 1
++      )[SAFE_OFFSET(0)] AS user_id,
++      ARRAY_AGG(
++        root_agent_name IGNORE NULLS ORDER BY timestamp LIMIT 1
++      )[SAFE_OFFSET(0)] AS first_root_agent_name,
++      ARRAY_AGG(
++        agent IGNORE NULLS ORDER BY timestamp LIMIT 1
++      )[SAFE_OFFSET(0)] AS first_agent,
++      MIN(timestamp) AS turn_start_timestamp,
++      MAX(timestamp) AS turn_end_timestamp,
++      COUNTIF(is_tool_call) AS tool_call_count,
++      COUNTIF(event_type = 'TOOL_ERROR') AS tool_error_count,
++      COUNTIF(event_type = 'LLM_ERROR') AS llm_error_count,
++      COUNTIF(event_type = 'AGENT_ERROR') AS agent_error_count,
++      COALESCE(
++        LOGICAL_OR(
++          status = 'ERROR'
++          OR (COALESCE(status, '') != 'OK' AND error_message IS NOT NULL)
++          OR (event_type = 'LLM_RESPONSE' AND error_message IS NOT NULL)
++        ),
++        FALSE
++      ) AS has_error,
++      LOGICAL_OR(COALESCE(is_truncated, FALSE)) AS has_truncated_content,
++      COALESCE(MAX(tool_call_run_length), 0) >= 3 AS has_tool_loop,
++      COALESCE(MAX(tool_call_run_length), 0)
++        AS max_consecutive_identical_tool_calls,
++      COALESCE(
++        ARRAY_AGG(
++          DISTINCT invoked_tool_name IGNORE NULLS ORDER BY invoked_tool_name
++        ),
++        ARRAY<STRING>[]
++      ) AS distinct_tools_used,
++      COALESCE(SUM(IF(is_usage_row, usage_prompt, NULL)), 0)
++        AS total_prompt_tokens,
++      COALESCE(SUM(IF(is_usage_row, usage_completion, NULL)), 0)
++        AS total_completion_tokens,
++      COALESCE(SUM(IF(is_usage_row, usage_total, NULL)), 0) AS total_tokens,
++      COALESCE(
++        MAX(IF(event_type = 'INVOCATION_COMPLETED', total_ms, NULL)),
++        MAX(IF(event_type = 'AGENT_COMPLETED', total_ms, NULL))
++      ) AS turn_latency_ms,
++      (
++        COALESCE(LOGICAL_OR(event_type = 'INVOCATION_COMPLETED'), FALSE)
++        AND NOT COALESCE(
++          LOGICAL_OR(
++            event_type = 'AGENT_RESPONSE' AND response_text IS NOT NULL
++          ),
++          FALSE
++        )
++        AND COALESCE(
++          LOGICAL_OR(
++            event_type IN (
++              'TOOL_PAUSED',
++              'HITL_CREDENTIAL_REQUEST',
++              'HITL_CONFIRMATION_REQUEST',
++              'HITL_INPUT_REQUEST'
++            )
++          ),
++          FALSE
++        )
++      ) AS is_paused,
++      (
++        COALESCE(LOGICAL_OR(event_type = 'INVOCATION_COMPLETED'), FALSE)
++        AND COALESCE(
++          LOGICAL_OR(
++            event_type = 'AGENT_RESPONSE' AND response_text IS NOT NULL
++          ),
++          FALSE
++        )
++      ) AS is_complete,
++      COALESCE(
++        LOGICAL_OR(
++          event_type = 'USER_MESSAGE_RECEIVED' AND message_text IS NOT NULL
++        ),
++        FALSE
++      ) AS has_user_message,
++      COALESCE(LOGICAL_OR(is_function_response), FALSE)
++        AS has_function_response,
++      ARRAY_AGG(
++        IF(
++          event_content IS NULL,
++          NULL,
++          JSON_OBJECT(
++            'author', event_author,
++            'content', event_content,
++            'event_time',
++            FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp)
++          )
++        )
++        IGNORE NULLS
++        ORDER BY timestamp, event_seq, event_id
++      ) AS events
++    FROM
++      TraceEvents
++    GROUP BY
++      session_id,
++      invocation_id
++  ),
++  -- Each turn with its place in the session and whether it is ready for
++  -- evaluation, on its own or as a part of its session.
++  Turns AS (
++    SELECT
++      *,
++      COALESCE(first_root_agent_name, first_agent) AS root_agent,
++      ROW_NUMBER() OVER (
++        PARTITION BY session_id
++        ORDER BY turn_start_timestamp, invocation_id
++      ) - 1 AS turn_index,
++      IF(
++        COALESCE(ARRAY_LENGTH(events), 0) > 0, TO_JSON(events), JSON_ARRAY()
++      ) AS events_json,
++      (
++        has_user_message
++        AND is_complete
++        AND COALESCE(ARRAY_LENGTH(events), 0) > 0
++      ) AS eval_ready,
++      -- In a session, a paused turn and the function response turn that
++      -- resumes it are ready together.
++      (
++        (
++          has_user_message
++          OR (
++            has_function_response
++            AND COALESCE(
++              LAG(is_paused) OVER (
++                PARTITION BY session_id
++                ORDER BY turn_start_timestamp, invocation_id
++              ),
++              FALSE
++            )
++          )
++        )
++        AND (
++          is_complete
++          OR (
++            is_paused
++            AND COALESCE(
++              LEAD(has_function_response) OVER (
++                PARTITION BY session_id
++                ORDER BY turn_start_timestamp, invocation_id
++              ),
++              FALSE
++            )
++          )
++        )
++        AND COALESCE(ARRAY_LENGTH(events), 0) > 0
++      ) AS session_turn_eval_ready
++    FROM
++      TurnRollup
++  ),
++  -- One row per event of an agent, with the parts of its configuration that
++  -- the event logs: the instruction, description and sub agents of
++  -- AGENT_STARTING, and the tool declarations of LLM_REQUEST.  An instruction
++  -- that is a callable, logged as its repr, is dropped.
++  AgentRows AS (
++    SELECT
++      session_id,
++      invocation_id,
++      agent AS agent_id,
++      timestamp,
++      IF(
++        event_type = 'AGENT_STARTING',
++        COALESCE(
++          JSON_VALUE(content, '$.text_summary'),
++          IF(
++            REGEXP_CONTAINS(
++              JSON_VALUE(content, '$'),
++              r'^(?:<(?:function|bound method) |<.+ at 0x[0-9a-fA-F]+>|functools\.partial\()'
++            ),
++            NULL,
++            JSON_VALUE(content, '$')
++          ),
++          JSON_VALUE(attributes, '$.static_instruction')
++        ),
++        NULL
++      ) AS instruction,
++      IF(
++        event_type = 'AGENT_STARTING',
++        JSON_VALUE(attributes, '$.agent_description'),
++        NULL
++      ) AS description,
++      IF(
++        event_type = 'AGENT_STARTING'
++        AND JSON_TYPE(JSON_QUERY(attributes, '$.sub_agents')) = 'array',
++        JSON_QUERY(attributes, '$.sub_agents'),
++        NULL
++      ) AS sub_agents,
++      IF(
++        event_type = 'LLM_REQUEST'
++        AND JSON_TYPE(JSON_QUERY(attributes, '$.tools')) = 'array',
++        JSON_QUERY(attributes, '$.tools'),
++        NULL
++      ) AS tool_declarations
++    FROM
++      RawEvents
++    WHERE
++      agent IS NOT NULL
++  ),
++  -- The latest logged value of each part of the configuration of each agent,
++  -- in each session or turn.
++  AgentLatest AS (
++    SELECT
++      {scope_columns},
++      agent_id,
++      ARRAY_AGG(
++        instruction IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
++      )[SAFE_OFFSET(0)] AS instruction,
++      ARRAY_AGG(
++        description IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
++      )[SAFE_OFFSET(0)] AS description,
++      ARRAY_AGG(
++        sub_agents IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
++      )[SAFE_OFFSET(0)] AS sub_agents,
++      ARRAY_AGG(
++        tool_declarations IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
++      )[SAFE_OFFSET(0)] AS tool_declarations
++    FROM
++      AgentRows
++    GROUP BY
++      {scope_columns},
++      agent_id
++  ),
++  -- The function declarations of the latest tools that each agent sent to the
++  -- model, in the order that they were logged.
++  AgentToolDeclarations AS (
++    SELECT
++      {scope_columns},
++      agent_id,
++      ARRAY_AGG(
++        IF(
++          JSON_TYPE(JSON_QUERY(declaration, '$.parameters')) = 'object',
++          JSON_OBJECT(
++            'name', JSON_VALUE(declaration, '$.name'),
++            'description',
++            COALESCE(JSON_VALUE(declaration, '$.description'), ''),
++            'parameters_json_schema', JSON_QUERY(declaration, '$.parameters')
++          ),
++          JSON_OBJECT(
++            'name', JSON_VALUE(declaration, '$.name'),
++            'description',
++            COALESCE(JSON_VALUE(declaration, '$.description'), '')
++          )
++        )
++        ORDER BY declaration_offset
++      ) AS function_declarations
++    FROM
++      AgentLatest
++    INNER JOIN
++      UNNEST(JSON_QUERY_ARRAY(tool_declarations)) AS declaration
++      WITH OFFSET AS declaration_offset
++    WHERE
++      JSON_VALUE(declaration, '$.name') IS NOT NULL
++    GROUP BY
++      {scope_columns},
++      agent_id
++  ),
++  -- The first non-blank system prompt that each agent sent to the model in
++  -- the session.  An agent whose instruction is a callable logs no
++  -- instruction text, so this is its fallback.
++  SessionAgentPrompts AS (
++    SELECT
++      session_id,
++      agent AS agent_id,
++      ARRAY_AGG(
++        IF(
++          JSON_TYPE(JSON_QUERY(content, '$.system_prompt')) = 'string'
++            AND TRIM(JSON_VALUE(content, '$.system_prompt')) != '',
++          JSON_VALUE(content, '$.system_prompt'),
++          NULL
++        )
++        IGNORE NULLS
++        ORDER BY timestamp, event_id
++        LIMIT 1
++      )[SAFE_OFFSET(0)] AS logged_system_prompt
++    FROM
++      RawEvents
++    WHERE
++      event_type = 'LLM_REQUEST'
++      AND agent IS NOT NULL
++    GROUP BY
++      session_id,
++      agent
++  ),
++  -- The AgentConfig of each agent.  Its instruction comes from the latest
++  -- AGENT_STARTING event, else from the logged system prompt.
++  AgentConfigs AS (
++    SELECT
++      {scope_columns},
++      agent_id,
++      JSON_OBJECT(
++        'agent_id', agent_id,
++        'instruction',
++        COALESCE(NULLIF(instruction, ''), logged_system_prompt, ''),
++        'description', COALESCE(description, ''),
++        'sub_agents', COALESCE(sub_agents, JSON_ARRAY()),
++        'tools', IF(
++          function_declarations IS NULL,
++          JSON_ARRAY(),
++          JSON_ARRAY(
++            JSON_OBJECT(
++              'function_declarations', TO_JSON(function_declarations)
++            )
++          )
++        )
++      ) AS agent_config
++    FROM
++      AgentLatest
++    LEFT JOIN
++      SessionAgentPrompts
++      USING (session_id, agent_id)
++    LEFT JOIN
++      AgentToolDeclarations
++      USING ({scope_columns}, agent_id)
++  ),
++  -- The agents of each session or turn, as one JSON object keyed by agent id.
++  AgentMaps AS (
++    SELECT
++      {scope_columns},
++      JSON_OBJECT(
++        ARRAY_AGG(agent_id ORDER BY agent_id),
++        ARRAY_AGG(agent_config ORDER BY agent_id)
++      ) AS agents
++    FROM
++      AgentConfigs
++    GROUP BY
++      {scope_columns}
++  )
+diff --git a/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py b/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py
+index 1cee19eb..c7a07a5d 100644
+--- a/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py
++++ b/tests/unittests/plugins/test_bigquery_agent_analytics_plugin.py
+@@ -14,6 +14,7 @@
+ from __future__ import annotations
+ 
+ import asyncio
++from collections.abc import Callable
+ import concurrent.futures
+ import contextlib
+ import contextvars
+@@ -237,7 +238,11 @@ def dummy_arrow_schema():
+                       "object_ref",
+                       pa.struct([
+                           pa.field("uri", pa.string(), nullable=True),
+-                          pa.field("authorizer", pa.string(), nullable=True),
++                          pa.field(
++                              "authorizer",
++                              pa.string(),
++                              nullable=True,
++                          ),
+                           pa.field("version", pa.string(), nullable=True),
+                           pa.field(
+                               "details",
+@@ -12606,6 +12611,35 @@ class TestAnalyticsViews:
+     with pytest.raises(ValueError, match="view_prefix"):
+       self._make_plugin(view_prefix="")
+ 
++  @pytest.mark.parametrize(
++      "field_name",
++      ["project_id", "dataset_id", "table_id", "view_prefix"],
++  )
++  @pytest.mark.parametrize(
++      "bad_value",
++      ["", "bad`val", "bad\\val", "bad\nval", "bad\rval", "bad\x00val"],
++  )
++  def test_init_rejects_empty_or_unquotable_identifiers(
++      self, field_name: str, bad_value: str
++  ) -> None:
++    """project_id, dataset_id, table_id, and view_prefix must be quotable."""
++    kwargs: dict[str, Any] = {
++        "project_id": PROJECT_ID,
++        "dataset_id": DATASET_ID,
++        "table_id": TABLE_ID,
++    }
++    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig()
++    if field_name == "view_prefix":
++      config.view_prefix = bad_value
++    elif field_name == "table_id" and bad_value == "":
++      kwargs["table_id"] = None
++      config.table_id = ""
++    else:
++      kwargs[field_name] = bad_value
++    kwargs["config"] = config
++    with pytest.raises(ValueError, match=field_name):
++      bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(**kwargs)
++
+ 
+ class TestSchemaReadinessMemo:
+   """Tests that a successful table readiness pass is not repeated."""
+@@ -12845,13 +12879,17 @@ class _EvalViewSqlEvaluator:
+   GoogleSQL subset that the eval views use is supported:
+ 
+   - A ``WITH`` list of CTEs and a final SELECT, each with ``*`` or
+-    ``<expr> [AS alias]`` items and FROM, WHERE, GROUP BY and ORDER BY.
++    ``<expr> [AS alias]`` items and FROM, WHERE, GROUP BY and ORDER BY, and
++    an optional ``;`` at the end.  ``--`` comments are skipped.
+   - FROM a table or CTE, joined by ``, UNNEST(...) AS x [WITH OFFSET AS y]``
+-    or by ``LEFT JOIN ... USING (...)`` or ``LEFT JOIN ... ON ...``.
+-  - Literals, columns, CASE, IF, AND/OR/NOT, comparisons, ``+`` and ``-``,
+-    IS [NOT] NULL, [NOT] IN, ``ARRAY<...>[]``, ``[SAFE_OFFSET(n)]``, CAST,
+-    SAFE_CAST, and ``(SELECT ...)``, ``EXISTS(SELECT ...)`` and
+-    ``ARRAY(SELECT ...)`` over ``UNNEST``.
++    or ``INNER JOIN UNNEST(...) AS x [WITH OFFSET AS y]``, which both unnest
++    an array of the row they join, or by ``LEFT JOIN ... USING (...)`` or
++    ``LEFT JOIN ... ON ...``.
++  - Literals, columns, CASE with a required ELSE, IF, AND/OR/NOT,
++    comparisons, ``+`` and ``-``, IS [NOT] NULL, [NOT] IN, ``ARRAY<...>[]``,
++    ``[SAFE_OFFSET(n)]``, CAST to INT64 or JSON, SAFE_CAST, and
++    ``(SELECT ...)``, ``EXISTS(SELECT ...)`` and ``ARRAY(SELECT ...)`` over
++    ``UNNEST``.
+   - The aggregates in ``_aggregate``, also over ``OVER (PARTITION BY ...)``;
+     ROW_NUMBER, LAG and LEAD over ``OVER (PARTITION BY ... ORDER BY ...)``;
+     and the scalar functions in ``_call``.
+@@ -12863,11 +12901,11 @@ class _EvalViewSqlEvaluator:
+   """
+ 
+   _TOKEN_RE = re.compile(
+-      r"(?P<space>\s+)"
++      r"(?P<space>\s+|--[^\n]*)"
+       r"|(?P<string>[rR]?(?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"))"
+       r"|(?P<number>\d+)"
+       r"|(?P<name>`[^`]*`|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)"
+-      r"|(?P<op><>|!=|<=|>=|[-+*/=<>,.()\[\]])"
++      r"|(?P<op><>|!=|<=|>=|[-+*/=<>,.()\[\];])"
+   )
+   _COMPARISONS = {
+       "=": lambda a, b: a == b,
+@@ -12921,6 +12959,7 @@ class _EvalViewSqlEvaluator:
+       if not self._accept(","):
+         break
+     self._final = self._parse_query()
++    self._accept(";")
+     assert self._pos == self._end, f"Unsupported SQL at token {self._pos}"
+ 
+   def run(self, table_rows, cte=None):
+@@ -13008,7 +13047,9 @@ class _EvalViewSqlEvaluator:
+     if self._accept("FROM"):
+       query["from"].append((None, *self._parse_source(), None))
+       while True:
+-        if self._accept(","):
++        if self._accept(",") or self._accept("INNER", "JOIN"):
++          # Only an UNNEST of the joined row's array is supported here, which
++          # needs no join condition.
+           query["from"].append(("cross", *self._parse_source(), None))
+         elif self._accept("LEFT", "JOIN"):
+           source, alias = self._parse_source()
+@@ -13137,9 +13178,8 @@ class _EvalViewSqlEvaluator:
+         branches.append((condition, self._parse_expr()))
+         if not self._accept("WHEN"):
+           break
+-      default = ("literal", None)
+-      if self._accept("ELSE"):
+-        default = self._parse_expr()
++      self._expect("ELSE")  # The SQL lint requires one, so the files have it.
++      default = self._parse_expr()
+       self._expect("END")
+       return ("case", operand, branches, default)
+     if word == "ARRAY" and self._accept("<"):
+@@ -13572,13 +13612,19 @@ class TestEvalViews:
+ 
+   @staticmethod
+   def _output_columns(sql):
++    """Returns the names of the top-level SELECT's columns, in order."""
+     # A long column's alias wraps onto its own line, indented 4 spaces.
+     final_select = TestEvalViews._final_select(sql).replace("\n    AS ", " AS ")
+-    return [
+-        line.rsplit(" AS ", 1)[1].rstrip(",")
+-        for line in final_select.splitlines()
+-        if not line.startswith("   ") and " AS " in line
+-    ]
++    columns = []
++    for line in final_select.splitlines():
++      if line.startswith("   "):
++        continue  # A line inside a column's expression.
++      if " AS " in line:
++        columns.append(line.rsplit(" AS ", 1)[1].rstrip(","))
++      elif not line.endswith("("):
++        # A column without an alias keeps the name of the column it reads.
++        columns.append(line.strip().rstrip(",").rsplit(".", 1)[-1])
++    return columns
+ 
+   @staticmethod
+   def _normalized_view_sql():
+@@ -13955,9 +14001,9 @@ class TestEvalViews:
+     eval_sql = self._queried_sql(plugin.client)
+     assert len(eval_sql) == 2
+     for sql in eval_sql:
+-      # raw_events is the only CTE that reads the table.
++      # RawEvents is the only CTE that reads the table.
+       assert sql.count(f"`{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}`") == 1
+-      raw_events = sql.split("raw_events AS (", 1)[1].split("\n  ),", 1)[0]
++      raw_events = sql.split("RawEvents AS (", 1)[1].split("\n  ),", 1)[0]
+       denied_refs = [
+           line.strip().rstrip(",")
+           for line in raw_events.splitlines()
+@@ -13980,7 +14026,7 @@ class TestEvalViews:
+     default_sql = bigquery_agent_analytics_plugin._build_eval_turn_view_sql(
+         "p.d.t"
+     )
+-    default_raw_events = default_sql.split("raw_events AS (", 1)[1]
++    default_raw_events = default_sql.split("RawEvents AS (", 1)[1]
+     assert (
+         "      content_parts,\n      attributes,\n      latency_ms,\n"
+         in default_raw_events
+@@ -14158,8 +14204,8 @@ class TestEvalViews:
+     completed = event("inv-1", 9, "INVOCATION_COMPLETED")
+ 
+     def turn(*events):
+-      """Returns the turn_rollup row of a one-turn session."""
+-      (row,) = turn_view.run([hello, *events], cte="turn_rollup")
++      """Returns the TurnRollup row of a one-turn session."""
++      (row,) = turn_view.run([hello, *events], cte="TurnRollup")
+       return row
+ 
+     def paused_and_complete(*events):
+@@ -14257,7 +14303,7 @@ class TestEvalViews:
+           content,
+           content_parts=list(parts),
+       )
+-      (typed,) = turn_view.run([row], cte="typed_events")
++      (typed,) = turn_view.run([row], cte="TypedEvents")
+       return typed["message_text"], typed["is_function_response"]
+ 
+     # Inline text parts are joined in part order. Other parts are skipped,
+@@ -14410,7 +14456,7 @@ class TestEvalViews:
+             row["eval_ready"],
+             row["session_turn_eval_ready"],
+         )
+-        for row in turn_view.run(rows, cte="turns")
++        for row in turn_view.run(rows, cte="Turns")
+     } == expected_turns
+     assert {
+         (row["session_id"], row["invocation_id"]): row["eval_ready"]
+@@ -14433,7 +14479,8 @@ class TestEvalViews:
+     _, turn_view = self._eval_views()
+ 
+     # Guard against drift in _format_content's prefixes or delimiter without
+-    # updating response_events in _EVAL_VIEW_CTES_SQL.
++    # updating ResponseEvents in bigquery_agent_analytics_sql/
++    # eval_view_ctes_v1.sql.
+     format_content_src = inspect.getsource(
+         bigquery_agent_analytics_plugin._format_content
+     )
+@@ -15201,7 +15248,7 @@ class TestEvalViews:
+     )
+ 
+   def test_eval_agent_instruction_fallback_from_session_agent_prompts(self):
+-    """agent_configs falls back to earliest session LLM_REQUEST.system_prompt.
++    """AgentConfigs falls back to earliest session LLM_REQUEST.system_prompt.
+ 
+     Covers legacy callable reprs, empty text_summary, and current
+     before_agent_callback rows with content=None and
+@@ -15327,7 +15374,7 @@ class TestEvalViews:
+         ),
+         # Session 2, Turn 2: root_agent logs a later LLM_REQUEST system_prompt,
+         # and sub_agent logs AGENT_STARTING with {"text_summary": ""} (to
+-        # exercise NULLIF(instruction, '') in agent_configs) without a new
++        # exercise NULLIF(instruction, '') in AgentConfigs) without a new
+         # LLM_REQUEST; both still resolve to their earliest session
+         # system_prompt in turn_view and session_view.
+         event(
+@@ -15456,6 +15503,326 @@ class TestEvalViews:
+         "content"
+     ]["parts"] == [{"text": "Fast-path answer."}]
+ 
++  def test_eval_view_ctes_end_without_a_newline(self) -> None:
++    """The shared CTEs end at the closing paren, for the view templates."""
++    ctes = bigquery_agent_analytics_plugin._build_eval_view_ctes(
++        "p.d.t", frozenset(), "session_id"
++    )
++
++    assert ctes.startswith("WITH\n")
++    assert "\n  RawEvents AS (\n" in ctes
++    assert ctes.endswith("\n  )")
++
++  def test_eval_view_ctes_filter_the_table_on_session_and_invocation(
++      self,
++  ) -> None:
++    """The one filter on the events table keeps the rows of a turn."""
++    ctes = bigquery_agent_analytics_plugin._build_eval_view_ctes(
++        "p.d.t", frozenset(), "session_id"
++    )
++
++    raw_events = ctes.split("RawEvents AS (", 1)[1].split("\n  ),", 1)[0]
++
++    assert raw_events.endswith(
++        "\n    FROM\n      `p.d.t`\n    WHERE\n      session_id IS NOT NULL\n"
++        "      AND invocation_id IS NOT NULL"
++    )
++
++  @pytest.mark.parametrize(
++      "build_sql",
++      [
++          bigquery_agent_analytics_plugin._build_eval_session_view_sql,
++          bigquery_agent_analytics_plugin._build_eval_turn_view_sql,
++      ],
++      ids=["session_view", "turn_view"],
++  )
++  def test_eval_builders_substitute_the_ctes_only_once(
++      self, build_sql: Callable[..., str]
++  ) -> None:
++    """Braces in the CTE text reach the statement as written."""
++    ctes = "WITH x AS (SELECT r'\\d{4}', '{\"a\": {}}', '{x}', '{{}}', '{0}')"
++
++    with mock.patch.object(
++        bigquery_agent_analytics_plugin,
++        "_build_eval_view_ctes",
++        return_value=ctes,
++    ):
++      sql = build_sql("p.d.t")
++
++    assert ctes in sql
++
++  @pytest.mark.parametrize(
++      "build_sql",
++      [
++          bigquery_agent_analytics_plugin._build_eval_session_view_sql,
++          bigquery_agent_analytics_plugin._build_eval_turn_view_sql,
++      ],
++      ids=["session_view", "turn_view"],
++  )
++  @pytest.mark.parametrize(
++      "full_table_id",
++      [
++          "p.d.t`x",
++          "p.d.t` AS x; DROP TABLE y; --",
++          "p`.d.t",
++          "p.d.t\\x",
++          "p.d.t\n",
++          "p.d.t\r",
++          "p.d.t\t",
++          "p.d.t\x00",
++          "p.d.t\x7f",
++          "p.d.t\x85",
++          "p.d.t\u2028",
++          "p.d.t\u2029",
++      ],
++  )
++  def test_eval_builders_reject_a_table_id_the_sql_cannot_quote(
++      self, build_sql: Callable[..., str], full_table_id: str
++  ) -> None:
++    """A backtick, backslash, control or line-break character is an error."""
++    with pytest.raises(ValueError, match="backtick, backslash"):
++      build_sql(full_table_id)
++
++  @pytest.mark.parametrize(
++      "build_sql",
++      [
++          bigquery_agent_analytics_plugin._build_eval_session_view_sql,
++          bigquery_agent_analytics_plugin._build_eval_turn_view_sql,
++      ],
++      ids=["session_view", "turn_view"],
++  )
++  @pytest.mark.parametrize(
++      "view_prefix",
++      [
++          "",
++          "v`bad",
++          "v\\bad",
++          "v\nbad",
++          "v\rbad",
++          "v\tbad",
++          "v\x00bad",
++          "v\x7fbad",
++          "v\x85bad",
++          "v\u2028bad",
++          "v\u2029bad",
++      ],
++  )
++  def test_eval_builders_reject_a_view_prefix_the_sql_cannot_quote(
++      self, build_sql: Callable[..., str], view_prefix: str
++  ) -> None:
++    """An empty or unquotable view_prefix is rejected."""
++    with pytest.raises(
++        ValueError,
++        match=(
++            "view_prefix must be a non-empty string without a backtick,"
++            " backslash"
++        ),
++    ):
++      build_sql("p.d.t", view_prefix=view_prefix)
++
++  @pytest.mark.parametrize(
++      "full_table_id",
++      [
++          "my-project.my_dataset.my_events",
++          "my-project.my_dataset.my events 01",
++          "my-project.my_dataset.my\u00a0events",
++      ],
++  )
++  def test_eval_builders_accept_a_table_id_with_a_dash_or_a_space(
++      self, full_table_id: str
++  ) -> None:
++    """A dash, an underscore or a space can be in the quoted table name."""
++    sql = bigquery_agent_analytics_plugin._build_eval_turn_view_sql(
++        full_table_id
++    )
++
++    assert f"\n      `{full_table_id}`\n" in sql
++
++  @pytest.fixture
++  def eval_sql_dir(self, tmp_path, monkeypatch):
++    """Yields an empty SQL directory beside where the plugin module now is.
++
++    The module's ``__file__`` points into ``tmp_path``, and the loader's cache
++    is cleared before and after the test.
++    """
++    sql_dir = tmp_path / "plugins" / "bigquery_agent_analytics_sql"
++    sql_dir.mkdir(parents=True)
++    monkeypatch.setattr(
++        bigquery_agent_analytics_plugin,
++        "__file__",
++        str(sql_dir.parent / "bigquery_agent_analytics_plugin.py"),
++    )
++    bigquery_agent_analytics_plugin._load_eval_sql_template.cache_clear()
++    yield sql_dir
++    bigquery_agent_analytics_plugin._load_eval_sql_template.cache_clear()
++
++  def test_load_eval_sql_template_drops_the_license_header(
++      self, eval_sql_dir: pathlib.Path
++  ) -> None:
++    """The loader returns the text after the '--' header and its blank line.
++
++    The header may name a placeholder, as the packaged files' headers do.
++    """
++    (eval_sql_dir / "test_header.sql").write_text(
++        "-- License line one.\n-- Names {x}.\n\nSELECT {x}\n\nFROM t\n",
++        encoding="utf-8",
++    )
++
++    template = bigquery_agent_analytics_plugin._load_eval_sql_template(
++        "test_header.sql"
++    )
++
++    assert template == "SELECT {x}\n\nFROM t\n"
++
++  def test_load_eval_sql_template_normalizes_crlf_newlines(
++      self, eval_sql_dir: pathlib.Path
++  ) -> None:
++    """A file with the CRLF line breaks of a Windows checkout loads the same.
++
++    The file is read in text mode, so its CRLF line breaks become newlines
++    before the header and its blank line are found.
++    """
++    (eval_sql_dir / "test_crlf.sql").write_bytes(
++        b"-- License.\r\n\r\nSELECT 1\r\n"
++    )
++
++    template = bigquery_agent_analytics_plugin._load_eval_sql_template(
++        "test_crlf.sql"
++    )
++
++    assert template == "SELECT 1\n"
++
++  def test_load_eval_sql_template_reads_each_file_once(
++      self, eval_sql_dir: pathlib.Path
++  ) -> None:
++    """A template is cached, so a later edit to its file is not read."""
++    path = eval_sql_dir / "test_cache.sql"
++    path.write_text("-- License.\n\nSELECT 1\n", encoding="utf-8")
++    first = bigquery_agent_analytics_plugin._load_eval_sql_template(
++        "test_cache.sql"
++    )
++    path.write_text("-- License.\n\nSELECT 2\n", encoding="utf-8")
++
++    second = bigquery_agent_analytics_plugin._load_eval_sql_template(
++        "test_cache.sql"
++    )
++
++    assert (first, second) == ("SELECT 1\n", "SELECT 1\n")
++
++  @pytest.mark.parametrize(
++      "text",
++      [
++          "",
++          "SELECT 1\n",
++          "-- License\nSELECT 1\n",
++          "\n\nSELECT 1\n",
++          "-- License\nnot a comment\n\nSELECT 1\n",
++      ],
++  )
++  def test_load_eval_sql_template_rejects_a_missing_license_header(
++      self, eval_sql_dir: pathlib.Path, text: str
++  ) -> None:
++    """A file without a '--' header and a blank line is not a template."""
++    (eval_sql_dir / "test_bad.sql").write_text(text, encoding="utf-8")
++
++    with pytest.raises(ValueError, match="must begin with"):
++      bigquery_agent_analytics_plugin._load_eval_sql_template("test_bad.sql")
++
++  @pytest.mark.parametrize(
++      "filename", ["", ".", "..", "../ok.sql", "sub/ok.sql", "/tmp/ok.sql"]
++  )
++  def test_load_eval_sql_template_rejects_a_path(self, filename: str) -> None:
++    """Only a bare file name in the SQL directory can be loaded."""
++    with pytest.raises(ValueError, match="bare file name"):
++      bigquery_agent_analytics_plugin._load_eval_sql_template(filename)
++
++  @pytest.mark.usefixtures("eval_sql_dir")
++  def test_load_eval_sql_template_reports_a_missing_file(self) -> None:
++    """A file that is neither beside the module nor packaged is an error."""
++    with pytest.raises(FileNotFoundError, match="test_missing.sql"):
++      bigquery_agent_analytics_plugin._load_eval_sql_template(
++          "test_missing.sql"
++      )
++
++  def test_load_eval_sql_template_reads_beside_a_linked_module_first(
++      self, eval_sql_dir: pathlib.Path, tmp_path: pathlib.Path
++  ) -> None:
++    """The SQL beside a link to the module is read before its target's.
++
++    A build such as Blaze links the module into a tree of runfiles, and the
++    link's target, in a cache, may have no SQL beside it.
++    """
++    target_sql_dir = tmp_path / "cache" / "bigquery_agent_analytics_sql"
++    target_sql_dir.mkdir(parents=True)
++    target = target_sql_dir.parent / "0123abcd"
++    target.write_text("# The plugin module.\n", encoding="utf-8")
++    (eval_sql_dir.parent / "bigquery_agent_analytics_plugin.py").symlink_to(
++        target
++    )
++    for sql_dir, place in [(eval_sql_dir, "link"), (target_sql_dir, "target")]:
++      (sql_dir / "test_linked.sql").write_text(
++          f"-- License.\n\nSELECT 'beside the {place}'\n", encoding="utf-8"
++      )
++
++    template = bigquery_agent_analytics_plugin._load_eval_sql_template(
++        "test_linked.sql"
++    )
++
++    assert template == "SELECT 'beside the link'\n"
++
++  def test_load_eval_sql_template_follows_a_link_to_the_module(
++      self,
++      eval_sql_dir: pathlib.Path,
++      tmp_path: pathlib.Path,
++      monkeypatch: pytest.MonkeyPatch,
++  ) -> None:
++    """A link to the module, alone in its directory, finds its target's SQL."""
++    module = eval_sql_dir.parent / "bigquery_agent_analytics_plugin.py"
++    module.write_text("# The plugin module.\n", encoding="utf-8")
++    link = tmp_path / "checkout" / "bigquery_agent_analytics_plugin.py"
++    link.parent.mkdir()
++    link.symlink_to(module)
++    monkeypatch.setattr(bigquery_agent_analytics_plugin, "__file__", str(link))
++    (eval_sql_dir / "test_target.sql").write_text(
++        "-- License.\n\nSELECT 'beside the target'\n", encoding="utf-8"
++    )
++
++    template = bigquery_agent_analytics_plugin._load_eval_sql_template(
++        "test_target.sql"
++    )
++
++    assert template == "SELECT 'beside the target'\n"
++
++  @pytest.mark.usefixtures("eval_sql_dir")
++  def test_load_eval_sql_template_falls_back_to_the_package_resources(
++      self,
++  ) -> None:
++    """With no SQL beside the module, the package's resource is read."""
++    template = bigquery_agent_analytics_plugin._load_eval_sql_template(
++        "eval_turn_view_v1.sql"
++    )
++
++    assert template.startswith(
++        "CREATE OR REPLACE VIEW `{view_ref}` AS\n{ctes}\nSELECT\n"
++    )
++
++  def test_eval_view_evaluator_requires_an_else_in_every_case(self) -> None:
++    """The evaluator rejects a CASE without an ELSE, as the SQL lint does."""
++    with_else = (
++        "WITH x AS (SELECT CASE WHEN a THEN 1 ELSE 2 END AS y FROM t)"
++        " SELECT y FROM x"
++    )
++    without_else = with_else.replace(" ELSE 2", "")
++
++    assert _EvalViewSqlEvaluator(with_else).run(
++        [{"a": True}, {"a": False}]
++    ) == [
++        {"y": 1},
++        {"y": 2},
++    ]
++    with pytest.raises(AssertionError, match="ELSE"):
++      _EvalViewSqlEvaluator(without_else)
++
+ 
+ # ==============================================================================
+ # Trace-ID Continuity Tests
+diff --git a/tests/unittests/plugins/test_bigquery_agent_analytics_sql_sync.py b/tests/unittests/plugins/test_bigquery_agent_analytics_sql_sync.py
+new file mode 100644
+index 00000000..8793a52e
+--- /dev/null
++++ b/tests/unittests/plugins/test_bigquery_agent_analytics_sql_sync.py
+@@ -0,0 +1,522 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Checks the eval SQL templates of the BigQuery agent analytics plugin.
++
++The plugin loads each eval SQL template from its ``.sql`` file, and services
++that cannot import the plugin run the same files.  These tests read the files,
++and the plugin's source, as text, so they need neither ADK nor its runtime
++dependencies.  They check the header of each file, which holds the license and
++the substitution contract, the placeholders of each template, the rules of the
++SQL lint and of the SQL style guide that a template must keep, and a few
++choices in the SQL that a consumer relies on.  They live apart from the
++plugin's unit tests so that they can run without importing the plugin.
++"""
++
++from __future__ import annotations
++
++import os
++import pathlib
++import re
++import string
++
++import pytest
++
++_PLUGIN_FILE = "bigquery_agent_analytics_plugin.py"
++_SQL_DIR = "bigquery_agent_analytics_sql"
++_CTE_FILE = "eval_view_ctes_v1.sql"
++
++# The placeholders that the plugin formats each template with.
++_PLACEHOLDERS_BY_FILE = {
++    _CTE_FILE: {
++        "full_table_id",
++        "content_parts_column",
++        "attributes_column",
++        "latency_ms_column",
++        "scope_columns",
++    },
++    "eval_session_view_v1.sql": {"view_ref", "ctes"},
++    "eval_turn_view_v1.sql": {"view_ref", "ctes"},
++}
++_ALL_FILES = tuple(_PLACEHOLDERS_BY_FILE)
++# The files that end a statement, which the CTE file begins.
++_STATEMENT_FILES = tuple(name for name in _ALL_FILES if name != _CTE_FILE)
++
++# What every header says about the substitution contract.
++_CONTRACT_PHRASES = (
++    "Substitution contract",
++    "strip this header",
++    "doubled braces",
++    "declares no query parameters",
++    "_v2",
++)
++
++# A token of SQL.  A comment has no group, so a scan skips it; a quoted name or
++# string is one token, so the words inside it are not seen.
++_SQL_TOKEN_RE = re.compile(
++    r"--[^\n]*|/\*.*?\*/"
++    r"|(?P<quoted>'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|`[^`]*`)"
++    r"|(?P<word>[A-Za-z_]\w*)"
++    r"|(?P<symbol>\S)",
++    re.DOTALL,
++)
++# The words that may come before JOIN.
++_JOIN_TYPES = frozenset({"INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER"})
++# The words that end the sources of a FROM clause.
++_FROM_CLAUSE_ENDS = frozenset({
++    "WHERE",
++    "GROUP",
++    "HAVING",
++    "QUALIFY",
++    "WINDOW",
++    "ORDER",
++    "LIMIT",
++    "SELECT",
++    "UNION",
++    "INTERSECT",
++    "EXCEPT",
++})
++# The name of a CTE, at the start of the line that begins its definition.
++_CTE_NAME_RE = re.compile(r"^ *(\w+) AS \($", re.MULTILINE)
++
++
++def _search_roots() -> list[pathlib.Path]:
++  """The directories that may hold the plugin's directory, nearest first.
++
++  The plugin sits beside the directories that hold this file, so the walk starts
++  from this file's own path.  It does not stop at a symbolic link: a test runner
++  may link this file and the plugin into one tree, and the link's target then
++  has no neighbours.  A checkout may instead link the test directory, so the
++  target's directories follow, and the working directory comes last.
++  """
++  here = pathlib.Path(__file__)
++  cwd = pathlib.Path.cwd()
++  roots = [
++      *pathlib.Path(os.path.abspath(here)).parents,
++      *here.resolve().parents,
++      cwd,
++      *cwd.parents,
++  ]
++  return list(dict.fromkeys(roots))
++
++
++@pytest.fixture(scope="module")
++def plugins_dir() -> pathlib.Path:
++  """The directory that holds the plugin module and its SQL directory."""
++  for root in _search_roots():
++    for candidate in (
++        root / "plugins",
++        root / "src" / "google" / "adk" / "plugins",
++    ):
++      if (candidate / _PLUGIN_FILE).is_file():
++        return candidate
++  raise FileNotFoundError(
++      f"Cannot find {_PLUGIN_FILE} above {__file__} or the working directory"
++      f" {pathlib.Path.cwd()}."
++  )
++
++
++@pytest.fixture(scope="module")
++def file_texts(plugins_dir: pathlib.Path) -> dict[str, str]:
++  """The full text of every template file, by file name."""
++  return {
++      name: (plugins_dir / _SQL_DIR / name).read_bytes().decode("utf-8")
++      for name in _ALL_FILES
++  }
++
++
++@pytest.fixture(scope="module")
++def bodies(file_texts: dict[str, str]) -> dict[str, str]:
++  """The template of every file, after its header, by file name."""
++  return {name: _split_header(text)[1] for name, text in file_texts.items()}
++
++
++def _split_header(text: str) -> tuple[str, str]:
++  """Splits a template file into its header and the template.
++
++  The header is everything up to the first blank line.  The plugin loads a file
++  by the same rule; it is not imported here, so the rule is repeated.
++  """
++  header, _, body = text.partition("\n\n")
++  return header, body
++
++
++def _header_prose(header: str) -> str:
++  """The text of a header's comment lines, with the line breaks collapsed."""
++  return re.sub(r"\s+", " ", re.sub(r"(?m)^--", "", header))
++
++
++def _squash(sql: str) -> str:
++  """Drops comments and collapses whitespace, so a check ignores line breaks."""
++  sql = _SQL_TOKEN_RE.sub(
++      lambda match: " " if match.lastgroup is None else match.group(), sql
++  )
++  sql = re.sub(r"\s+", " ", sql)
++  return sql.replace("( ", "(").replace(" )", ")")
++
++
++def _case_and_join_problems(sql: str) -> list[str]:
++  """Lists each CASE without an ELSE and each join that does not name its type.
++
++  The SQL lint and style guide of the repository require both: a CASE that
++  falls through returns NULL without saying so, and a bare JOIN, or a comma
++  between the sources of a FROM clause, does not say which join it is.  The
++  scan skips comments and quoted text, a CASE inside a CASE needs an ELSE of
++  its own, and a comma inside parentheses, as in an argument list, is not a
++  join.
++
++  Args:
++    sql: The text of a SQL file.
++
++  Returns:
++    One line per problem, naming the line of the file.  Empty when there are
++    none.
++  """
++
++  def line_of(match: re.Match[str]) -> int:
++    return sql.count("\n", 0, match.start()) + 1
++
++  problems: list[str] = []
++  # Each open CASE, innermost last: whether it has an ELSE, and its line.
++  open_cases: list[tuple[bool, int]] = []
++  # For the top level and each open parenthesis, innermost last: whether the
++  # scan is among the sources of a FROM clause at that level.
++  in_from = [False]
++  previous = ""
++  for match in _SQL_TOKEN_RE.finditer(sql):
++    if match.lastgroup is None:
++      continue
++    symbol = match.group() if match.lastgroup == "symbol" else ""
++    word = match.group().upper() if match.lastgroup == "word" else ""
++    if symbol == "(":
++      in_from.append(False)
++    elif symbol == ")" and len(in_from) > 1:
++      in_from.pop()
++    elif symbol == "," and in_from[-1]:
++      problems.append(f"line {line_of(match)}: comma join without a JOIN type")
++    elif word == "FROM":
++      in_from[-1] = True
++    elif word in _FROM_CLAUSE_ENDS:
++      in_from[-1] = False
++    elif word == "CASE":
++      open_cases.append((False, line_of(match)))
++    elif word == "ELSE" and open_cases:
++      open_cases[-1] = (True, open_cases[-1][1])
++    elif word == "END" and open_cases:
++      has_else, case_line = open_cases.pop()
++      if not has_else:
++        problems.append(f"line {case_line}: CASE without ELSE")
++    elif word == "JOIN" and previous not in _JOIN_TYPES:
++      problems.append(
++          f"line {line_of(match)}: JOIN without INNER, LEFT, RIGHT or CROSS"
++      )
++    previous = word
++  problems.extend(f"line {line}: CASE without END" for _, line in open_cases)
++  return problems
++
++
++def _countif_tests(sql: str) -> list[str]:
++  """Lists each COUNTIF that is compared with 0 or 1 to test for any row.
++
++  LOGICAL_OR says that directly, as the style guide asks.  The scan reads the
++  SQL without its comments.
++
++  Args:
++    sql: The text of a SQL file.
++
++  Returns:
++    Each COUNTIF and its comparison.  Empty when there are none.
++  """
++  sql = _squash(sql)
++  found: list[str] = []
++  for match in re.finditer(r"\bCOUNTIF\(", sql):
++    depth, end = 1, match.end()
++    while depth and end < len(sql):
++      depth += {"(": 1, ")": -1}.get(sql[end], 0)
++      end += 1
++    comparison = re.match(r" ?(?:[<>]=?|!=|<>|=) ?[01]\b", sql[end:])
++    if comparison:
++      found.append(sql[match.start() : end + comparison.end()])
++  return found
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_begins_with_license_header_and_blank_line(
++    file_texts: dict[str, str], filename: str
++) -> None:
++  """Each file opens with a block of '--' lines that starts with the license."""
++  header, body = _split_header(file_texts[filename])
++
++  header_lines = header.split("\n")
++  assert re.match(r"^-- Copyright \d{4} Google LLC$", header_lines[0])
++  assert "-- limitations under the License." in header_lines
++  assert all(line.startswith("--") for line in header_lines)
++  assert body.strip() and not body.startswith("\n")
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_ends_with_exactly_one_newline(
++    file_texts: dict[str, str], filename: str
++) -> None:
++  """Each file ends with one newline, as the repository's formatters require."""
++  text = file_texts[filename]
++
++  assert text.endswith("\n")
++  assert not text.endswith("\n\n")
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_has_no_trailing_whitespace_or_carriage_returns(
++    file_texts: dict[str, str], filename: str
++) -> None:
++  """No line of a file ends in whitespace or a carriage return."""
++  lines = file_texts[filename].split("\n")
++
++  offenders = [n for n, line in enumerate(lines, 1) if line != line.rstrip()]
++
++  assert not offenders, f"Trailing whitespace on lines {offenders}."
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_has_no_doubled_braces(
++    file_texts: dict[str, str], filename: str
++) -> None:
++  """A file has no '{{' or '}}', so a plain text replacement can fill it."""
++  lines = file_texts[filename].split("\n")
++
++  offenders = [
++      n for n, line in enumerate(lines, 1) if "{{" in line or "}}" in line
++  ]
++
++  assert not offenders, f"Doubled braces on lines {offenders}."
++
++
++@pytest.mark.parametrize("filename, expected", _PLACEHOLDERS_BY_FILE.items())
++def test_file_names_exactly_the_placeholders_the_plugin_fills(
++    bodies: dict[str, str], filename: str, expected: set[str]
++) -> None:
++  """A template has the placeholders the plugin formats it with, and no more."""
++  fields = list(string.Formatter().parse(bodies[filename]))
++
++  names = {name for _, name, _, _ in fields if name is not None}
++
++  assert names == expected
++  assert all(
++      spec == "" and conversion is None
++      for _, name, spec, conversion in fields
++      if name is not None
++  )
++
++
++@pytest.mark.parametrize("filename, expected", _PLACEHOLDERS_BY_FILE.items())
++def test_header_names_exactly_the_placeholders_of_its_template(
++    file_texts: dict[str, str], filename: str, expected: set[str]
++) -> None:
++  """A header lists the placeholders its template has, each in single braces."""
++  header, _ = _split_header(file_texts[filename])
++
++  names = set(re.findall(r"\{(\w+)\}", header))
++
++  assert names == expected
++  assert len(re.findall(r"[{}]", header)) == 2 * len(
++      re.findall(r"\{\w+\}", header)
++  ), "The header has a brace that is not part of a {placeholder}."
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_header_states_the_substitution_contract(
++    file_texts: dict[str, str], filename: str
++) -> None:
++  """A header tells a consumer to strip it, and what the template promises."""
++  prose = _header_prose(_split_header(file_texts[filename])[0])
++
++  for phrase in _CONTRACT_PHRASES:
++    assert phrase in prose, f"The header of {filename} lacks {phrase!r}."
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_declares_no_query_parameters(
++    bodies: dict[str, str], filename: str
++) -> None:
++  """Every query parameter comes from the caller, never from a template."""
++  assert "@" not in bodies[filename]
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_gives_every_case_an_else_and_every_join_a_type(
++    file_texts: dict[str, str], filename: str
++) -> None:
++  """Every CASE has an ELSE and every join names its type, as the lint needs."""
++  assert _case_and_join_problems(file_texts[filename]) == []
++
++
++@pytest.mark.parametrize(
++    "sql, problem_count",
++    [
++        ("SELECT CASE WHEN a THEN CASE WHEN b THEN 1 ELSE 2 END ELSE 3 END", 0),
++        ("SELECT * FROM t INNER JOIN UNNEST(arr) AS x WITH OFFSET AS i", 0),
++        ("SELECT * FROM t LEFT OUTER JOIN u USING (k, j)", 0),
++        (
++            (
++                "SELECT a, f(b, c) FROM t WHERE d IN (1, 2) GROUP BY a, b"
++                " ORDER BY a, b"
++            ),
++            0,
++        ),
++        ("SELECT (SELECT x FROM u), y FROM t", 0),
++        (
++            "-- CASE JOIN\nSELECT 'CASE', \"JOIN\", `CASE`, turn_end_timestamp",
++            0,
++        ),
++        ("SELECT /* CASE JOIN */ 1", 0),
++        ("SELECT CASE WHEN a THEN 1 END", 1),
++        ("SELECT CASE WHEN a THEN CASE WHEN b THEN 1 END ELSE 3 END", 1),
++        ("SELECT CASE WHEN a THEN 1 ELSE CASE WHEN b THEN 2 END END", 1),
++        ("SELECT * FROM t JOIN u USING (k)", 1),
++        ("SELECT * FROM t, UNNEST(arr) AS x", 1),
++        ("SELECT * FROM (SELECT * FROM t, u)", 1),
++        ("SELECT CASE WHEN a THEN 1", 1),
++    ],
++    ids=[
++        "nested-case-with-else",
++        "inner-join-unnest",
++        "left-outer-join",
++        "commas-outside-from",
++        "comma-after-subquery",
++        "comments-quotes-and-longer-names",
++        "block-comment",
++        "case-without-else",
++        "inner-case-without-else",
++        "case-in-else-without-else",
++        "bare-join",
++        "comma-join",
++        "comma-join-in-subquery",
++        "case-without-end",
++    ],
++)
++def test_case_and_join_scan_reports_what_the_lint_would(
++    sql: str, problem_count: int
++) -> None:
++  """The scan reports each CASE and join problem, and nothing else."""
++  assert len(_case_and_join_problems(sql)) == problem_count
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_names_its_ctes_in_pascal_case(
++    bodies: dict[str, str], filename: str
++) -> None:
++  """Each CTE has a PascalCase name, as the SQL style guide asks."""
++  names = _CTE_NAME_RE.findall(bodies[filename])
++
++  assert [
++      name for name in names if not re.fullmatch(r"[A-Z][A-Za-z0-9]*", name)
++  ] == []
++
++
++def test_cte_name_scan_finds_each_cte() -> None:
++  """The scan sees every CTE, so that the PascalCase check reads them all."""
++  sql = (
++      "WITH\n  raw_events AS (\n    SELECT 1\n  ),\n"
++      "  Turns AS (\n    SELECT 2 AS n\n  )\nSELECT n FROM Turns;\n"
++  )
++
++  assert _CTE_NAME_RE.findall(sql) == ["raw_events", "Turns"]
++
++
++@pytest.mark.parametrize("filename", _ALL_FILES)
++def test_file_tests_for_any_row_with_logical_or(
++    bodies: dict[str, str], filename: str
++) -> None:
++  """No COUNTIF is compared with 0 or 1; LOGICAL_OR tests for any row."""
++  assert _countif_tests(bodies[filename]) == []
++
++
++@pytest.mark.parametrize(
++    "sql, test_count",
++    [
++        ("SELECT COUNTIF(a) AS n", 0),
++        ("SELECT COUNTIF(a) > 10", 0),
++        ("SELECT COUNTIF(a) > 0", 1),
++        ("SELECT COUNTIF(f(a, b) = 'x')\n  = 0", 1),
++        ("SELECT COUNTIF(a) >= 1 AND COUNTIF(b) != 0", 2),
++    ],
++)
++def test_countif_scan_finds_each_test_for_any_row(
++    sql: str, test_count: int
++) -> None:
++  """The scan finds each COUNTIF that a comparison turns into a test."""
++  assert len(_countif_tests(sql)) == test_count
++
++
++@pytest.mark.parametrize("filename", _STATEMENT_FILES)
++def test_statement_file_ends_with_its_only_semicolon(
++    bodies: dict[str, str], filename: str
++) -> None:
++  """A view template is one statement, which ends with a ';'."""
++  body = bodies[filename]
++
++  assert body.endswith(";\n")
++  assert body.count(";") == 1
++
++
++def test_cte_file_has_no_semicolon(bodies: dict[str, str]) -> None:
++  """The shared CTEs begin a statement that another template ends."""
++  assert ";" not in bodies[_CTE_FILE]
++
++
++def test_plugin_loads_each_packaged_template(plugins_dir: pathlib.Path) -> None:
++  """The plugin loads every .sql file of its SQL directory, and only those."""
++  source = (plugins_dir / _PLUGIN_FILE).read_text(encoding="utf-8")
++
++  loaded = set(
++      re.findall(r'_load_eval_sql_template\(\s*"([^"]+)"\s*\)', source)
++  )
++  packaged = {path.name for path in (plugins_dir / _SQL_DIR).glob("*.sql")}
++
++  assert loaded == packaged == set(_ALL_FILES)
++
++
++def test_events_table_is_read_once_for_the_events_of_a_turn(
++    bodies: dict[str, str],
++) -> None:
++  """One CTE reads the table, and only events with a session and a turn."""
++  sql = _squash(bodies[_CTE_FILE])
++
++  assert sql.count("`{full_table_id}`") == 1
++  assert (
++      "FROM `{full_table_id}` WHERE session_id IS NOT NULL"
++      " AND invocation_id IS NOT NULL),"
++  ) in sql
++
++
++def test_instruction_falls_back_to_the_logged_system_prompt(
++    bodies: dict[str, str],
++) -> None:
++  """An agent's instruction is its AGENT_STARTING text, else its prompt."""
++  sql = _squash(bodies[_CTE_FILE])
++
++  assert (
++      "'instruction', COALESCE(NULLIF(instruction, ''), logged_system_prompt,"
++      " '')"
++  ) in sql
++
++
++def test_transfers_are_not_tool_calls(bodies: dict[str, str]) -> None:
++  """A transfer is not a tool call; AGENT_TRANSFER is the handoff."""
++  sql = _squash(bodies[_CTE_FILE])
++
++  assert (
++      "(event_type = 'TOOL_STARTING' AND COALESCE(tool_name, '') !="
++      " 'transfer_to_agent') AS is_tool_call"
++  ) in sql

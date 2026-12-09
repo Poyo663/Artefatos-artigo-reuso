@@ -1,0 +1,146 @@
+diff --git a/frappe/flow/doctype/flow_run/flow_run.py b/frappe/flow/doctype/flow_run/flow_run.py
+index c0b4669bb8..c9cbac1e73 100644
+--- a/frappe/flow/doctype/flow_run/flow_run.py
++++ b/frappe/flow/doctype/flow_run/flow_run.py
+@@ -204,6 +204,8 @@ def stream_with_persistence(
+ 			frappe.db.commit()
+ 		yield Error(message=str(e))
+ 	finally:
++		# The run's tools have finished; drop the source_run flag set for update_memory.
++		frappe.flags.flow_run = None
+ 		# Stream cut short (e.g. client disconnect raises GeneratorExit) before
+ 		# we persisted — record the run as failed so it doesn't sit in "Running".
+ 		if not persisted:
+diff --git a/frappe/flow/doctype/flow_session/flow_session.py b/frappe/flow/doctype/flow_session/flow_session.py
+index 94dcf4a439..2ef4c0434c 100644
+--- a/frappe/flow/doctype/flow_session/flow_session.py
++++ b/frappe/flow/doctype/flow_session/flow_session.py
+@@ -32,6 +32,13 @@ RESERVED_OUTPUT_TOKENS = 4096
+ RETRIEVAL_TOP_K = 8
+ 
+ 
++def _set_active_run(run: str | None) -> None:
++	"""Record which run is executing, so memories the update_memory tool creates during it
++	are stamped with this run as their source_run. flow.memory.memory reads this flag;
++	stream_with_persistence clears it when a streamed run ends."""
++	frappe.flags.flow_run = run
++
++
+ class FlowSession(Document):
+ 	# begin: auto-generated types
+ 	# This code is auto-generated. Do not modify anything in this block.
+@@ -154,7 +161,6 @@ class FlowSession(Document):
+ 			reference_name=reference_name,
+ 			config_snapshot=self._snapshot,
+ 		)
+-		frappe.flags.flow_run = run.name
+ 		self._persist_turn(input, attachment_data, run.name)
+ 		self._index_retrieval_attachments(run.name, {d["file"]: d["extracted_text"] for d in attachment_data})
+ 		run_input = self._build_prompt_messages()
+@@ -168,6 +174,9 @@ class FlowSession(Document):
+ 		# trigger runs don't park in Paused waiting for a confirmation no one can give.
+ 		self._runtime.auto_approve = auto_approve
+ 
++		# The update_memory tool reads this to stamp source_run. Scope tightly to the runtime
++		# call and clear after, so a stale run never leaks onto a later write in this request.
++		_set_active_run(run.name)
+ 		if stream:
+ 			return stream_with_persistence(lambda: self._runtime.run(run_input, stream=True), run)
+ 
+@@ -179,6 +188,8 @@ class FlowSession(Document):
+ 			if not frappe.flags.in_test:
+ 				frappe.db.commit()
+ 			raise
++		finally:
++			_set_active_run(None)
+ 		run.apply_result(result)
+ 		return run
+ 
+@@ -285,13 +296,13 @@ class FlowSession(Document):
+ 		if not run_name:
+ 			frappe.throw(_("This session has no paused run to resume."), title=_("Nothing to Resume"))
+ 		run = frappe.get_doc("Flow Run", run_name)
+-		frappe.flags.flow_run = run.name
+ 
+ 		self.reload()
+ 		messages = self._build_prompt_messages()
+ 		if not messages:
+ 			frappe.throw(_("This session has no transcript to resume from."))
+ 
++		_set_active_run(run.name)
+ 		if stream:
+ 			return stream_with_persistence(lambda: self._runtime.resume(messages, answers, stream=True), run)
+ 
+@@ -300,6 +311,8 @@ class FlowSession(Document):
+ 		except Exception as e:
+ 			run.mark_failed(str(e))
+ 			raise
++		finally:
++			_set_active_run(None)
+ 		run.apply_result(result)
+ 		return run
+ 
+diff --git a/frappe/flow/tests/test_ai_api.py b/frappe/flow/tests/test_ai_api.py
+index 04e5c094e5..d21e1f0100 100644
+--- a/frappe/flow/tests/test_ai_api.py
++++ b/frappe/flow/tests/test_ai_api.py
+@@ -88,6 +88,18 @@ def _confirm_call(call_id: str = "c1") -> ChatResponse:
+ 	)
+ 
+ 
++def _memory_call(content: str = "Widget A maps to WGT-001.", call_id: str = "m1") -> ChatResponse:
++	"""A response that calls update_memory (runs inline, no confirmation)."""
++	return ChatResponse(
++		content=None,
++		tool_calls=[
++			ToolCall(id=call_id, name="update_memory", arguments={"content": content, "scope": "agent"})
++		],
++		finish_reason="tool_calls",
++		usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
++	)
++
++
+ class TestStartRun(IntegrationTestCase):
+ 	@classmethod
+ 	def setUpClass(cls):
+@@ -794,3 +806,40 @@ class TestSubmitFeedback(IntegrationTestCase):
+ 		result = submit_feedback(run, "Down", comment="Widget A maps to WGT-001.")
+ 		submit_feedback(run, "None")
+ 		self.assertTrue(frappe.db.exists("Flow Agent Memory", result["memory"]))
++
++
++class TestMemoryRunProvenance(IntegrationTestCase):
++	@classmethod
++	def setUpClass(cls):
++		super().setUpClass()
++		sync_builtin_tools()
++
++	def setUp(self):
++		self.model = frappe.get_doc(_model_doc(title="Provenance Model")).insert()
++		self.agent = frappe.get_doc(
++			_agent_doc(self.model.name, title="Provenance Agent", tools=[{"tool": "update_memory"}])
++		).insert()
++
++	def tearDown(self):
++		frappe.flags.flow_run = None
++		frappe.db.rollback()
++
++	def test_agent_memory_stamped_with_run_then_flag_cleared(self):
++		with patch.object(Model, "chat", side_effect=[_memory_call(), _final("done")]):
++			payload = start_run("remember the mapping", agent=self.agent.name)
++
++		self.assertEqual(payload["status"], "Completed")
++		memory = frappe.get_doc("Flow Agent Memory", {"agent": self.agent.name})
++		self.assertEqual(memory.source, "Agent")
++		self.assertEqual(memory.source_run, payload["name"])
++		# The flag must not linger past the run that set it.
++		self.assertIsNone(frappe.flags.get("flow_run"))
++
++	def test_flag_cleared_when_run_fails(self):
++		def boom(self, messages, tools=None, *, stream=False):
++			raise RuntimeError("kaboom")
++
++		with patch.object(Model, "chat", new=boom):
++			with self.assertRaises(RuntimeError):
++				start_run("go", agent=self.agent.name)
++		self.assertIsNone(frappe.flags.get("flow_run"))

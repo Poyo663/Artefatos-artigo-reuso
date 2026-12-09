@@ -1,0 +1,285 @@
+diff --git a/frappe/core/doctype/user/test_user.py b/frappe/core/doctype/user/test_user.py
+index 28615b1f9d..9000977c13 100644
+--- a/frappe/core/doctype/user/test_user.py
++++ b/frappe/core/doctype/user/test_user.py
+@@ -668,6 +668,43 @@ class TestUser(IntegrationTestCase):
+ 			"The reset password link has been expired",
+ 		)
+ 
++	def test_bulk_add_roles_single_append(self):
++		from frappe.core.doctype.user.user import bulk_add_roles
++
++		for role_name in ["Accounts User", "Accounts Manager"]:
++			frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(
++				ignore_permissions=True, ignore_if_duplicate=True
++			)
++
++		with test_user(roles=["Accounts User"]) as user:
++			bulk_add_roles([user.name], ["Accounts Manager"])
++
++			user.reload()
++			current_roles = [d.role for d in user.roles]
++
++			self.assertIn("Accounts User", current_roles)
++			self.assertIn("Accounts Manager", current_roles)
++			self.assertEqual(len(current_roles), 2)
++
++	def test_bulk_add_roles_multiple_append(self):
++		from frappe.core.doctype.user.user import bulk_add_roles
++
++		for role_name in ["Accounts User", "Accounts Manager", "System Manager"]:
++			frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(
++				ignore_permissions=True, ignore_if_duplicate=True
++			)
++
++		with test_user(roles=["Accounts User"]) as user:
++			bulk_add_roles([user.name], ["Accounts Manager", "System Manager"])
++
++			user.reload()
++			current_roles = [d.role for d in user.roles]
++
++			self.assertIn("Accounts User", current_roles)
++			self.assertIn("Accounts Manager", current_roles)
++			self.assertIn("System Manager", current_roles)
++			self.assertEqual(len(current_roles), 3)
++
+ 
+ class TestImpersonation(FrappeAPITestCase):
+ 	def test_impersonation(self):
+diff --git a/frappe/core/doctype/user/user.py b/frappe/core/doctype/user/user.py
+index dc2da559f3..faf2788edd 100644
+--- a/frappe/core/doctype/user/user.py
++++ b/frappe/core/doctype/user/user.py
+@@ -754,26 +754,6 @@ class User(Document):
+ 				continue
+ 			self.append("roles", {"role": role})
+ 
+-	def handle_bulk_child_updates(self, child_doctype: str, field_updates: dict) -> bool:
+-		"""
+-		Custom hook to process child table bulk updates safely.
+-		Returns True if the update was handled customly (bypassing the framework's default
+-		destructive overwrite behavior), else False.
+-		"""
+-
+-		if child_doctype == "Has Role":
+-			roles_to_add = field_updates.get("role")
+-			if not roles_to_add:
+-				return True
+-			if isinstance(roles_to_add, str):
+-				roles_to_add = [roles_to_add]
+-
+-			self.append_roles(*roles_to_add)
+-
+-			return True
+-
+-		return False
+-
+ 	def add_roles(self, *roles):
+ 		"""Add roles to user and save"""
+ 		self.append_roles(*roles)
+@@ -1646,3 +1626,26 @@ def clear_session(sid_hash: str):
+ 	if owned:
+ 		delete_session(sid_hash=owned[0], reason="Force Logged out by the user", user=frappe.session.user)
+ 		frappe.toast(_("Successfully signed out"))
++	for session in sessions_data:
++		if sha256_hash(session) == sid_hash:
++			delete_session(sid=session, reason="Force Logged out by the user", user=frappe.session.user)
++			frappe.toast(_("Successfully signed out"))
++			return
++
++
++@frappe.whitelist(methods=["POST"])
++def bulk_add_roles(users: str | list, roles: str | list) -> None:
++	"""Bulk assign roles to multiple users without overwriting existing roles."""
++	frappe.has_permission("User", "write", throw=True)
++
++	if isinstance(users, str):
++		users = frappe.parse_json(users)
++	if isinstance(roles, str):
++		roles = frappe.parse_json(roles)
++
++	if not users or not roles:
++		return
++
++	for user_id in users:
++		user_doc = frappe.get_doc("User", user_id)
++		user_doc.add_roles(*roles)
+diff --git a/frappe/core/doctype/user/user_list.js b/frappe/core/doctype/user/user_list.js
+index e5ae90d110..232384a554 100644
+--- a/frappe/core/doctype/user/user_list.js
++++ b/frappe/core/doctype/user/user_list.js
+@@ -6,6 +6,43 @@ frappe.listview_settings["User"] = {
+ 	filters: [["enabled", "=", 1]],
+ 	onload(listview) {
+ 		this.set_default_app_options(listview);
++
++		listview.page.add_actions_menu_item(__("Add Roles"), () => {
++			const selected_users = listview.get_checked_items(true);
++			if (!selected_users.length) {
++				frappe.msgprint(__("Please select at least one user."));
++				return;
++			}
++
++			const dialog = new frappe.ui.Dialog({
++				title: __("Add Roles"),
++				fields: [
++					{
++						fieldtype: "TableMultiSelect",
++						fieldname: "roles",
++						label: __("Roles"),
++						reqd: 1,
++						options: "Has Role",
++					},
++				],
++				primary_action_label: __("Add"),
++				primary_action(values) {
++					if (!values.roles?.length) return;
++					const roles = values.roles.map((r) => r.role).filter(Boolean);
++					frappe.call({
++						method: "frappe.core.doctype.user.user.bulk_add_roles",
++						args: { users: selected_users, roles: roles },
++						freeze: true,
++						callback() {
++							dialog.hide();
++							listview.refresh();
++							frappe.show_alert(__("Roles added successfully"));
++						},
++					});
++				},
++			});
++			dialog.show();
++		});
+ 	},
+ 	prepare_data: function (data) {
+ 		data["user_for_avatar"] = data["name"];
+diff --git a/frappe/desk/doctype/bulk_update/bulk_update.py b/frappe/desk/doctype/bulk_update/bulk_update.py
+index 1b24950c49..c62222e30b 100644
+--- a/frappe/desk/doctype/bulk_update/bulk_update.py
++++ b/frappe/desk/doctype/bulk_update/bulk_update.py
+@@ -109,10 +109,6 @@ def _bulk_action(doctype, docnames, action, data, task_id=None):
+ 				if child_table_updates:
+ 					table_fields = doc.meta.get_table_fields()
+ 					for child_doctype, field_updates in child_table_updates.items():
+-						if hasattr(doc, "handle_bulk_child_updates"):
+-							handled = doc.handle_bulk_child_updates(child_doctype, field_updates)
+-							if handled:
+-								continue
+ 						# Find the table field that contains this child doctype
+ 						table_fieldname = next(
+ 							(field.fieldname for field in table_fields if field.options == child_doctype),
+diff --git a/frappe/desk/doctype/bulk_update/test_bulk_update.py b/frappe/desk/doctype/bulk_update/test_bulk_update.py
+index e78d01ac83..8d872b46f0 100644
+--- a/frappe/desk/doctype/bulk_update/test_bulk_update.py
++++ b/frappe/desk/doctype/bulk_update/test_bulk_update.py
+@@ -168,86 +168,3 @@ class TestBulkUpdate(IntegrationTestCase):
+ 			# bulk_update can commit, so its durable fixtures need durable cleanup.
+ 			frappe.db.commit()  # nosemgrep
+ 			frappe.db.commit()
+-
+-	def test_bulk_update_user_roles_single_append(self):
+-		"""Test adding a single role via bulk update appends rather than overwrites"""
+-		test_user = "test_single_role@example.com"
+-
+-		for role_name in ["Accounts User", "Accounts Manager"]:
+-			frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(
+-				ignore_permissions=True, ignore_if_duplicate=True
+-			)
+-
+-		if not frappe.db.exists("User", test_user):
+-			user = frappe.get_doc(
+-				{
+-					"doctype": "User",
+-					"email": test_user,
+-					"first_name": "Test",
+-					"roles": [{"role": "Accounts User"}],
+-				}
+-			).insert(ignore_permissions=True)
+-		else:
+-			user = frappe.get_doc("User", test_user)
+-			user.roles = []
+-			user.append("roles", {"role": "Accounts User"})
+-			user.save(ignore_permissions=True)
+-
+-		frappe.db.commit()
+-
+-		update_data = {"child_table_updates": {"Has Role": {"role": "Accounts Manager"}}}
+-
+-		failed = submit_cancel_or_update_docs("User", [test_user], action="update", data=update_data)
+-		self.assertEqual(failed, [])
+-
+-		user.reload()
+-		current_roles = [d.role for d in user.roles]
+-
+-		self.assertIn("Accounts User", current_roles)
+-		self.assertIn("Accounts Manager", current_roles)
+-		self.assertEqual(len(current_roles), 2)
+-
+-		frappe.delete_doc("User", test_user, ignore_permissions=True)
+-		frappe.db.commit()
+-
+-	def test_bulk_update_user_roles_multiple_append(self):
+-		"""Test adding multiple roles at once appends rather than overwrites"""
+-		test_user = "test_multi_role@example.com"
+-
+-		for role_name in ["Accounts User", "Accounts Manager", "System Manager"]:
+-			frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(
+-				ignore_permissions=True, ignore_if_duplicate=True
+-			)
+-
+-		if not frappe.db.exists("User", test_user):
+-			user = frappe.get_doc(
+-				{
+-					"doctype": "User",
+-					"email": test_user,
+-					"first_name": "Test",
+-					"roles": [{"role": "Accounts User"}],
+-				}
+-			).insert(ignore_permissions=True)
+-		else:
+-			user = frappe.get_doc("User", test_user)
+-			user.roles = []
+-			user.append("roles", {"role": "Accounts User"})
+-			user.save(ignore_permissions=True)
+-
+-		frappe.db.commit()
+-
+-		update_data = {"child_table_updates": {"Has Role": {"role": ["Accounts Manager", "System Manager"]}}}
+-
+-		failed = submit_cancel_or_update_docs("User", [test_user], action="update", data=update_data)
+-		self.assertEqual(failed, [])
+-
+-		user.reload()
+-		current_roles = [d.role for d in user.roles]
+-
+-		self.assertIn("Accounts User", current_roles)
+-		self.assertIn("Accounts Manager", current_roles)
+-		self.assertIn("System Manager", current_roles)
+-		self.assertEqual(len(current_roles), 3)
+-
+-		frappe.delete_doc("User", test_user, ignore_permissions=True)
+-		frappe.db.commit()
+diff --git a/frappe/public/js/frappe/list/bulk_operations.js b/frappe/public/js/frappe/list/bulk_operations.js
+index 7edf2cf1d7..6fd39fef78 100644
+--- a/frappe/public/js/frappe/list/bulk_operations.js
++++ b/frappe/public/js/frappe/list/bulk_operations.js
+@@ -364,9 +364,6 @@ export default class BulkOperations {
+ 				const { fieldname, is_child_field, child_doctype } = selected_field;
+ 				dialog.disable_primary_action();
+ 				let update_data = {};
+-				if (Array.isArray(value) && value.length > 0 && typeof value[0] === "object") {
+-					value = value.map((d) => d[fieldname]);
+-				}
+ 				if (is_child_field) {
+ 					// For child table fields, we need to update all rows in the child table
+ 					update_data = {
+@@ -433,10 +430,6 @@ export default class BulkOperations {
+ 			}
+ 			new_df.label = __("Value");
+ 			new_df.onchange = show_help_text;
+-			if (new_df.child_doctype === "Has Role" && new_df.fieldname === "role") {
+-				new_df.fieldtype = "TableMultiSelect";
+-				new_df.options = "Has Role";
+-			}
+ 
+ 			delete new_df.depends_on;
+ 			delete new_df.is_child_field;

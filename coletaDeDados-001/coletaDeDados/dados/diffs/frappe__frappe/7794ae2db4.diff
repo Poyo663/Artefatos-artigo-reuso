@@ -1,0 +1,318 @@
+diff --git a/frappe/__init__.py b/frappe/__init__.py
+index 8f41331d28..e0778df650 100644
+--- a/frappe/__init__.py
++++ b/frappe/__init__.py
+@@ -241,6 +241,7 @@ type FlagsDict = _dict[str, Any]  # type: ignore[no-any-explicit]
+ type FormDict = _dict[str, str]
+ 
+ db: LocalProxy["PyMariaDBDatabase" | "MariaDBDatabase" | "PostgresDatabase" | "SQLiteDatabase"] = local("db")
++duckdb = local("duckdb")
+ qb: LocalProxy["MariaDB" | "Postgres" | "SQLite"] = local("qb")
+ conf: LocalProxy[ConfType] = local("conf")
+ form_dict: LocalProxy[FormDict] = local("form_dict")
+@@ -417,6 +418,14 @@ def connect(site: str | None = None, db_name: str | None = None, set_admin_as_us
+ 		cur_db_name=db_name_,
+ 	)
+ 
++	import duckdb
++
++	local.duckdb = duckdb.connect(f"{db_name_}.db")
++	databases = [x[0] for x in frappe.duckdb.sql("show databases;").fetchall()]
++	if db_name_ not in databases:
++		frappe.duckdb.sql(f"create database {db_name_}")
++	frappe.duckdb.sql(f"use {db_name_}")
++
+ 	if set_admin_as_user:
+ 		set_user("Administrator")
+ 
+diff --git a/frappe/database/__init__.py b/frappe/database/__init__.py
+index 0a9ca0de57..bf5429028e 100644
+--- a/frappe/database/__init__.py
++++ b/frappe/database/__init__.py
+@@ -8,6 +8,7 @@ from shutil import which
+ from urllib.parse import quote
+ 
+ from frappe.database.database import savepoint
++from frappe.database.duckdb import *
+ 
+ 
+ def setup_database(force, verbose=None, mariadb_user_host_login_scope=None):
+@@ -26,6 +27,9 @@ def setup_database(force, verbose=None, mariadb_user_host_login_scope=None):
+ 
+ 		return frappe.database.postgres.setup_db.setup_database()
+ 
++	# Also setup DuckDB
++	import frappe.database.duckdb.setup_db
++
+ 
+ def bootstrap_database(verbose=None, source_sql=None):
+ 	import frappe
+diff --git a/frappe/database/duckdb/database.py b/frappe/database/duckdb/database.py
+new file mode 100644
+index 0000000000..bb83310d51
+--- /dev/null
++++ b/frappe/database/duckdb/database.py
+@@ -0,0 +1,57 @@
++import frappe
++from frappe import qb
++from frappe.database.database import Database
++from frappe.database.duckdb.schema import DuckDBTable
++
++
++def get_type_map():
++	return {
++		"Currency": ("decimal", "21,9"),
++		"Int": ("int", "11"),
++		"Long Int": ("bigint", "20"),
++		"Float": ("decimal", "21,9"),
++		"Percent": ("decimal", "21,9"),
++		"Check": ("tinyint", ""),
++		"Small Text": ("text", ""),
++		"Long Text": ("longtext", ""),
++		"Code": ("longtext", ""),
++		"Text Editor": ("longtext", ""),
++		"Markdown Editor": ("longtext", ""),
++		"HTML Editor": ("longtext", ""),
++		"Date": ("date", ""),
++		"Datetime": ("datetime", "6"),
++		"Time": ("time", "6"),
++		"Text": ("text", ""),
++		"Data": ("varchar", frappe.db.VARCHAR_LEN),
++		"Link": ("varchar", frappe.db.VARCHAR_LEN),
++		"Dynamic Link": ("varchar", frappe.db.VARCHAR_LEN),
++		"Password": ("text", ""),
++		"Select": ("varchar", frappe.db.VARCHAR_LEN),
++		"Rating": ("decimal", "3,2"),
++		"Read Only": ("varchar", frappe.db.VARCHAR_LEN),
++		"Attach": ("text", ""),
++		"Attach Image": ("text", ""),
++		"Signature": ("longtext", ""),
++		"Color": ("varchar", frappe.db.VARCHAR_LEN),
++		"Barcode": ("longtext", ""),
++		"Geolocation": ("longtext", ""),
++		"Duration": ("decimal", "21,9"),
++		"Icon": ("varchar", frappe.db.VARCHAR_LEN),
++		"Phone": ("varchar", frappe.db.VARCHAR_LEN),
++		"Autocomplete": ("varchar", frappe.db.VARCHAR_LEN),
++		"JSON": ("json", ""),
++	}
++
++
++def sync_to_duckdb():
++	res = frappe.get_all("DocType", {"sync_to_duckdb": 1}, pluck="name")
++	for dt in res:
++		_dt = qb.DocType(dt)
++
++		res = qb.from_(_dt).select(_dt.star).run(as_list=True)
++
++
++def drop_all_tables():
++	res = frappe.duckdb.sql("show tables").fetchall()
++	for x in res:
++		frappe.duckdb.sql(f'drop table "{x[0]}";')
+diff --git a/frappe/database/duckdb/schema.py b/frappe/database/duckdb/schema.py
+new file mode 100644
+index 0000000000..ddead877bc
+--- /dev/null
++++ b/frappe/database/duckdb/schema.py
+@@ -0,0 +1,160 @@
++import frappe
++from frappe.database.schema import DbColumn, DBTable, get_definition
++from frappe.utils import cint, cstr, flt
++from frappe.utils.defaults import get_not_null_defaults
++
++NOT_NULL_TYPES = ("Check", "Int", "Currency", "Float", "Percent")
++
++
++class DuckDBColumn(DbColumn):
++	def get_definition(self, for_modification=False):
++		column_def = get_definition(
++			self.fieldtype,
++			precision=self.precision,
++			length=self.length,
++			options=self.options,
++			duckdb=True,
++		)
++
++		if not column_def:
++			return column_def
++
++		null = True
++		default = None
++		unique = False
++
++		if self.fieldtype in NOT_NULL_TYPES:
++			null = False
++
++		if self.fieldtype in ("Check", "Int"):
++			default = cint(self.default)
++
++		elif self.fieldtype in ("Currency", "Float", "Percent"):
++			default = flt(self.default)
++
++		elif (
++			self.default
++			and (self.default not in frappe.db.DEFAULT_SHORTCUTS)
++			and not cstr(self.default).startswith(":")
++		):
++			default = frappe.db.escape(self.default)
++
++		if self.not_nullable and null:
++			if default is None:
++				default = get_not_null_defaults(self.fieldtype)
++				if isinstance(default, str):
++					default = frappe.db.escape(default)
++			null = False
++
++		if self.unique and not for_modification and (column_def not in ("text", "longtext")):
++			unique = True
++
++		if not null:
++			column_def += " NOT NULL"
++
++		if default is not None:
++			column_def += f" DEFAULT {default}"
++
++		if unique:
++			column_def += " UNIQUE"
++		return column_def
++
++
++class DuckDBTable(DBTable):
++	def is_new(self):
++		tables = [x[0] for x in frappe.duckdb.sql("show tables").fetchall()]
++		return self.table_name not in tables
++
++	def sync(self):
++		if self.meta.get("is_virtual"):
++			# no schema to sync for virtual doctypes
++			return
++		if self.is_new():
++			self.create()
++		else:
++			frappe.client_cache.delete_value(f"table_columns::{self.table_name}")
++			self.alter()
++
++	def get_columns_from_docfields(self):
++		"""
++		get columns from docfields and custom fields
++		"""
++		fields = self.meta.get_fieldnames_with_value(with_field_meta=True)
++
++		# optional fields like _comments
++		if not self.meta.get("istable"):
++			for fieldname in frappe.db.OPTIONAL_COLUMNS:
++				fields.append({"fieldname": fieldname, "fieldtype": "Text"})
++
++			# add _seen column if track_seen
++			if self.meta.get("track_seen"):
++				fields.append({"fieldname": "_seen", "fieldtype": "Text"})
++
++		for field in fields:
++			if field.get("is_virtual"):
++				continue
++
++			self.columns[field.get("fieldname")] = DuckDBColumn(
++				table=self,
++				fieldname=field.get("fieldname"),
++				fieldtype=field.get("fieldtype"),
++				length=field.get("length"),
++				default=field.get("default"),
++				set_index=field.get("search_index"),
++				options=field.get("options"),
++				unique=field.get("unique"),
++				precision=field.get("precision"),
++				not_nullable=field.get("not_nullable"),
++			)
++
++	def get_column_definitions(self):
++		column_list = [*frappe.db.DEFAULT_COLUMNS]
++
++		ret = []
++
++		column_order_in_db = frappe.db.sql(
++			f"select column_name from information_schema.columns where table_schema = '{frappe.conf.db_name}' and table_name ='{self.table_name}' order by ordinal_position;",
++			pluck="column_name",
++		)[7:]
++
++		for k in column_order_in_db:
++			if k not in column_list:
++				d = self.columns[k].get_definition()
++				if d:
++					ret.append(k + " " + d)
++					column_list.append(k)
++		return ret
++
++	def create(self):
++		additional_definitions = []
++		varchar_len = frappe.db.VARCHAR_LEN
++		name_column = f"name varchar({varchar_len}) primary key"
++
++		# columns
++		column_defs = self.get_column_definitions()
++		if column_defs:
++			additional_definitions += column_defs
++
++		# child table columns
++		if self.meta.get("istable", default=0):
++			additional_definitions += [
++				f"parent varchar({varchar_len})",
++				f"parentfield varchar({varchar_len})",
++				f"parenttype varchar({varchar_len})",
++				"index parent(parent)",
++			]
++		additional_definitions = ",\n".join(additional_definitions)
++
++		# create table
++		query = f"""create table \"{self.table_name}\" (
++			{name_column},
++			creation datetime(6),
++			modified datetime(6),
++			modified_by varchar({varchar_len}),
++			owner varchar({varchar_len}),
++			docstatus tinyint not null default '0',
++			idx int not null default '0',
++			{additional_definitions})
++			"""
++
++		frappe.duckdb.sql(query)
+diff --git a/frappe/database/duckdb/setup_db.py b/frappe/database/duckdb/setup_db.py
+new file mode 100644
+index 0000000000..af27d8faab
+--- /dev/null
++++ b/frappe/database/duckdb/setup_db.py
+@@ -0,0 +1,14 @@
++import os
++import sys
++
++import click
++
++import frappe
++from frappe.database.db_manager import DbManager
++
++
++def setup_database():
++	db_user = frappe.conf.db_user
++	db_name = frappe.local.conf.db_name
++	# dbman = DbManager(root_conn)
++	print((db_user, db_name))
+diff --git a/frappe/database/schema.py b/frappe/database/schema.py
+index 79e6bc8d00..b90158e94e 100644
+--- a/frappe/database/schema.py
++++ b/frappe/database/schema.py
+@@ -408,8 +408,13 @@ def validate_column_length(fieldname):
+ 		frappe.throw(_("Fieldname is limited to 64 characters ({0})").format(fieldname))
+ 
+ 
+-def get_definition(fieldtype, precision=None, length=None, *, options=None):
+-	d = frappe.db.type_map.get(fieldtype)
++def get_definition(fieldtype, precision=None, length=None, *, options=None, duckdb=False):
++	if duckdb:
++		from frappe.database.duckdb.database import get_type_map
++
++		d = get_type_map().get(fieldtype)
++	else:
++		d = frappe.db.type_map.get(fieldtype)
+ 
+ 	if (
+ 		fieldtype == "Link"

@@ -1,0 +1,376 @@
+diff --git a/frappe/studio/doctype/studio_app/studio_app.py b/frappe/studio/doctype/studio_app/studio_app.py
+index 3eca0eebd7..ae073c056d 100644
+--- a/frappe/studio/doctype/studio_app/studio_app.py
++++ b/frappe/studio/doctype/studio_app/studio_app.py
+@@ -358,6 +358,7 @@ class StudioApp(WebsiteGenerator):
+ 				"frappe_app": target_app,
+ 			},
+ 		)
++		frappe.db.set_value("Studio Component", {"studio_app": self.name}, "is_standard", 1)
+ 
+ 		self.is_standard = 1
+ 		self.frappe_app = target_app
+@@ -394,6 +395,7 @@ class StudioApp(WebsiteGenerator):
+ 
+ 		app_path = self.create_app_folder()
+ 		self.export_studio_pages(app_path)
++		self.export_studio_components()
+ 		self.add_to_studio_apps_txt()
+ 
+ 	def create_app_folder(self) -> str:
+@@ -431,6 +433,10 @@ class StudioApp(WebsiteGenerator):
+ 			page_doc = frappe.get_doc("Studio Page", page)
+ 			page_doc.export_page()
+ 
++	def export_studio_components(self):
++		for component in frappe.get_all("Studio Component", {"studio_app": self.name}, pluck="name"):
++			frappe.get_doc("Studio Component", component).export_component()
++
+ 	def get_router_file_path(self) -> str:
+ 		return os.path.join(self.get_folder_path(), "router.ts")
+ 
+diff --git a/frappe/studio/doctype/studio_component/patches/__init__.py b/frappe/studio/doctype/studio_component/patches/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/frappe/studio/doctype/studio_component/patches/set_component_owner.py b/frappe/studio/doctype/studio_component/patches/set_component_owner.py
+new file mode 100644
+index 0000000000..b13e6cdef3
+--- /dev/null
++++ b/frappe/studio/doctype/studio_component/patches/set_component_owner.py
+@@ -0,0 +1,17 @@
++import frappe
++
++from studio.studio.doctype.studio_component.studio_component import get_components_for_blocks
++
++
++def execute():
++	"""Components made before they belonged to an app join the first app that uses them, standard apps first."""
++	pages = frappe.get_all(
++		"Studio Page", fields=["studio_app", "blocks", "draft_blocks"], order_by="is_standard desc"
++	)
++	for page in pages:
++		for blocks in (page.blocks, page.draft_blocks):
++			for component in get_components_for_blocks(blocks):
++				if not component.studio_app:
++					frappe.get_doc("Studio Component", component.name).update(
++						{"studio_app": page.studio_app}
++					).save()
+diff --git a/frappe/studio/doctype/studio_component/studio_component.py b/frappe/studio/doctype/studio_component/studio_component.py
+index 76cdcf29df..57b970d10b 100644
+--- a/frappe/studio/doctype/studio_component/studio_component.py
++++ b/frappe/studio/doctype/studio_component/studio_component.py
+@@ -1,9 +1,8 @@
+ # Copyright (c) 2025, Frappe Technologies Pvt Ltd and contributors
+ # For license information, please see license.txt
+ 
+-import os
+-
+ import frappe
++from frappe import _
+ from frappe.model.document import Document
+ from frappe.model.naming import append_number_if_name_exists
+ 
+@@ -13,6 +12,7 @@ from studio.export import (
+ 	parse_json,
+ 	remove_empty_values,
+ 	validate_standard_app_change,
++	write_document_file,
+ )
+ from studio.realtime import publish_doc_change
+ from studio.utils import walk_blocks
+@@ -55,27 +55,33 @@ class StudioComponent(Document):
+ 
+ 	def validate(self):
+ 		validate_standard_app_change(self)
++		# a component is standard once it is exported with its app, and stays so
++		if self.studio_app and can_export(self.get_app()):
++			self.is_standard = 1
++		if self.is_standard and not self.studio_app:
++			frappe.throw(_("A standard component must belong to a Studio App."))
+ 
+ 	def on_update(self):
++		if can_export(self):
++			self.export_component()
+ 		publish_doc_change("Studio Component", self.name)
+ 
+ 	def on_trash(self):
+ 		validate_standard_app_change(self)
++		if can_export(self):
++			delete_file(self.get_folder_path(), f"{self.name}.json")
++
++	def export_component(self):
++		frappe.create_folder(self.get_folder_path())
++		write_document_file(self, folder=self.get_folder_path())
++
++	def get_app(self):
++		return frappe.get_cached_doc("Studio App", self.studio_app)
+ 
+-	@frappe.whitelist()
+-	def delete_component(self, studio_app: str | None = None):
+-		self.delete()
+-		# an unowned component can still be exported into the app it was deleted from
+-		studio_app = self.studio_app or studio_app
+-		if not studio_app:
+-			return
+-
+-		app = frappe.db.get_value("Studio App", studio_app, ["frappe_app", "is_standard"], as_dict=True)
+-		if can_export(app):
+-			app_path = frappe.get_app_source_path(app.frappe_app, "studio", studio_app, "studio_components")
+-			component_path = os.path.join(app_path, f"{self.component_id}.json")
+-			print("Deleting component file at:", component_path)
+-			delete_file(component_path)
++	def get_folder_path(self) -> str:
++		return frappe.get_app_source_path(
++			self.get_app().frappe_app, "studio", self.studio_app, "studio_components"
++		)
+ 
+ 
+ def get_components_for_blocks(blocks) -> list[dict]:
+diff --git a/frappe/studio/doctype/studio_component/test_studio_component.py b/frappe/studio/doctype/studio_component/test_studio_component.py
+index 2364e7bfef..60e7df5b08 100644
+--- a/frappe/studio/doctype/studio_component/test_studio_component.py
++++ b/frappe/studio/doctype/studio_component/test_studio_component.py
+@@ -12,6 +12,7 @@ from studio.studio.doctype.studio_app.test_studio_app import (
+ 	make_studio_app,
+ 	make_studio_page,
+ )
++from studio.studio.doctype.studio_component.patches import set_component_owner
+ 
+ 
+ class TestStudioComponent(IntegrationTestCase):
+@@ -48,21 +49,29 @@ class TestStudioComponent(IntegrationTestCase):
+ 
+ 		self.assertFalse(frappe.db.exists("Studio Component", component.name))
+ 
+-	def test_exported_components_are_standard_and_owned(self):
++	def test_unowned_components_join_the_first_app_using_them(self):
++		app = make_studio_app(app_name="owner-" + frappe.generate_hash(length=10))
++		unowned = frappe.get_doc(doctype="Studio Component", component_name="Unowned").insert()
++		blocks = [{"componentName": unowned.name, "isStudioComponent": True, "children": []}]
++		make_studio_page(app.name, blocks=frappe.as_json(blocks))
++
++		set_component_owner.execute()
++
++		self.assertEqual(frappe.db.get_value("Studio Component", unowned.name, "studio_app"), app.name)
++
++	def test_standard_components_write_and_remove_their_files(self):
+ 		with exports_in_tempdir():
+ 			app = make_studio_app(app_name="exported-" + frappe.generate_hash(length=10))
+-			unowned = frappe.get_doc(doctype="Studio Component", component_name="Unowned").insert()
+-			blocks = [{"componentName": unowned.name, "isStudioComponent": True, "children": []}]
+-			make_studio_page(app.name, blocks=frappe.as_json(blocks))
+-			app.reload()
+-
+ 			app.enable_app_export("studio")
+ 
+-			unowned.reload()
+-			path = os.path.join(app.get_folder_path(), "studio_components", f"{unowned.name}.json")
+-			exported = frappe.parse_json(frappe.read_file(path))
+-		self.assertEqual((unowned.is_standard, unowned.studio_app), (1, app.name))
+-		self.assertEqual((exported.is_standard, exported.studio_app), (1, app.name))
++			created = frappe.get_doc(
++				doctype="Studio Component", component_name="Created", studio_app=app.name
++			).insert()
++			path = os.path.join(created.get_folder_path(), f"{created.name}.json")
++			self.assertTrue(created.is_standard)
++			self.assertTrue(os.path.exists(path))
++			created.delete()
++			self.assertFalse(os.path.exists(path))
+ 
+ 	def test_export_drops_empty_block_values(self):
+ 		block = {
+diff --git a/frappe/studio/doctype/studio_page/studio_page.py b/frappe/studio/doctype/studio_page/studio_page.py
+index 72a27486bd..e0ff36308a 100644
+--- a/frappe/studio/doctype/studio_page/studio_page.py
++++ b/frappe/studio/doctype/studio_page/studio_page.py
+@@ -114,7 +114,6 @@ class StudioPage(Document):
+ 			# script lives in the companion .ts (code mode), so keep it out of the JSON
+ 			write_document_file(self, folder=self.get_folder_path(), exclude_fields=["script"])
+ 			self.relocate_on_retitle()
+-			self.export_components()
+ 
+ 	def export_script_to_file(self):
+ 		"""Move the page script into its companion <page>.ts and clear the DB `script` field. Called on enabling exports"""
+@@ -217,49 +216,6 @@ class StudioPage(Document):
+ 			os.rename(old_page_script, self.get_script_file_path())
+ 		delete_folder(old_folder)
+ 
+-	def export_components(self):
+-		if components := self.get_studio_components():
+-			folder = self.get_component_folder_path()
+-			frappe.create_folder(folder)
+-			for component in components:
+-				doc = frappe.get_doc("Studio Component", component)
+-				# components made before components had an app join the first app that exports them
+-				if not (doc.is_standard and doc.studio_app):
+-					doc.db_set({"is_standard": 1, "studio_app": doc.studio_app or self.studio_app})
+-				write_document_file(doc, folder=folder)
+-
+-	def get_studio_components(self):
+-		components = set()
+-
+-		def add_component(block):
+-			if block.get("isStudioComponent"):
+-				components.add(block.get("componentName"))
+-
+-			for child in block.get("children", []):
+-				add_component(child)
+-
+-			if slots := block.get("componentSlots"):
+-				for slot in slots.values():
+-					content = slot.get("slotContent")
+-					if not isinstance(content, list):
+-						continue
+-					for slot_child in content:
+-						add_component(slot_child)
+-
+-		def get_root_block(blocks):
+-			if isinstance(blocks, str):
+-				blocks = frappe.parse_json(blocks)
+-			return blocks[0]
+-
+-		if self.has_blocks():
+-			root_block = get_root_block(self.blocks)
+-			add_component(root_block)
+-		if self.has_blocks(check_draft=True):
+-			root_block = get_root_block(self.draft_blocks)
+-			add_component(root_block)
+-
+-		return components
+-
+ 	def has_blocks(self, check_draft: bool = False):
+ 		if check_draft:
+ 			if self.draft_blocks and self.draft_blocks != "[]":
+@@ -434,10 +390,6 @@ class StudioPage(Document):
+ 			path.append(self.get_file_name())
+ 		return frappe.get_app_source_path(self.frappe_app, *path)
+ 
+-	def get_component_folder_path(self) -> str:
+-		path = ["studio", self.studio_app, "studio_components"]
+-		return frappe.get_app_source_path(self.frappe_app, *path)
+-
+ 	def get_file_name(self):
+ 		return f"{self.get_export_docname()}.json"
+ 
+diff --git a/frappe/studio/patches.txt b/frappe/studio/patches.txt
+index e911b3b15b..27f56cd4b5 100644
+--- a/frappe/studio/patches.txt
++++ b/frappe/studio/patches.txt
+@@ -21,3 +21,4 @@ studio.studio.doctype.studio_page.patches.fold_raw_styles_into_base_styles
+ studio.studio.doctype.studio_page.patches.migrate_blocks_to_frappe_ui_v1
+ studio.studio.doctype.studio_page.patches.migrate_charts_to_frappe_ui_charts
+ studio.studio.doctype.studio_page.patches.migrate_get_icon_calls
++studio.studio.doctype.studio_component.patches.set_component_owner
+diff --git a/frappe/studio/sync.py b/frappe/studio/sync.py
+index fbf8083ca2..2587f5de03 100644
+--- a/frappe/studio/sync.py
++++ b/frappe/studio/sync.py
+@@ -5,6 +5,7 @@ from frappe.modules.import_file import import_file_by_path
+ from frappe.modules.patch_handler import _patch_mode
+ 
+ from studio.build import build_custom_apps
++from studio.sync_json import own_component
+ 
+ 
+ def after_migrate():
+@@ -102,10 +103,11 @@ def sync_components(app_folder):
+ 	if not os.path.exists(studio_component_folder):
+ 		return
+ 
++	studio_app = read_json_file(get_app_file_path(app_folder)).get("name")
+ 	for component in os.listdir(studio_component_folder):
+ 		if component.endswith(".json"):
+ 			component_path = os.path.join(studio_component_folder, component)
+-			import_file_by_path(component_path)
++			import_file_by_path(component_path, pre_process=own_component(studio_app))
+ 
+ 
+ def get_app_file_path(app_folder) -> str:
+diff --git a/frappe/studio/sync_json.py b/frappe/studio/sync_json.py
+index 2af095ab70..8124d12802 100644
+--- a/frappe/studio/sync_json.py
++++ b/frappe/studio/sync_json.py
+@@ -39,8 +39,9 @@ def sync_file(path: str) -> dict | None:
+ 	if not doctype or not os.path.exists(path) or is_in_sync(path):
+ 		return None
+ 
++	pre_process = own_component(get_studio_relative_parts(path)[0]) if doctype == "Studio Component" else None
+ 	# `force` because editing JSON on disk doesn't bump its `modified`
+-	if not import_file_by_path(path, force=True):
++	if not import_file_by_path(path, force=True, pre_process=pre_process):
+ 		return None
+ 
+ 	# Mirrors frappe stamping `migration_hash` after its own imports.
+@@ -48,6 +49,11 @@ def sync_file(path: str) -> dict | None:
+ 	return synced_doc_identity(path, doctype)
+ 
+ 
++def own_component(studio_app: str):
++	"""A component belongs to the app whose folder holds its file, so files from before ownership sync too."""
++	return lambda doc: doc.update({"studio_app": studio_app, "is_standard": 1})
++
++
+ def synced_doc_identity(path: str, doctype: str) -> dict:
+ 	data = frappe.parse_json(frappe.read_file(path))
+ 	return {
+diff --git a/frappe/studio/tests/test_sync.py b/frappe/studio/tests/test_sync.py
+index af954bd5ec..61d1f1f669 100644
+--- a/frappe/studio/tests/test_sync.py
++++ b/frappe/studio/tests/test_sync.py
+@@ -72,14 +72,20 @@ class TestSync(IntegrationTestCase):
+ 	def test_sync_exported_components(self):
+ 		with exports_in_tempdir():
+ 			app = make_standard_app()
+-			component = make_component("Card")
+-			make_studio_page(app.name, blocks=frappe.as_json([component_ref(component)]))
++			component = make_component("Card", studio_app=app.name)
++			# a file from before components had an app
++			path = os.path.join(component.get_folder_path(), f"{component.name}.json")
++			data = frappe.parse_json(frappe.read_file(path))
++			del data["studio_app"], data["is_standard"]
++			with open(path, "w") as f:
++				f.write(frappe.as_json(data))
+ 			frappe.db.delete("Studio Component", {"name": component.name})
+ 
+ 			sync_studio_apps("frappe")
+ 
++			synced = frappe.get_doc("Studio Component", component.name)
+ 			self.assertEqual(
+-				frappe.db.get_value("Studio Component", component.name, "component_name"), "Card"
++				(synced.component_name, synced.studio_app, synced.is_standard), ("Card", app.name, 1)
+ 			)
+ 
+ 	def test_before_app_uninstall_deletes_its_apps(self):
+diff --git a/studio/src/stores/componentEditorStore.ts b/studio/src/stores/componentEditorStore.ts
+index da2993ed70..476ced816a 100644
+--- a/studio/src/stores/componentEditorStore.ts
++++ b/studio/src/stores/componentEditorStore.ts
+@@ -125,13 +125,8 @@ const useComponentEditorStore = defineStore("componentEditorStore", () => {
+ 				`Are you sure you want to delete the component '${component.component_name}'?`,
+ 			)
+ 			if (confirmed) {
+-				const store = useStudioStore()
+-				studioComponents.runDocMethod
+-					.submit({
+-						method: "delete_component",
+-						name: component.component_id,
+-						studio_app: store.activeApp?.name,
+-					})
++				studioComponents.delete
++					.submit(component.component_id)
+ 					.then(() => {
+ 						toast.success(`Component '${component.component_name}' deleted`)
+ 						studioComponents.reload()
+diff --git a/studio/src/stores/studioStore.ts b/studio/src/stores/studioStore.ts
+index cd9c3169a9..da87903986 100644
+--- a/studio/src/stores/studioStore.ts
++++ b/studio/src/stores/studioStore.ts
+@@ -149,7 +149,7 @@ const useStudioStore = defineStore("store", () => {
+ 		await studioPages.reload()
+ 	}
+ 
+-	// components made before components had an app have no owner, so every app lists them
++	// components without an app are listed everywhere, in case the owner patch did not run
+ 	async function setAppComponents(appName: string) {
+ 		studioComponents.filters = { is_disabled: 0, studio_app: ["in", [appName, ""]] }
+ 		await studioComponents.reload()

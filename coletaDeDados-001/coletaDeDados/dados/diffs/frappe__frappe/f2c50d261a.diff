@@ -1,0 +1,2049 @@
+diff --git a/frappe/boot.py b/frappe/boot.py
+index 5f28d906a8..c060f6405d 100644
+--- a/frappe/boot.py
++++ b/frappe/boot.py
+@@ -817,7 +817,7 @@ def get_module_sidebars():
+ 	workspaces_by_module = get_module_workspaces()
+ 	onboardings = get_permitted_onboardings()
+ 
+-	from frappe.desk.doctype.module_sidebar_customization.module_sidebar_customization import (
++	from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
+ 		apply_customizations,
+ 		get_customization,
+ 	)
+diff --git a/frappe/desk/doctype/custom_module_sidebar/__init__.py b/frappe/desk/doctype/custom_module_sidebar/__init__.py
+new file mode 100644
+index 0000000000..e69de29bb2
+diff --git a/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.json b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.json
+new file mode 100644
+index 0000000000..6cc4ab104f
+--- /dev/null
++++ b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.json
+@@ -0,0 +1,100 @@
++{
++ "actions": [],
++ "autoname": "hash",
++ "creation": "2026-08-11 21:30:00.000000",
++ "description": "Sidebar intent for a module, at either of the two layers a site has. `user` is what tells them apart: blank is the site layer, curated by a Workspace Manager and applying to everyone; a user's name is that person's own arrangement, which is applied on top and wins. The `Custom *` prefix elsewhere in this repo means site-owned override of app-shipped content, and this doctype knowingly overloads it: with the layers structurally identical there is nothing to gain from a second doctype, and `user` makes the layer unambiguous at a glance. Do not \"fix\" this by splitting it.",
++ "doctype": "DocType",
++ "engine": "InnoDB",
++ "field_order": [
++  "module",
++  "user",
++  "column_break_head",
++  "label",
++  "header_icon",
++  "items_section",
++  "sidebar_items"
++ ],
++ "fields": [
++  {
++   "fieldname": "module",
++   "fieldtype": "Link",
++   "in_list_view": 1,
++   "in_standard_filter": 1,
++   "label": "Module",
++   "options": "Module Def",
++   "reqd": 1
++  },
++  {
++   "description": "Blank means the site layer, which applies to everyone and is overridden by each user's own arrangement.",
++   "fieldname": "user",
++   "fieldtype": "Link",
++   "in_list_view": 1,
++   "in_standard_filter": 1,
++   "label": "User",
++   "options": "User"
++  },
++  {
++   "fieldname": "column_break_head",
++   "fieldtype": "Column Break"
++  },
++  {
++   "description": "Overrides the dock label for this module.",
++   "fieldname": "label",
++   "fieldtype": "Data",
++   "label": "Label"
++  },
++  {
++   "fieldname": "header_icon",
++   "fieldtype": "Icon",
++   "label": "Header Icon",
++   "options": "Emojis"
++  },
++  {
++   "fieldname": "items_section",
++   "fieldtype": "Section Break",
++   "label": "Sidebar Items"
++  },
++  {
++   "description": "One ordered list holding both references to base items (`added` unset -- non-empty fields override, empty fields mean no opinion) and items this layer added (`added` set -- full items, rendered as they stand). Row order is the arrangement; base items not named here keep their base order and follow the ones that are, which is how a newly installed app's items still reach someone who has already reordered.",
++   "fieldname": "sidebar_items",
++   "fieldtype": "Table",
++   "label": "Sidebar Items",
++   "options": "Module Sidebar Item"
++  }
++ ],
++ "grid_page_length": 50,
++ "index_web_pages_for_search": 1,
++ "links": [],
++ "modified": "2026-08-11 21:30:00.000000",
++ "modified_by": "Administrator",
++ "module": "Desk",
++ "name": "Custom Module Sidebar",
++ "naming_rule": "Random",
++ "owner": "Administrator",
++ "permissions": [
++  {
++   "create": 1,
++   "delete": 1,
++   "email": 1,
++   "export": 1,
++   "print": 1,
++   "read": 1,
++   "report": 1,
++   "role": "Workspace Manager",
++   "share": 1,
++   "write": 1
++  },
++  {
++   "create": 1,
++   "delete": 1,
++   "print": 1,
++   "read": 1,
++   "role": "Desk User",
++   "write": 1
++  }
++ ],
++ "row_format": "Dynamic",
++ "sort_field": "creation",
++ "sort_order": "DESC",
++ "states": []
++}
+diff --git a/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.py b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.py
+new file mode 100644
+index 0000000000..33faa6fa98
+--- /dev/null
++++ b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar.py
+@@ -0,0 +1,470 @@
++# Copyright (c) 2026, Frappe Technologies and contributors
++# For license information, please see license.txt
++
++import frappe
++from frappe import _
++from frappe.desk.doctype.module_sidebar.module_sidebar import assign_keys
++from frappe.model.document import Document
++
++# Cached set of `(module, user)` pairs that have a customization, so the boot path can skip a
++# DB hit for the overwhelming majority that have none. Same trick as Workspace Customization.
++CUSTOMIZED_KEYS_CACHE_KEY = "customized_module_sidebars"
++
++SITE_LAYER = ""
++
++# What a row carries when it *is* an item rather than a reference to one. The same fields a
++# base item has, because an added item renders through the same code with no special-casing.
++ADDED_ITEM_FIELDS = (
++	"type",
++	"label",
++	"link_type",
++	"link_to",
++	"icon",
++	"child",
++	"indent",
++	"collapsible",
++	"keep_closed",
++	"url",
++	"show_arrow",
++	"filters",
++	"route_options",
++	"open_in_new_tab",
++	"default_workspace",
++)
++
++# What a *reference* row may say about the base item it names. Deliberately short: a reference
++# stores an opinion, never a copy. Storing the whole body is what would let one reorder freeze
++# the site's labels and the app's links forever.
++REFERENCE_FIELDS = ("label", "icon")
++
++
++class CustomModuleSidebar(Document):
++	_DOCTYPE_NAME = "Custom Module Sidebar"
++
++	# begin: auto-generated types
++	# This code is auto-generated. Do not modify anything in this block.
++
++	from typing import TYPE_CHECKING
++
++	if TYPE_CHECKING:
++		from frappe.desk.doctype.module_sidebar_item.module_sidebar_item import ModuleSidebarItem
++		from frappe.types import DF
++
++		header_icon: DF.Icon | None
++		label: DF.Data | None
++		module: DF.Link
++		sidebar_items: DF.Table[ModuleSidebarItem]
++		user: DF.Link | None
++	# end: auto-generated types
++
++	def validate(self):
++		self.validate_unique()
++		self.key_the_items()
++
++	def validate_unique(self):
++		existing = frappe.db.exists(
++			self._DOCTYPE_NAME,
++			{
++				"module": self.module,
++				"user": self.user or SITE_LAYER,
++				"name": ["!=", self.name],
++			},
++		)
++		if existing:
++			frappe.throw(
++				_("A customization for {0} already exists for this layer.").format(self.module),
++				frappe.DuplicateEntryError,
++			)
++
++	def key_the_items(self):
++		"""Every row is matched to a base item by `key`, so every row needs one.
++
++		A reference with no key names nothing, so it is dropped rather than given a derived one
++		-- a derived key would be a coincidence, and coinciding with a real base item is worse
++		than saying nothing. An added row *is* an item and gets its key from the same derivation
++		base items use, which is what keeps it identifiable across saves: the child rows are
++		hash-named and recreated on every save, so anything anchored to a row name would come
++		loose the first time somebody else's layer was written.
++		"""
++		self.set("sidebar_items", [row for row in self.sidebar_items if row.added or row.key])
++		assign_keys(self.sidebar_items)
++
++	def on_update(self):
++		self.clear_customization_cache()
++
++	def on_trash(self):
++		self.clear_customization_cache()
++
++	def clear_customization_cache(self):
++		frappe.cache.delete_value(CUSTOMIZED_KEYS_CACHE_KEY)
++		if self.user:
++			# a user-scoped arrangement only invalidates that user's boot
++			frappe.cache.hdel("bootinfo", self.user)
++		else:
++			frappe.cache.delete_key("bootinfo")
++
++
++def get_customized_keys() -> set[tuple[str, str]]:
++	"""Cached `(module, user)` pairs carrying a customization.
++
++	This is the whole cost-control story: an uncustomized site pays one redis read on boot
++	instead of a query per module.
++	"""
++	keys = frappe.cache.get_value(CUSTOMIZED_KEYS_CACHE_KEY)
++	if keys is None:
++		keys = [
++			(row.module, row.user or SITE_LAYER)
++			for row in frappe.get_all("Custom Module Sidebar", fields=["module", "user"])
++		]
++		frappe.cache.set_value(CUSTOMIZED_KEYS_CACHE_KEY, keys)
++	return {tuple(k) for k in keys}
++
++
++def get_customization(module: str, user: str | None) -> "CustomModuleSidebar | None":
++	"""The customization for one layer, or None. Cheap when there is none."""
++	layer = user or SITE_LAYER
++	if (module, layer) not in get_customized_keys():
++		return None
++
++	name = frappe.db.exists("Custom Module Sidebar", {"module": module, "user": layer or ["in", ["", None]]})
++	return frappe.get_cached_doc("Custom Module Sidebar", name) if name else None
++
++
++def get_layers(module: str, user: str | None) -> list["CustomModuleSidebar"]:
++	"""The layers to apply, in order: the site's first, then the user's own.
++
++	Later layers win, so a user's `hidden: 0` un-hides something the site hid -- a preference
++	beating a preference, which is what a per-user layer is for.
++	"""
++	return [layer for layer in (get_customization(module, None), get_customization(module, user)) if layer]
++
++
++# ---------------------------------------------------------------------------------------
++# The merge engine
++# ---------------------------------------------------------------------------------------
++
++
++def apply_customizations(module: str, items: list[dict], user: str) -> tuple[list[dict], bool]:
++	"""Apply the site and user layers to a module's already-filtered item list.
++
++	Runs **after** permission filtering, deliberately: a layer can then never resurface an item
++	the user may not see, and an added item still has to pass the same check before it lands
++	here. Returns `(items, customized)`.
++	"""
++	layers = get_layers(module, user)
++	if not layers:
++		return items, False
++
++	return merge_layers(items, layers), True
++
++
++def merge_layers(items: list[dict], layers: list["CustomModuleSidebar"]) -> list[dict]:
++	"""Fold each layer into `items`, in order, and drop what is left hidden.
++
++	Hiding is resolved across all the layers before anything is removed rather than layer by
++	layer, which is what makes un-hiding possible at all: a user's `hidden: 0` has to find the
++	item the site hid still in the list to say anything about it.
++
++	Unknown keys are silently skipped rather than errored. That is what makes an app
++	re-authoring its sidebar non-fatal -- some rows survive by coincidence, the rest simply
++	stop applying.
++	"""
++	resolved = [dict(item) for item in items]
++	hidden: dict[str, bool] = {}
++
++	for layer in layers:
++		resolved = apply_layer(resolved, hidden, layer)
++
++	return [item for item in resolved if not hidden.get(item.get("key"))]
++
++
++def apply_layer(items: list[dict], hidden: dict[str, bool], layer: "CustomModuleSidebar") -> list[dict]:
++	"""One layer's arrangement, folded into `items`. Mutates `hidden`, which spans the layers."""
++	by_key = {item.get("key"): item for item in items}
++	arranged: list[str] = []
++
++	for row in layer.sidebar_items:
++		# a key named twice is a client sending the same item twice; the first position wins,
++		# because the alternative is rendering the item twice
++		if not row.key or row.key in arranged:
++			continue
++
++		if row.added:
++			by_key[row.key] = shape_added_item(row)
++		elif row.key in by_key:
++			by_key[row.key] = {**by_key[row.key], **overrides(row)}
++		else:
++			# an item the app has since deleted, or one this user may not see: skipped, never
++			# raised, and never conjured into the list
++			continue
++
++		hidden[row.key] = bool(row.hidden)
++		arranged.append(row.key)
++
++	# Items the layer never named keep their incoming order and follow the ones it did, so an
++	# app adding an item still surfaces for someone who has already reordered.
++	seen = set(arranged)
++	return [by_key[key] for key in arranged] + [item for item in items if item.get("key") not in seen]
++
++
++def overrides(row) -> dict:
++	"""What a reference row says about the item it names. An empty field is no opinion."""
++	return {field: row.get(field) for field in REFERENCE_FIELDS if row.get(field)}
++
++
++def shape_added_item(row) -> dict:
++	"""An added row, in the shape the boot payload uses for a base item."""
++	item = {field: row.get(field) for field in ADDED_ITEM_FIELDS}
++	item.update(
++		{
++			"key": row.key,
++			"label": _(row.label),
++			"tab": row.navigate_to_tab,
++			"added": 1,
++		}
++	)
++	return item
++
++
++# ---------------------------------------------------------------------------------------
++# Write API
++# ---------------------------------------------------------------------------------------
++
++
++def module_payload(**extra) -> dict:
++	"""The desk state a customization write invalidates, for the client to swap in place."""
++	from frappe.boot import build_entity_module_map, get_module_sidebars
++
++	module_sidebars = get_module_sidebars()
++	return {
++		"module_sidebars": module_sidebars,
++		"entity_module": build_entity_module_map(module_sidebars),
++		**extra,
++	}
++
++
++@frappe.whitelist()
++def save_sidebar_customization(
++	module: str, items: list | str | None = None, label: str | None = None, header_icon: str | None = None
++):
++	"""Save the session user's arrangement of a module's sidebar.
++
++	`items` is the whole ordered arrangement the client is showing -- the shape a Sortable
++	produces -- not a delta. A row naming a base item carries `key` and whatever the user has
++	an opinion about; a row the user added carries `added: 1` and the item itself. Omitted, the
++	arrangement is left as it stands, which is what lets the header be renamed on its own.
++	"""
++	return _save_customization(module, items, user=frappe.session.user, label=label, header_icon=header_icon)
++
++
++@frappe.whitelist()
++def save_site_sidebar(
++	module: str, items: list | str | None = None, label: str | None = None, header_icon: str | None = None
++):
++	"""Save the site-wide layer, which applies to everyone a user's own layer does not override."""
++	check_workspace_manager(_("You need to be Workspace Manager to change this for everyone."))
++	return _save_customization(module, items, user=None, label=label, header_icon=header_icon)
++
++
++@frappe.whitelist()
++def reset_user_sidebar(module: str):
++	"""Drop the user's own layer, falling back to the site layer and then the base."""
++	return _reset(module, frappe.session.user)
++
++
++@frappe.whitelist()
++def reset_site_sidebar(module: str):
++	check_workspace_manager(_("You need to be Workspace Manager to reset this for everyone."))
++	return _reset(module, None)
++
++
++def add_site_sidebar_item(module: str, item: dict) -> None:
++	"""Append one item to the site-wide layer, leaving the rest of it alone.
++
++	The caller for this is the system noticing that something on the site needs a way in --
++	a workspace someone just created. That is site intent, and the base is app content the site
++	may not write to, so it lands here.
++
++	Not `save_site_sidebar`, which replaces the whole arrangement: right when a person has just
++	arranged it, wrong when one row is being added, because it would drop every preference the
++	site had recorded. Skips an item already present, so the caller need not remember.
++	"""
++	existing = get_customization(module, None)
++	doc = (
++		frappe.get_doc("Custom Module Sidebar", existing.name)
++		if existing
++		else frappe.new_doc("Custom Module Sidebar").update({"module": module, "user": SITE_LAYER})
++	)
++
++	if any(
++		row.added and row.link_type == item.get("link_type") and row.link_to == item.get("link_to")
++		for row in doc.sidebar_items
++	):
++		return
++
++	doc.append("sidebar_items", {**item, "added": 1})
++	# ignore_permissions: creating a workspace is what earned this row, and the arrangement is
++	# re-filtered through permissions on every boot regardless of what is stored here
++	doc.save(ignore_permissions=True)
++
++
++def _save_customization(
++	module: str,
++	items: list | str | None,
++	user: str | None,
++	label: str | None = None,
++	header_icon: str | None = None,
++):
++	# The module, not its sidebar: most modules have no `Module Sidebar` document at all --
++	# their base is computed from their contents -- and those are customizable on exactly the
++	# same terms as a shipped one. What has to exist is the thing the layer is anchored to.
++	if not frappe.db.exists("Module Def", module):
++		frappe.throw(_("{0} is not a module.").format(module))
++
++	doc = get_customization(module, user)
++	if doc:
++		doc = frappe.get_doc("Custom Module Sidebar", doc.name)
++	else:
++		doc = frappe.new_doc("Custom Module Sidebar")
++		doc.module = module
++		doc.user = user or SITE_LAYER
++
++	if label is not None:
++		doc.label = label
++	if header_icon is not None:
++		doc.header_icon = header_icon
++
++	if items is not None:
++		rows = [shape_row(row) for row in (frappe.parse_json(items) or [])]
++		drop_inherited_values(module, rows, user)
++
++		doc.set("sidebar_items", [])
++		for row in rows:
++			doc.append("sidebar_items", row)
++
++	# ignore_permissions: a user arranging their own sidebar need not hold write access to
++	# this doctype. Only their own layer is touched, and the arrangement is re-filtered
++	# through permissions on every boot regardless of what is stored here.
++	doc.save(ignore_permissions=True)
++
++	return module_payload()
++
++
++def shape_row(row: dict) -> dict:
++	"""One row of a saved arrangement, narrowed to what its kind is allowed to carry.
++
++	A reference keeps `key`, `hidden` and the two fields a person can have an opinion about;
++	everything else the client echoed back is dropped here rather than stored. That is the
++	whole defence against the failure mode that killed full-body storage -- a stored body
++	carries the label, icon, link and filters whether or not the user has a view on them, so
++	one reorder would freeze the site's and the app's forever.
++	"""
++	shaped = {
++		"key": row.get("key"),
++		"hidden": int(row.get("hidden") or 0),
++		"added": int(row.get("added") or 0),
++		**{field: row.get(field) for field in REFERENCE_FIELDS},
++	}
++
++	if shaped["added"]:
++		shaped.update({field: row.get(field) for field in ADDED_ITEM_FIELDS})
++		# the boot payload calls it `tab`; the row calls it what the base row calls it
++		shaped["navigate_to_tab"] = row.get("navigate_to_tab") or row.get("tab")
++
++	return shaped
++
++
++def drop_inherited_values(module: str, rows: list[dict], user: str | None) -> None:
++	"""Blank out what a reference row only echoes back from the layer below it.
++
++	The client sends the arrangement it is *showing*, which carries the labels and icons it was
++	given. Stored as-is they would stop being inheritance and start being opinion: an item the
++	user never touched would keep the label it happened to have on the day they reordered, and
++	neither the site's relabel nor the app's would ever reach them again. Equal to what they
++	were shown means they said nothing.
++	"""
++	references = [row for row in rows if not row.get("added") and row.get("key")]
++	if not references:
++		return
++
++	inherited = {
++		item.get("key"): item for item in merge_layers(base_items(module), layers_below(module, user))
++	}
++
++	for row in references:
++		shown = inherited.get(row["key"]) or {}
++		for field in REFERENCE_FIELDS:
++			value = shown.get(field)
++			if row.get(field) and row[field] in (value, _(value) if value else None):
++				row[field] = None
++
++
++def layers_below(module: str, user: str | None) -> list["CustomModuleSidebar"]:
++	"""The layers already applied to what the layer being saved was shown."""
++	return get_layers(module, None) if user else []
++
++
++def base_items(module: str) -> list[dict]:
++	"""The module's base rows, unfiltered.
++
++	Not permission-filtered, and not meant to be: this is only ever compared against, so an
++	item the saver cannot see simply never matches a row they sent.
++	"""
++	from frappe.boot import get_sidebar_bases
++
++	return [dict(row) for row in get_sidebar_bases([module])[module].rows]
++
++
++def _reset(module: str, user: str | None):
++	doc = get_customization(module, user)
++	if doc:
++		frappe.delete_doc("Custom Module Sidebar", doc.name, ignore_permissions=True, force=True)
++	return module_payload()
++
++
++# ---------------------------------------------------------------------------------------
++# Who may touch which layer
++# ---------------------------------------------------------------------------------------
++
++
++def is_workspace_manager(user: str | None = None) -> bool:
++	return "Workspace Manager" in frappe.get_roles(user)
++
++
++def check_workspace_manager(message: str) -> None:
++	"""The gate on every site layer.
++
++	`Workspace Manager`, not System Manager: the two roles do not imply each other, and the
++	holder of the role literally named for curating navigation is the one who should be
++	curating navigation. It is granted to nobody by default, which is a tighter answer to "a
++	plain Desk User must not touch the site layer" than System Manager would be.
++	"""
++	if not is_workspace_manager():
++		frappe.throw(message, frappe.PermissionError)
++
++
++def has_permission(doc, ptype="read", user=None, debug=False):
++	"""A Workspace Manager curates the site; everyone else has only their own layer.
++
++	The document-level half of the same gate the endpoints hold: without it a plain Desk User
++	could write the site layer straight from the form and make one person's preference into
++	everybody's navigation.
++	"""
++	user = user or frappe.session.user
++	if user == "Administrator" or is_workspace_manager(user):
++		return True
++
++	return bool(doc.user) and doc.user == user
++
++
++def get_permission_query_conditions(user=None):
++	"""Everyone but a Workspace Manager lists only their own layer.
++
++	This is also what keeps one person's preferences out of everybody else's reads -- reports,
++	the API and the desk's export all go through it.
++	"""
++	user = user or frappe.session.user
++	if user == "Administrator" or is_workspace_manager(user):
++		return ""
++
++	return f"`tabCustom Module Sidebar`.`user` = {frappe.db.escape(user)}"
+diff --git a/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar_list.js b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar_list.js
+new file mode 100644
+index 0000000000..718366fd54
+--- /dev/null
++++ b/frappe/desk/doctype/custom_module_sidebar/custom_module_sidebar_list.js
+@@ -0,0 +1,13 @@
++// Copyright (c) 2026, Frappe Technologies and contributors
++// For license information, please see license.txt
++
++frappe.listview_settings["Custom Module Sidebar"] = {
++	add_fields: ["user"],
++	// The site layer by default: this list is where a Workspace Manager audits what *this
++	// site* has said about its navigation, and every user's personal arrangement lives in the
++	// same table. Clear the filter to see those too.
++	filters: [["user", "=", ""]],
++	get_indicator(doc) {
++		return doc.user ? [__("User"), "gray", "user,!=,"] : [__("Site"), "blue", "user,=,"];
++	},
++};
+diff --git a/frappe/desk/doctype/custom_module_sidebar/test_custom_module_sidebar.py b/frappe/desk/doctype/custom_module_sidebar/test_custom_module_sidebar.py
+new file mode 100644
+index 0000000000..3dba96d382
+--- /dev/null
++++ b/frappe/desk/doctype/custom_module_sidebar/test_custom_module_sidebar.py
+@@ -0,0 +1,426 @@
++# Copyright (c) 2026, Frappe Technologies and Contributors
++# License: MIT. See LICENSE
++
++import json
++
++import frappe
++from frappe.boot import get_module_sidebars
++from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
++	CUSTOMIZED_KEYS_CACHE_KEY,
++	get_customization,
++	get_customized_keys,
++	reset_user_sidebar,
++	save_sidebar_customization,
++	save_site_sidebar,
++)
++from frappe.desk.doctype.module_sidebar.test_module_sidebar import make_report, sidebarless_module
++from frappe.tests import IntegrationTestCase
++
++MODULE = "Core"
++USER = "test-sidebar-custom@example.com"
++MANAGER = "test-sidebar-manager@example.com"
++
++
++def make_user(email: str, roles: list[str]):
++	if frappe.db.exists("User", email):
++		frappe.delete_doc("User", email, force=True, ignore_permissions=True)
++	return frappe.get_doc(
++		{
++			"doctype": "User",
++			"email": email,
++			"first_name": email.split("@")[0],
++			"send_welcome_email": 0,
++			"roles": [{"role": role} for role in roles],
++		}
++	).insert(ignore_permissions=True)
++
++
++class CustomizationTestCase(IntegrationTestCase):
++	def setUp(self):
++		frappe.set_user("Administrator")
++		make_user(USER, ["System Manager"])
++		self.wipe()
++
++	def tearDown(self):
++		frappe.set_user("Administrator")
++		self.wipe()
++		frappe.delete_doc("User", USER, force=True, ignore_missing=True)
++
++	def wipe(self, module: str = MODULE):
++		for name in frappe.get_all("Custom Module Sidebar", filters={"module": module}, pluck="name"):
++			frappe.delete_doc("Custom Module Sidebar", name, force=True, ignore_permissions=True)
++		frappe.cache.delete_value(CUSTOMIZED_KEYS_CACHE_KEY)
++		frappe.clear_cache(user=USER)
++
++	def base_items(self, module: str = MODULE):
++		frappe.set_user("Administrator")
++		return get_module_sidebars()[module]["items"]
++
++	def items(self, module: str = MODULE):
++		return get_module_sidebars()[module]["items"]
++
++	def keys(self, module: str = MODULE):
++		return [item["key"] for item in self.items(module)]
++
++	def as_user(self):
++		frappe.set_user(USER)
++
++
++class TestModuleSidebarCustomization(CustomizationTestCase):
++	def test_uncustomized_module_costs_no_query(self):
++		"""The cost-control story: an uncustomized site pays one redis read, not a query per
++		module."""
++		self.assertEqual(get_customized_keys(), set())
++		sidebars = get_module_sidebars()
++		self.assertEqual(sidebars[MODULE].get("customized"), 0)
++
++	def test_hidden_item_disappears(self):
++		items = self.base_items()
++		target = next(i for i in items if i["type"] != "Section Break")
++
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps([{"key": target["key"], "hidden": 1}]))
++
++		self.assertNotIn(target["key"], self.keys())
++
++	def test_rename_and_icon_override(self):
++		items = self.base_items()
++		target = next(i for i in items if i["type"] != "Section Break")
++
++		self.as_user()
++		save_sidebar_customization(
++			MODULE,
++			json.dumps([{"key": target["key"], "label": "Renamed", "icon": "star"}]),
++		)
++
++		item = next(i for i in self.items() if i["key"] == target["key"])
++		self.assertEqual(item["label"], "Renamed")
++		self.assertEqual(item["icon"], "star")
++
++	def test_reorder_puts_named_items_first(self):
++		"""Base items the layer never named keep their order and follow the ones it did, so an
++		app adding an item still surfaces for someone who has already reordered."""
++		items = self.base_items()
++		last = items[-1]
++
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps([{"key": last["key"]}]))
++
++		self.assertEqual(self.keys()[0], last["key"])
++
++	def test_unknown_key_is_skipped_not_errored(self):
++		"""What makes an app re-authoring its sidebar non-fatal, and what an item the app has
++		since deleted meets."""
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps([{"key": "no-such-key-000", "hidden": 1}]))
++
++		self.assertTrue(self.items())
++
++	def test_hiding_everything_hides_the_module(self):
++		"""The "no non-Section-Break item survives" rule runs after the layers."""
++		rows = [{"key": item["key"], "hidden": 1} for item in self.base_items()]
++
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps(rows))
++
++		self.assertNotIn(MODULE, get_module_sidebars())
++
++	def test_user_layer_overrides_site_layer(self):
++		"""A user's `hidden: 0` un-hides what the site hid -- which is the whole reason `hidden`
++		is a field rather than the row's presence."""
++		items = self.base_items()
++		target = next(i for i in items if i["type"] != "Section Break")
++
++		save_site_sidebar(MODULE, json.dumps([{"key": target["key"], "hidden": 1}]))
++
++		self.as_user()
++		# the site layer applies to this user...
++		self.assertNotIn(target["key"], self.keys())
++
++		save_sidebar_customization(MODULE, json.dumps([{"key": target["key"], "hidden": 0}]))
++		self.assertIn(target["key"], self.keys())
++
++	def test_added_item_appears(self):
++		self.as_user()
++		save_sidebar_customization(
++			MODULE,
++			json.dumps(
++				[{"added": 1, "type": "Link", "link_type": "DocType", "link_to": "User", "label": "Mine"}]
++			),
++		)
++
++		self.assertIn("Mine", [item["label"] for item in self.items()])
++
++	def test_an_added_item_sits_where_it_was_put(self):
++		"""One ordered table for references and additions alike, which is what stops an added
++		item being pinned to the end of the list."""
++		items = self.base_items()
++		first, second = items[0], items[1]
++
++		self.as_user()
++		save_sidebar_customization(
++			MODULE,
++			json.dumps(
++				[
++					{"key": first["key"]},
++					{"added": 1, "type": "Link", "link_type": "DocType", "link_to": "User", "label": "Mine"},
++					{"key": second["key"]},
++				]
++			),
++		)
++
++		labels = [item["label"] for item in self.items()]
++		self.assertEqual(labels[1], "Mine")
++
++	def test_reset_restores_the_base(self):
++		# baseline read as the same user, since the item set is permission-filtered per user
++		self.as_user()
++		before = self.keys()
++		target = next(i for i in self.items() if i["type"] != "Section Break")
++
++		save_sidebar_customization(MODULE, json.dumps([{"key": target["key"], "hidden": 1}]))
++		self.assertNotEqual(before, self.keys())
++
++		# no admin involved: a user can always get back to what everyone else sees
++		reset_user_sidebar(MODULE)
++		self.assertEqual(before, self.keys())
++
++	def test_another_user_is_unaffected(self):
++		items = self.base_items()
++		target = next(i for i in items if i["type"] != "Section Break")
++
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps([{"key": target["key"], "hidden": 1}]))
++
++		frappe.set_user("Administrator")
++		self.assertIn(target["key"], self.keys())
++
++	def test_delta_cannot_resurface_a_forbidden_item(self):
++		"""Layers are applied after the permission filter, so an item the user may not see is
++		not in the list a layer can reorder or un-hide."""
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps([{"key": "some-forbidden-key", "hidden": 0}]))
++
++		self.assertNotIn("some-forbidden-key", self.keys())
++
++	def test_the_module_label_and_header_icon_are_customizable(self):
++		save_site_sidebar(MODULE, label="Site Label", header_icon="star")
++
++		self.as_user()
++		sidebar = get_module_sidebars()[MODULE]
++		self.assertEqual(sidebar["label"], "Site Label")
++		self.assertEqual(sidebar["header_icon"], "star")
++
++		save_sidebar_customization(MODULE, label="My Label")
++		self.assertEqual(get_module_sidebars()[MODULE]["label"], "My Label")
++
++
++class TestAReorderIsNotAnOpinionAboutEverything(CustomizationTestCase):
++	"""The failure mode that killed storing full item bodies against base items.
++
++	The client saves the arrangement it is *showing*, labels and all. Stored as they arrive,
++	one reorder would freeze every label the user happened to be looking at -- so the site's
++	relabel and the app's next release would never reach them again.
++	"""
++
++	def test_an_item_the_user_never_touched_keeps_following_the_site_and_the_app(self):
++		with sidebarless_module("Test Following Module") as module:
++			make_report(module, "Test Following Report A")
++			make_report(module, "Test Following Report B")
++			self.addCleanup(self.wipe, module)
++
++			frappe.set_user("Administrator")
++			items = self.items(module)
++			followed = next(i for i in items if i["link_to"] == "Test Following Report A")
++
++			# the user reorders -- sending back the whole arrangement, labels included, the way
++			# a Sortable does
++			self.as_user()
++			save_sidebar_customization(module, json.dumps(list(reversed(items))))
++
++			# nothing of the site's is stored as the user's own opinion
++			layer = get_customization(module, USER)
++			self.assertTrue(all(not row.label and not row.icon for row in layer.sidebar_items))
++
++			# ... and now the site relabels an item, and the app ships another one
++			frappe.set_user("Administrator")
++			save_site_sidebar(module, json.dumps([{"key": followed["key"], "label": "Site Renamed"}]))
++			make_report(module, "Test Following Report C")
++			# what installing the app would do: the set of reports a user may see is cached for
++			# six hours, so without this the new item is invisible to everyone but Administrator
++			# for reasons that have nothing to do with the layers under test
++			frappe.clear_cache()
++
++			self.as_user()
++			resolved = self.items(module)
++			relabelled = next(i for i in resolved if i["key"] == followed["key"])
++			self.assertEqual(relabelled["label"], "Site Renamed")
++			self.assertIn("Test Following Report C", [i["link_to"] for i in resolved])
++
++	def test_a_relabel_the_user_did_mean_is_kept(self):
++		"""The other half: only values that merely echo what the user was shown are dropped."""
++		items = self.base_items()
++		target = next(i for i in items if i["type"] != "Section Break")
++
++		self.as_user()
++		save_sidebar_customization(
++			MODULE,
++			json.dumps([{**item, "label": "Mine"} if item is target else item for item in items]),
++		)
++
++		item = next(i for i in self.items() if i["key"] == target["key"])
++		self.assertEqual(item["label"], "Mine")
++
++
++class TestWhoMayTouchTheSiteLayer(CustomizationTestCase):
++	"""`Workspace Manager`, not System Manager -- the role literally named for curating
++	navigation, granted to nobody by default."""
++
++	def setUp(self):
++		super().setUp()
++		make_user(MANAGER, ["Desk User", "Workspace Manager"])
++
++	def tearDown(self):
++		super().tearDown()
++		frappe.delete_doc("User", MANAGER, force=True, ignore_missing=True)
++
++	def test_a_desk_user_cannot_write_the_site_layer(self):
++		self.as_user()
++		self.assertNotIn("Workspace Manager", frappe.get_roles())
++
++		with self.assertRaises(frappe.PermissionError):
++			save_site_sidebar(MODULE, json.dumps([]))
++
++	def test_a_desk_user_cannot_write_the_site_layer_from_the_form_either(self):
++		"""The endpoint is not the only door: without a document-level gate a plain user could
++		write the site layer straight from the doctype."""
++		self.as_user()
++		doc = frappe.get_doc({"doctype": "Custom Module Sidebar", "module": MODULE, "user": ""})
++
++		with self.assertRaises(frappe.PermissionError):
++			doc.insert()
++
++	def test_a_desk_user_may_write_their_own_layer_from_the_form(self):
++		self.as_user()
++		doc = frappe.get_doc(
++			{"doctype": "Custom Module Sidebar", "module": MODULE, "user": frappe.session.user}
++		).insert()
++
++		self.assertTrue(frappe.db.exists("Custom Module Sidebar", doc.name))
++
++	def test_a_workspace_manager_can_write_the_site_layer(self):
++		items = self.base_items()
++		target = next(i for i in items if i["type"] != "Section Break")
++
++		frappe.set_user(MANAGER)
++		save_site_sidebar(MODULE, json.dumps([{"key": target["key"], "hidden": 1}]))
++
++		self.as_user()
++		self.assertNotIn(target["key"], self.keys())
++
++	def test_one_users_preferences_stay_out_of_another_users_reads(self):
++		"""Nobody but a Workspace Manager reads anyone else's arrangement. The manager reads
++		everything -- and the list view's default filter is what keeps a site audit, and the
++		export that follows it, to the site layer alone."""
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps([]))
++
++		frappe.set_user(MANAGER)
++		save_site_sidebar(MODULE, json.dumps([]))
++		self.assertEqual(
++			{row.user for row in frappe.get_list("Custom Module Sidebar", fields=["user"])},
++			{"", USER},
++		)
++
++		self.as_user()
++		self.assertEqual(
++			{row.user for row in frappe.get_list("Custom Module Sidebar", fields=["user"])},
++			{USER},
++		)
++
++
++class TestUserRowsAreTheUsers(CustomizationTestCase):
++	def test_deleting_a_user_takes_their_arrangement_with_them(self):
++		self.as_user()
++		save_sidebar_customization(MODULE, json.dumps([]))
++		frappe.set_user("Administrator")
++		save_site_sidebar(MODULE, json.dumps([]))
++
++		self.assertTrue(frappe.db.exists("Custom Module Sidebar", {"user": USER}))
++
++		frappe.delete_doc("User", USER, force=True, ignore_permissions=True)
++
++		self.assertFalse(frappe.db.exists("Custom Module Sidebar", {"user": USER}))
++		# the site layer is nobody's personal preference
++		self.assertTrue(frappe.db.exists("Custom Module Sidebar", {"user": ""}))
++
++
++class TestTheModelSaysWhatItMeans(IntegrationTestCase):
++	def test_the_old_tables_are_gone(self):
++		"""One child table serves base, site and user; the preference table and the separate
++		added-items table have nothing left to hold.
++
++		Asserted on the app rather than the site: a doctype is gone when it stops being shipped,
++		and `remove_orphan_doctypes` drops the row on the next migrate.
++		"""
++		import os
++
++		self.assertFalse(
++			os.path.exists(frappe.get_app_path("frappe", "desk", "doctype", "module_sidebar_item_preference"))
++		)
++
++		fieldnames = {df.fieldname for df in frappe.get_meta("Custom Module Sidebar").fields}
++		self.assertIn("sidebar_items", fieldnames)
++		self.assertNotIn("items", fieldnames)
++		self.assertNotIn("added_items", fieldnames)
++
++	def test_the_child_carries_both_flags(self):
++		fieldnames = {df.fieldname for df in frappe.get_meta("Module Sidebar Item").fields}
++
++		self.assertIn("hidden", fieldnames)
++		self.assertIn("added", fieldnames)
++
++	def test_the_doctype_records_why_it_holds_user_rows(self):
++		"""The `Custom *` prefix means site-owned everywhere else in the repo. The next reader
++		has to find out why this one is different before they "fix" it."""
++		description = frappe.db.get_value("DocType", "Custom Module Sidebar", "description") or ""
++
++		self.assertIn("user", description)
++		self.assertIn("site layer", description)
++
++
++class TestCustomizationTarget(CustomizationTestCase):
++	"""What a customization has to be *of*.
++
++	Not a `Module Sidebar`: most modules have no document at all, their base being computed
++	from their contents, and those are exactly as customizable as a shipped one. The module is
++	the thing that has to exist.
++	"""
++
++	def test_a_module_with_no_sidebar_document_can_be_customized(self):
++		module = "Test Customizable Computed Module"
++		self.addCleanup(self.wipe, module)
++
++		with sidebarless_module(module):
++			doomed = make_report(module, "Test Customizable Report")
++			# a second one, so hiding the first leaves something navigable behind -- a module
++			# with nothing left but its section headers is dropped from the payload entirely
++			survivor = make_report(module, "Test Surviving Customizable Report")
++
++			# by link, not by position: a computed base leads with a section header
++			def key_for(name):
++				return next(i["key"] for i in self.items(module) if i["link_to"] == name)
++
++			save_sidebar_customization(module, json.dumps([{"key": key_for(doomed.name), "hidden": 1}]))
++
++			links = [i["link_to"] for i in self.items(module)]
++			self.assertNotIn(doomed.name, links)
++			self.assertIn(survivor.name, links)
++
++	def test_a_module_that_does_not_exist_cannot_be_customized(self):
++		"""Asserted on the message, because the child table's own Link validation would raise
++		a `ValidationError` too -- and that one fires only after the write has been assembled."""
++		with self.assertRaises(frappe.ValidationError) as caught:
++			save_sidebar_customization("Test No Such Module", json.dumps([]))
++
++		self.assertIn("is not a module", str(caught.exception))
+diff --git a/frappe/desk/doctype/module_sidebar/module_sidebar.py b/frappe/desk/doctype/module_sidebar/module_sidebar.py
+index f3d955ac1d..89278914d8 100644
+--- a/frappe/desk/doctype/module_sidebar/module_sidebar.py
++++ b/frappe/desk/doctype/module_sidebar/module_sidebar.py
+@@ -90,8 +90,8 @@ class ModuleSidebar(Document, DeskViews):
+ 		The invariant this buys is what makes app updates safe: *on a non-developer-mode site
+ 		every sidebar document arrived by import*, so an app overwriting its own sidebar costs
+ 		the site nothing. A site that wants a different sidebar says so where site intent
+-		already lives -- `Module Sidebar Customization`, at the site-wide layer or the user's
+-		own -- and that path is untouched by this gate.
++		already lives -- `Custom Module Sidebar`, at the site-wide layer or the user's own --
++		and that path is untouched by this gate.
+ 
+ 		Developer mode is the whole gate; there is no role check, so any developer on a
+ 		developer-mode site may author one. Who may reach the doctype at all is the doctype's
+@@ -264,8 +264,7 @@ def unmark_as_standard(module: str) -> None:
+ 	away is the *computed* base, produced from the module's contents on read -- so the module
+ 	is back to its base in this same request. Clearing the flag would instead leave a row
+ 	nobody owns: not app content (no file), not site intent (that lives in
+-	`Module Sidebar Customization`), and a frozen copy of a base that has stopped tracking the
+-	module.
++	`Custom Module Sidebar`), and a frozen copy of a base that has stopped tracking the module.
+ 
+ 	The file has to go with it. Left behind, the next `bench migrate` re-imports it and the
+ 	row comes back standard, so deleting the document alone would not survive a migrate.
+diff --git a/frappe/desk/doctype/module_sidebar/test_module_sidebar.py b/frappe/desk/doctype/module_sidebar/test_module_sidebar.py
+index 5c0957545b..648ba8ab68 100644
+--- a/frappe/desk/doctype/module_sidebar/test_module_sidebar.py
++++ b/frappe/desk/doctype/module_sidebar/test_module_sidebar.py
+@@ -738,7 +738,7 @@ class TestModuleSidebarIsAppContent(IntegrationTestCase):
+ 	on an app update costs the site nothing. Site intent has nowhere to hide in the document
+ 	because it cannot get in.
+ 
+-	It goes where it already went instead -- `Module Sidebar Customization`, at the site-wide
++	It goes where it already went instead -- `Custom Module Sidebar`, at the site-wide
+ 	layer or the user's own -- which is what closes "two ways to author the same sidebar with no
+ 	stated boundary".
+ 	"""
+@@ -847,30 +847,30 @@ class TestModuleSidebarIsAppContent(IntegrationTestCase):
+ 	def test_the_site_keeps_saying_what_it_wants(self):
+ 		"""The point of shutting the document: site intent has somewhere better to go, and it
+ 		still goes there on a site that can no longer touch the document at all."""
+-		from frappe.desk.doctype.module_sidebar_customization.module_sidebar_customization import (
++		from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
+ 			get_customization,
+ 			save_site_sidebar,
+ 		)
+ 
+ 		with no_developer_mode():
+-			save_site_sidebar(self.module, items=[{"item_key": "whatever", "hidden": 1}])
++			save_site_sidebar(self.module, items=[{"key": "whatever", "hidden": 1}])
+ 
+ 		site_layer = get_customization(self.module, None)
+ 		self.assertIsNotNone(site_layer)
+ 		self.addCleanup(
+ 			frappe.delete_doc,
+-			"Module Sidebar Customization",
++			"Custom Module Sidebar",
+ 			site_layer.name,
+ 			force=True,
+ 			ignore_permissions=True,
+ 		)
+-		self.assertEqual([(row.item_key, row.hidden) for row in site_layer.items], [("whatever", 1)])
++		self.assertEqual([(row.key, row.hidden) for row in site_layer.sidebar_items], [("whatever", 1)])
+ 
+ 	def test_a_new_workspace_links_itself_through_the_site_layer(self):
+ 		"""The one runtime path that used to write the document. Creating a workspace in a
+ 		module that ships a sidebar has to keep working on a customer site -- and the link it
+ 		earns is site intent, so it belongs in the site layer rather than in app content."""
+-		from frappe.desk.doctype.module_sidebar_customization.module_sidebar_customization import (
++		from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
+ 			get_customization,
+ 		)
+ 		from frappe.desk.doctype.workspace.workspace import add_to_module_sidebar
+@@ -890,13 +890,13 @@ class TestModuleSidebarIsAppContent(IntegrationTestCase):
+ 		self.assertIsNotNone(site_layer, "the link has to land somewhere")
+ 		self.addCleanup(
+ 			frappe.delete_doc,
+-			"Module Sidebar Customization",
++			"Custom Module Sidebar",
+ 			site_layer.name,
+ 			force=True,
+ 			ignore_permissions=True,
+ 		)
+ 		self.assertEqual(
+-			[(row.link_type, row.link_to) for row in site_layer.added_items],
++			[(row.link_type, row.link_to) for row in site_layer.sidebar_items if row.added],
+ 			[("Workspace", workspace.name)],
+ 		)
+ 		# and the app's own sidebar is exactly as the app wrote it
+diff --git a/frappe/desk/doctype/module_sidebar_customization/__init__.py b/frappe/desk/doctype/module_sidebar_customization/__init__.py
+deleted file mode 100644
+index e69de29bb2..0000000000
+diff --git a/frappe/desk/doctype/module_sidebar_customization/module_sidebar_customization.json b/frappe/desk/doctype/module_sidebar_customization/module_sidebar_customization.json
+deleted file mode 100644
+index 3cc8a441ae..0000000000
+--- a/frappe/desk/doctype/module_sidebar_customization/module_sidebar_customization.json
++++ /dev/null
+@@ -1,117 +0,0 @@
+-{
+- "actions": [],
+- "autoname": "hash",
+- "creation": "2026-08-03 21:00:00.000000",
+- "doctype": "DocType",
+- "engine": "InnoDB",
+- "field_order": [
+-  "module",
+-  "user",
+-  "column_break_head",
+-  "label",
+-  "header_icon",
+-  "items_section",
+-  "items",
+-  "added_items_section",
+-  "added_items"
+- ],
+- "fields": [
+-  {
+-   "fieldname": "module",
+-   "fieldtype": "Link",
+-   "in_list_view": 1,
+-   "in_standard_filter": 1,
+-   "label": "Module",
+-   "options": "Module Def",
+-   "reqd": 1
+-  },
+-  {
+-   "description": "Blank means the site layer, which applies to everyone and is overridden by each user's own delta.",
+-   "fieldname": "user",
+-   "fieldtype": "Link",
+-   "in_list_view": 1,
+-   "in_standard_filter": 1,
+-   "label": "User",
+-   "options": "User"
+-  },
+-  {
+-   "fieldname": "column_break_head",
+-   "fieldtype": "Column Break"
+-  },
+-  {
+-   "description": "Overrides the dock label for this module.",
+-   "fieldname": "label",
+-   "fieldtype": "Data",
+-   "label": "Label"
+-  },
+-  {
+-   "fieldname": "header_icon",
+-   "fieldtype": "Icon",
+-   "label": "Header Icon",
+-   "options": "Emojis"
+-  },
+-  {
+-   "fieldname": "items_section",
+-   "fieldtype": "Section Break",
+-   "label": "Item Preferences"
+-  },
+-  {
+-   "description": "Hide, rename and reorder base items. Row order is the arrangement; items not named here keep their base order and follow the ones that are.",
+-   "fieldname": "items",
+-   "fieldtype": "Table",
+-   "label": "Items",
+-   "options": "Module Sidebar Item Preference"
+-  },
+-  {
+-   "fieldname": "added_items_section",
+-   "fieldtype": "Section Break",
+-   "label": "Added Items"
+-  },
+-  {
+-   "description": "Items added on top of what the module ships. Same shape as a base item, so they render through the same code with no special-casing.",
+-   "fieldname": "added_items",
+-   "fieldtype": "Table",
+-   "label": "Added Items",
+-   "options": "Module Sidebar Item"
+-  }
+- ],
+- "grid_page_length": 50,
+- "index_web_pages_for_search": 1,
+- "links": [],
+- "modified": "2026-08-03 21:00:00.000000",
+- "modified_by": "Administrator",
+- "module": "Desk",
+- "name": "Module Sidebar Customization",
+- "naming_rule": "Random",
+- "owner": "Administrator",
+- "permissions": [
+-  {
+-   "create": 1,
+-   "delete": 1,
+-   "email": 1,
+-   "export": 1,
+-   "print": 1,
+-   "read": 1,
+-   "report": 1,
+-   "role": "System Manager",
+-   "share": 1,
+-   "write": 1
+-  },
+-  {
+-   "create": 1,
+-   "delete": 1,
+-   "email": 1,
+-   "export": 1,
+-   "print": 1,
+-   "read": 1,
+-   "report": 1,
+-   "role": "Desk User",
+-   "share": 1,
+-   "write": 1
+-  }
+- ],
+- "row_format": "Dynamic",
+- "sort_field": "creation",
+- "sort_order": "DESC",
+- "states": []
+-}
+diff --git a/frappe/desk/doctype/module_sidebar_customization/module_sidebar_customization.py b/frappe/desk/doctype/module_sidebar_customization/module_sidebar_customization.py
+deleted file mode 100644
+index ef6a7bfaeb..0000000000
+--- a/frappe/desk/doctype/module_sidebar_customization/module_sidebar_customization.py
++++ /dev/null
+@@ -1,327 +0,0 @@
+-# Copyright (c) 2026, Frappe Technologies and contributors
+-# For license information, please see license.txt
+-
+-import frappe
+-from frappe import _
+-from frappe.model.document import Document
+-
+-# Cached set of `(module, user)` pairs that have a customization, so the boot path can skip a
+-# DB hit for the overwhelming majority that have none. Same trick as Workspace Customization.
+-CUSTOMIZED_KEYS_CACHE_KEY = "customized_module_sidebars"
+-
+-SITE_LAYER = ""
+-
+-
+-class ModuleSidebarCustomization(Document):
+-	_DOCTYPE_NAME = "Module Sidebar Customization"
+-
+-	# begin: auto-generated types
+-	# This code is auto-generated. Do not modify anything in this block.
+-
+-	from typing import TYPE_CHECKING
+-
+-	if TYPE_CHECKING:
+-		from frappe.desk.doctype.module_sidebar_item.module_sidebar_item import ModuleSidebarItem
+-		from frappe.desk.doctype.module_sidebar_item_preference.module_sidebar_item_preference import (
+-			ModuleSidebarItemPreference,
+-		)
+-		from frappe.types import DF
+-
+-		added_items: DF.Table[ModuleSidebarItem]
+-		header_icon: DF.Icon | None
+-		items: DF.Table[ModuleSidebarItemPreference]
+-		label: DF.Data | None
+-		module: DF.Link
+-		user: DF.Link | None
+-	# end: auto-generated types
+-
+-	def validate(self):
+-		self.validate_unique()
+-
+-	def validate_unique(self):
+-		existing = frappe.db.exists(
+-			"Module Sidebar Customization",
+-			{
+-				"module": self.module,
+-				"user": self.user or SITE_LAYER,
+-				"name": ["!=", self.name],
+-			},
+-		)
+-		if existing:
+-			frappe.throw(
+-				_("A customization for {0} already exists for this layer.").format(self.module),
+-				frappe.DuplicateEntryError,
+-			)
+-
+-	def on_update(self):
+-		self.clear_customization_cache()
+-
+-	def on_trash(self):
+-		self.clear_customization_cache()
+-
+-	def clear_customization_cache(self):
+-		frappe.cache.delete_value(CUSTOMIZED_KEYS_CACHE_KEY)
+-		if self.user:
+-			# a user-scoped delta only invalidates that user's boot
+-			frappe.cache.hdel("bootinfo", self.user)
+-		else:
+-			frappe.cache.delete_key("bootinfo")
+-
+-
+-def get_customized_keys() -> set[tuple[str, str]]:
+-	"""Cached `(module, user)` pairs carrying a customization.
+-
+-	This is the whole cost-control story: an uncustomized site pays one redis read on boot
+-	instead of a query per module.
+-	"""
+-	keys = frappe.cache.get_value(CUSTOMIZED_KEYS_CACHE_KEY)
+-	if keys is None:
+-		keys = [
+-			(row.module, row.user or SITE_LAYER)
+-			for row in frappe.get_all("Module Sidebar Customization", fields=["module", "user"])
+-		]
+-		frappe.cache.set_value(CUSTOMIZED_KEYS_CACHE_KEY, keys)
+-	return {tuple(k) for k in keys}
+-
+-
+-def get_customization(module: str, user: str | None) -> "ModuleSidebarCustomization | None":
+-	"""The customization for one layer, or None. Cheap when there is none."""
+-	layer = user or SITE_LAYER
+-	if (module, layer) not in get_customized_keys():
+-		return None
+-
+-	name = frappe.db.exists(
+-		"Module Sidebar Customization", {"module": module, "user": layer or ["in", ["", None]]}
+-	)
+-	return frappe.get_cached_doc("Module Sidebar Customization", name) if name else None
+-
+-
+-def get_layers(module: str, user: str) -> list["ModuleSidebarCustomization"]:
+-	"""The deltas to apply, in order: site first, then the user's own.
+-
+-	Later layers win, so a user's `hidden: 0` un-hides something the site hid -- a preference
+-	beating a preference, which is what a per-user layer is for.
+-	"""
+-	return [layer for layer in (get_customization(module, None), get_customization(module, user)) if layer]
+-
+-
+-def apply_customizations(module: str, items: list[dict], user: str) -> tuple[list[dict], bool]:
+-	"""Apply the site and user deltas to a module's already-filtered item list.
+-
+-	Runs **after** permission filtering, deliberately: a delta can then never resurface an item
+-	the user may not see, and an added item still has to pass the same check before it lands
+-	here. Returns `(items, customized)`.
+-
+-	Unknown keys are silently skipped rather than errored. That is what makes an app
+-	re-authoring its sidebar non-fatal -- some deltas survive by coincidence, the rest simply
+-	stop applying.
+-	"""
+-	layers = get_layers(module, user)
+-	if not layers:
+-		return items, False
+-
+-	hidden: set[str] = set()
+-	overrides: dict[str, dict] = {}
+-	order: dict[str, int] = {}
+-	added: list[dict] = []
+-
+-	for layer in layers:
+-		for idx, pref in enumerate(layer.items):
+-			if not pref.item_key:
+-				continue
+-			# a later layer's explicit value wins, including un-hiding
+-			if pref.hidden:
+-				hidden.add(pref.item_key)
+-			else:
+-				hidden.discard(pref.item_key)
+-			if pref.label or pref.icon:
+-				override = overrides.setdefault(pref.item_key, {})
+-				if pref.label:
+-					override["label"] = pref.label
+-				if pref.icon:
+-					override["icon"] = pref.icon
+-			order[pref.item_key] = idx
+-
+-		for item in layer.added_items:
+-			added.append(shape_added_item(item))
+-
+-	resolved = []
+-	for item in items:
+-		key = item.get("key")
+-		if key in hidden:
+-			continue
+-		if key in overrides:
+-			item = {**item, **overrides[key]}
+-		resolved.append(item)
+-
+-	resolved.extend(added)
+-
+-	# Items the user never arranged keep their base order and follow the ones they did, so an
+-	# app adding an item still surfaces for someone who has already reordered.
+-	if order:
+-		resolved.sort(key=lambda i: order.get(i.get("key"), len(order) + 1))
+-
+-	return resolved, True
+-
+-
+-def shape_added_item(item) -> dict:
+-	"""An added row, in the same shape the boot payload uses for a base item."""
+-	return {
+-		"key": item.key or f"added-{item.name}",
+-		"label": _(item.label),
+-		"link_to": item.link_to,
+-		"link_type": item.link_type,
+-		"type": item.type,
+-		"icon": item.icon,
+-		"child": item.child,
+-		"collapsible": item.collapsible,
+-		"indent": item.indent,
+-		"keep_closed": item.keep_closed,
+-		"url": item.url,
+-		"show_arrow": item.show_arrow,
+-		"filters": item.filters,
+-		"route_options": item.route_options,
+-		"tab": item.navigate_to_tab,
+-		"open_in_new_tab": item.open_in_new_tab,
+-		"default_workspace": item.default_workspace,
+-		"added": 1,
+-	}
+-
+-
+-# ---------------------------------------------------------------------------------------
+-# Write API
+-# ---------------------------------------------------------------------------------------
+-
+-
+-def module_payload(**extra) -> dict:
+-	"""The desk state a customization write invalidates, for the client to swap in place."""
+-	from frappe.boot import build_entity_module_map, get_module_sidebars
+-
+-	module_sidebars = get_module_sidebars()
+-	return {
+-		"module_sidebars": module_sidebars,
+-		"entity_module": build_entity_module_map(module_sidebars),
+-		**extra,
+-	}
+-
+-
+-@frappe.whitelist()
+-def save_sidebar_customization(module: str, items: list | str, added_items: list | str | None = None):
+-	"""Save the session user's arrangement of a module's sidebar.
+-
+-	`items` is the whole ordered arrangement the client is showing -- the shape a Sortable
+-	produces -- not a delta: `[{"item_key": ..., "hidden": 0, "label": ..., "icon": ...}, ...]`.
+-	"""
+-	return _save_customization(module, items, added_items, user=frappe.session.user)
+-
+-
+-@frappe.whitelist()
+-def save_site_sidebar(module: str, items: list | str, added_items: list | str | None = None):
+-	"""Save the site-wide layer, which applies to everyone a user delta does not override."""
+-	if not is_workspace_manager():
+-		frappe.throw(
+-			_("You need to be Workspace Manager to change this for everyone."),
+-			frappe.PermissionError,
+-		)
+-	return _save_customization(module, items, added_items, user=None)
+-
+-
+-@frappe.whitelist()
+-def reset_user_sidebar(module: str):
+-	"""Drop the user's own delta, falling back to the site layer and then the base."""
+-	return _reset(module, frappe.session.user)
+-
+-
+-@frappe.whitelist()
+-def reset_site_sidebar(module: str):
+-	if not is_workspace_manager():
+-		frappe.throw(
+-			_("You need to be Workspace Manager to reset this for everyone."),
+-			frappe.PermissionError,
+-		)
+-	return _reset(module, None)
+-
+-
+-def add_site_sidebar_item(module: str, item: dict) -> None:
+-	"""Append one item to the site-wide layer, leaving the rest of it alone.
+-
+-	The caller for this is the system noticing that something on the site needs a way in --
+-	a workspace someone just created. That is site intent, and the base is app content the site
+-	may not write to, so it lands here.
+-
+-	Not `save_site_sidebar`, which replaces the whole arrangement: right when a person has just
+-	arranged it, wrong when one row is being added, because it would drop every preference the
+-	site had recorded. Skips an item already present, so the caller need not remember.
+-	"""
+-	existing = get_customization(module, None)
+-	doc = (
+-		frappe.get_doc("Module Sidebar Customization", existing.name)
+-		if existing
+-		else frappe.new_doc("Module Sidebar Customization").update({"module": module, "user": SITE_LAYER})
+-	)
+-
+-	if any(
+-		row.link_type == item.get("link_type") and row.link_to == item.get("link_to")
+-		for row in doc.added_items
+-	):
+-		return
+-
+-	doc.append("added_items", item)
+-	# ignore_permissions: creating a workspace is what earned this row, and the arrangement is
+-	# re-filtered through permissions on every boot regardless of what is stored here
+-	doc.save(ignore_permissions=True)
+-
+-
+-def _save_customization(module, items, added_items, user):
+-	# The module, not its sidebar: most modules have no `Module Sidebar` document at all --
+-	# their base is computed from their contents -- and those are customizable on exactly the
+-	# same terms as a shipped one. What has to exist is the thing the delta is anchored to.
+-	if not frappe.db.exists("Module Def", module):
+-		frappe.throw(_("{0} is not a module.").format(module))
+-
+-	items = frappe.parse_json(items) or []
+-	added_items = frappe.parse_json(added_items) or []
+-
+-	doc = get_customization(module, user)
+-	if doc:
+-		doc = frappe.get_doc("Module Sidebar Customization", doc.name)
+-	else:
+-		doc = frappe.new_doc("Module Sidebar Customization")
+-		doc.module = module
+-		doc.user = user or SITE_LAYER
+-
+-	doc.set("items", [])
+-	for row in items:
+-		if not row.get("item_key"):
+-			continue
+-		doc.append(
+-			"items",
+-			{
+-				"item_key": row.get("item_key"),
+-				"hidden": int(row.get("hidden") or 0),
+-				"label": row.get("label"),
+-				"icon": row.get("icon"),
+-			},
+-		)
+-
+-	doc.set("added_items", [])
+-	for row in added_items:
+-		doc.append("added_items", row)
+-
+-	# ignore_permissions: a user arranging their own sidebar need not hold write access to
+-	# this doctype. Only their own layer is touched, and the arrangement is re-filtered
+-	# through permissions on every boot regardless of what is stored here.
+-	doc.save(ignore_permissions=True)
+-
+-	return module_payload()
+-
+-
+-def _reset(module, user):
+-	doc = get_customization(module, user)
+-	if doc:
+-		frappe.delete_doc("Module Sidebar Customization", doc.name, ignore_permissions=True, force=True)
+-	return module_payload()
+-
+-
+-def is_workspace_manager() -> bool:
+-	return "Workspace Manager" in frappe.get_roles()
+diff --git a/frappe/desk/doctype/module_sidebar_customization/test_module_sidebar_customization.py b/frappe/desk/doctype/module_sidebar_customization/test_module_sidebar_customization.py
+deleted file mode 100644
+index c42d6830f5..0000000000
+--- a/frappe/desk/doctype/module_sidebar_customization/test_module_sidebar_customization.py
++++ /dev/null
+@@ -1,209 +0,0 @@
+-# Copyright (c) 2026, Frappe Technologies and Contributors
+-# License: MIT. See LICENSE
+-
+-import json
+-
+-import frappe
+-from frappe.boot import get_module_sidebars
+-from frappe.desk.doctype.module_sidebar.test_module_sidebar import make_report, sidebarless_module
+-from frappe.desk.doctype.module_sidebar_customization.module_sidebar_customization import (
+-	CUSTOMIZED_KEYS_CACHE_KEY,
+-	get_customized_keys,
+-	reset_user_sidebar,
+-	save_sidebar_customization,
+-	save_site_sidebar,
+-)
+-from frappe.tests import IntegrationTestCase
+-
+-MODULE = "Core"
+-USER = "test-sidebar-custom@example.com"
+-
+-
+-class TestModuleSidebarCustomization(IntegrationTestCase):
+-	def setUp(self):
+-		frappe.set_user("Administrator")
+-		if not frappe.db.exists("User", USER):
+-			frappe.get_doc(
+-				{
+-					"doctype": "User",
+-					"email": USER,
+-					"first_name": "Custom",
+-					"send_welcome_email": 0,
+-					"roles": [{"role": "System Manager"}],
+-				}
+-			).insert()
+-		self.wipe()
+-
+-	def tearDown(self):
+-		frappe.set_user("Administrator")
+-		self.wipe()
+-		frappe.delete_doc("User", USER, force=True, ignore_missing=True)
+-
+-	def wipe(self):
+-		frappe.db.delete("Module Sidebar Customization", {"module": MODULE})
+-		frappe.cache.delete_value(CUSTOMIZED_KEYS_CACHE_KEY)
+-		frappe.clear_cache(user=USER)
+-
+-	def base_items(self):
+-		frappe.set_user("Administrator")
+-		return get_module_sidebars()[MODULE]["items"]
+-
+-	def as_user(self):
+-		frappe.set_user(USER)
+-
+-	def test_uncustomized_module_costs_no_query(self):
+-		"""The cost-control story: an uncustomized site pays one redis read, not a query per
+-		module."""
+-		self.assertEqual(get_customized_keys(), set())
+-		sidebars = get_module_sidebars()
+-		self.assertEqual(sidebars[MODULE].get("customized"), 0)
+-
+-	def test_hidden_item_disappears(self):
+-		items = self.base_items()
+-		target = next(i for i in items if i["type"] != "Section Break")
+-
+-		self.as_user()
+-		save_sidebar_customization(MODULE, json.dumps([{"item_key": target["key"], "hidden": 1}]))
+-
+-		keys = [i["key"] for i in get_module_sidebars()[MODULE]["items"]]
+-		self.assertNotIn(target["key"], keys)
+-
+-	def test_rename_and_icon_override(self):
+-		items = self.base_items()
+-		target = next(i for i in items if i["type"] != "Section Break")
+-
+-		self.as_user()
+-		save_sidebar_customization(
+-			MODULE,
+-			json.dumps([{"item_key": target["key"], "label": "Renamed", "icon": "star"}]),
+-		)
+-
+-		item = next(i for i in get_module_sidebars()[MODULE]["items"] if i["key"] == target["key"])
+-		self.assertEqual(item["label"], "Renamed")
+-		self.assertEqual(item["icon"], "star")
+-
+-	def test_reorder_puts_named_items_first(self):
+-		"""Base items the user never arranged keep their order and follow the ones they did, so
+-		an app adding an item still surfaces for someone who has already reordered."""
+-		items = self.base_items()
+-		last = items[-1]
+-
+-		self.as_user()
+-		save_sidebar_customization(MODULE, json.dumps([{"item_key": last["key"]}]))
+-
+-		resolved = get_module_sidebars()[MODULE]["items"]
+-		self.assertEqual(resolved[0]["key"], last["key"])
+-
+-	def test_unknown_key_is_skipped_not_errored(self):
+-		"""What makes an app re-authoring its sidebar non-fatal."""
+-		self.as_user()
+-		save_sidebar_customization(MODULE, json.dumps([{"item_key": "no-such-key-000", "hidden": 1}]))
+-
+-		self.assertTrue(get_module_sidebars()[MODULE]["items"])
+-
+-	def test_hiding_everything_hides_the_module(self):
+-		"""The "no non-Section-Break item survives" rule runs after the deltas."""
+-		items = self.base_items()
+-		prefs = [{"item_key": i["key"], "hidden": 1} for i in items]
+-
+-		self.as_user()
+-		save_sidebar_customization(MODULE, json.dumps(prefs))
+-
+-		self.assertNotIn(MODULE, get_module_sidebars())
+-
+-	def test_user_layer_overrides_site_layer(self):
+-		"""A user's `hidden: 0` un-hides what the site hid -- a preference beating a
+-		preference, which is what a per-user layer is for."""
+-		items = self.base_items()
+-		target = next(i for i in items if i["type"] != "Section Break")
+-
+-		save_site_sidebar(MODULE, json.dumps([{"item_key": target["key"], "hidden": 1}]))
+-
+-		self.as_user()
+-		# site layer applies to this user...
+-		self.assertNotIn(target["key"], [i["key"] for i in get_module_sidebars()[MODULE]["items"]])
+-
+-		save_sidebar_customization(MODULE, json.dumps([{"item_key": target["key"], "hidden": 0}]))
+-		self.assertIn(target["key"], [i["key"] for i in get_module_sidebars()[MODULE]["items"]])
+-
+-	def test_added_item_appears(self):
+-		self.as_user()
+-		save_sidebar_customization(
+-			MODULE,
+-			json.dumps([]),
+-			json.dumps([{"type": "Link", "link_type": "DocType", "link_to": "User", "label": "Mine"}]),
+-		)
+-
+-		labels = [i["label"] for i in get_module_sidebars()[MODULE]["items"]]
+-		self.assertIn("Mine", labels)
+-
+-	def test_reset_restores_the_base(self):
+-		# baseline read as the same user, since the item set is permission-filtered per user
+-		self.as_user()
+-		before = [i["key"] for i in get_module_sidebars()[MODULE]["items"]]
+-		target = next(i for i in get_module_sidebars()[MODULE]["items"] if i["type"] != "Section Break")
+-
+-		save_sidebar_customization(MODULE, json.dumps([{"item_key": target["key"], "hidden": 1}]))
+-		self.assertNotEqual(before, [i["key"] for i in get_module_sidebars()[MODULE]["items"]])
+-
+-		reset_user_sidebar(MODULE)
+-		self.assertEqual(before, [i["key"] for i in get_module_sidebars()[MODULE]["items"]])
+-
+-	def test_another_user_is_unaffected(self):
+-		items = self.base_items()
+-		target = next(i for i in items if i["type"] != "Section Break")
+-
+-		self.as_user()
+-		save_sidebar_customization(MODULE, json.dumps([{"item_key": target["key"], "hidden": 1}]))
+-
+-		frappe.set_user("Administrator")
+-		self.assertIn(target["key"], [i["key"] for i in get_module_sidebars()[MODULE]["items"]])
+-
+-	def test_delta_cannot_resurface_a_forbidden_item(self):
+-		"""Deltas are applied after the permission filter, so an item the user may not see is
+-		not in the list a delta can reorder or un-hide."""
+-		self.as_user()
+-		save_sidebar_customization(MODULE, json.dumps([{"item_key": "some-forbidden-key", "hidden": 0}]))
+-
+-		keys = [i["key"] for i in get_module_sidebars()[MODULE]["items"]]
+-		self.assertNotIn("some-forbidden-key", keys)
+-
+-
+-class TestCustomizationTarget(IntegrationTestCase):
+-	"""What a customization has to be *of*.
+-
+-	Not a `Module Sidebar`: most modules have no document at all, their base being computed
+-	from their contents, and those are exactly as customizable as a shipped one. The module is
+-	the thing that has to exist.
+-	"""
+-
+-	def setUp(self):
+-		frappe.set_user("Administrator")
+-
+-	def test_a_module_with_no_sidebar_document_can_be_customized(self):
+-		module = "Test Customizable Computed Module"
+-		self.addCleanup(frappe.db.delete, "Module Sidebar Customization", {"module": module})
+-
+-		with sidebarless_module(module):
+-			doomed = make_report(module, "Test Customizable Report")
+-			# a second one, so hiding the first leaves something navigable behind -- a module
+-			# with nothing left but its section headers is dropped from the payload entirely
+-			survivor = make_report(module, "Test Surviving Customizable Report")
+-
+-			# by link, not by position: a computed base leads with a section header
+-			def key_for(name):
+-				return next(i["key"] for i in get_module_sidebars()[module]["items"] if i["link_to"] == name)
+-
+-			save_sidebar_customization(module, json.dumps([{"item_key": key_for(doomed.name), "hidden": 1}]))
+-
+-			links = [i["link_to"] for i in get_module_sidebars()[module]["items"]]
+-			self.assertNotIn(doomed.name, links)
+-			self.assertIn(survivor.name, links)
+-
+-	def test_a_module_that_does_not_exist_cannot_be_customized(self):
+-		"""Asserted on the message, because the child table's own Link validation would raise
+-		a `ValidationError` too -- and that one fires only after the write has been assembled."""
+-		with self.assertRaises(frappe.ValidationError) as caught:
+-			save_sidebar_customization("Test No Such Module", json.dumps([]))
+-
+-		self.assertIn("is not a module", str(caught.exception))
+diff --git a/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.json b/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.json
+index 66caf300d2..fdd6f532ad 100644
+--- a/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.json
++++ b/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.json
+@@ -30,6 +30,9 @@
+   "filter_area",
+   "filters",
+   "route_options",
++  "customization_section",
++  "hidden",
++  "added",
+   "provenance_section",
+   "key",
+   "source_workspace"
+@@ -180,6 +183,27 @@
+    "fieldtype": "Check",
+    "label": "Default Workspace"
+   },
++  {
++   "collapsible": 1,
++   "description": "Only meaningful on a `Custom Module Sidebar`, where a row is either a reference to a base item or an item the site or the user added.",
++   "fieldname": "customization_section",
++   "fieldtype": "Section Break",
++   "label": "Customization"
++  },
++  {
++   "default": "0",
++   "description": "Hide this item. Explicit rather than implied by the row's presence, which is what lets a user's `hidden: 0` un-hide something the site hid.",
++   "fieldname": "hidden",
++   "fieldtype": "Check",
++   "label": "Hidden"
++  },
++  {
++   "default": "0",
++   "description": "0 means this row references a base item: non-empty fields override it, empty fields mean no opinion. 1 means a full item the layer added, rendered as it stands.",
++   "fieldname": "added",
++   "fieldtype": "Check",
++   "label": "Added"
++  },
+   {
+    "collapsible": 1,
+    "fieldname": "provenance_section",
+@@ -205,7 +229,7 @@
+  "index_web_pages_for_search": 1,
+  "istable": 1,
+  "links": [],
+- "modified": "2026-08-03 17:10:00.000000",
++ "modified": "2026-08-11 21:30:00.000000",
+  "modified_by": "Administrator",
+  "module": "Desk",
+  "name": "Module Sidebar Item",
+diff --git a/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.py b/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.py
+index 8978d07a5b..0957981ec9 100644
+--- a/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.py
++++ b/frappe/desk/doctype/module_sidebar_item/module_sidebar_item.py
+@@ -15,10 +15,12 @@ class ModuleSidebarItem(Document):
+ 	if TYPE_CHECKING:
+ 		from frappe.types import DF
+ 
++		added: DF.Check
+ 		child: DF.Check
+ 		collapsible: DF.Check
+ 		default_workspace: DF.Check
+ 		filters: DF.Code | None
++		hidden: DF.Check
+ 		icon: DF.Icon | None
+ 		indent: DF.Check
+ 		keep_closed: DF.Check
+diff --git a/frappe/desk/doctype/module_sidebar_item_preference/__init__.py b/frappe/desk/doctype/module_sidebar_item_preference/__init__.py
+deleted file mode 100644
+index e69de29bb2..0000000000
+diff --git a/frappe/desk/doctype/module_sidebar_item_preference/module_sidebar_item_preference.json b/frappe/desk/doctype/module_sidebar_item_preference/module_sidebar_item_preference.json
+deleted file mode 100644
+index 70f640b667..0000000000
+--- a/frappe/desk/doctype/module_sidebar_item_preference/module_sidebar_item_preference.json
++++ /dev/null
+@@ -1,58 +0,0 @@
+-{
+- "actions": [],
+- "allow_bulk_edit": 1,
+- "creation": "2026-08-03 21:00:00.000000",
+- "doctype": "DocType",
+- "editable_grid": 1,
+- "engine": "InnoDB",
+- "field_order": [
+-  "item_key",
+-  "hidden",
+-  "label",
+-  "icon"
+- ],
+- "fields": [
+-  {
+-   "description": "The `key` of the base sidebar item this preference applies to. A key that no longer resolves is skipped, never errored -- that is what lets an app re-author its sidebar without breaking anyone's customization.",
+-   "fieldname": "item_key",
+-   "fieldtype": "Data",
+-   "in_list_view": 1,
+-   "label": "Item Key",
+-   "reqd": 1
+-  },
+-  {
+-   "default": "0",
+-   "fieldname": "hidden",
+-   "fieldtype": "Check",
+-   "in_list_view": 1,
+-   "label": "Hidden"
+-  },
+-  {
+-   "description": "Overrides the item's label. Blank leaves it alone.",
+-   "fieldname": "label",
+-   "fieldtype": "Data",
+-   "in_list_view": 1,
+-   "label": "Label"
+-  },
+-  {
+-   "fieldname": "icon",
+-   "fieldtype": "Icon",
+-   "label": "Icon",
+-   "options": "Emojis"
+-  }
+- ],
+- "grid_page_length": 50,
+- "index_web_pages_for_search": 1,
+- "istable": 1,
+- "links": [],
+- "modified": "2026-08-03 21:00:00.000000",
+- "modified_by": "Administrator",
+- "module": "Desk",
+- "name": "Module Sidebar Item Preference",
+- "owner": "Administrator",
+- "permissions": [],
+- "row_format": "Dynamic",
+- "sort_field": "creation",
+- "sort_order": "DESC",
+- "states": []
+-}
+diff --git a/frappe/desk/doctype/module_sidebar_item_preference/module_sidebar_item_preference.py b/frappe/desk/doctype/module_sidebar_item_preference/module_sidebar_item_preference.py
+deleted file mode 100644
+index f5e0a6abd1..0000000000
+--- a/frappe/desk/doctype/module_sidebar_item_preference/module_sidebar_item_preference.py
++++ /dev/null
+@@ -1,27 +0,0 @@
+-# Copyright (c) 2026, Frappe Technologies and contributors
+-# For license information, please see license.txt
+-
+-from frappe.model.document import Document
+-
+-
+-class ModuleSidebarItemPreference(Document):
+-	_DOCTYPE_NAME = "Module Sidebar Item Preference"
+-
+-	# begin: auto-generated types
+-	# This code is auto-generated. Do not modify anything in this block.
+-
+-	from typing import TYPE_CHECKING
+-
+-	if TYPE_CHECKING:
+-		from frappe.types import DF
+-
+-		hidden: DF.Check
+-		icon: DF.Icon | None
+-		item_key: DF.Data
+-		label: DF.Data | None
+-		parent: DF.Data
+-		parentfield: DF.Data
+-		parenttype: DF.Data
+-	# end: auto-generated types
+-
+-	pass
+diff --git a/frappe/desk/doctype/workspace/workspace.py b/frappe/desk/doctype/workspace/workspace.py
+index f654e2a3da..4e512b7ea9 100644
+--- a/frappe/desk/doctype/workspace/workspace.py
++++ b/frappe/desk/doctype/workspace/workspace.py
+@@ -484,7 +484,7 @@ def add_to_module_sidebar(workspace):
+ 	used to come from -- D3 replaces that with a derived one, so until then a private page in a
+ 	document-less module has no sidebar entry.
+ 	"""
+-	from frappe.desk.doctype.module_sidebar_customization.module_sidebar_customization import (
++	from frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar import (
+ 		add_site_sidebar_item,
+ 	)
+ 
+diff --git a/frappe/hooks.py b/frappe/hooks.py
+index 274dd7e009..2d00bb36de 100644
+--- a/frappe/hooks.py
++++ b/frappe/hooks.py
+@@ -143,6 +143,7 @@ permission_query_conditions = {
+ 	"Tag Link": "frappe.desk.doctype.tag_link.tag_link.get_permission_query_conditions",
+ 	"Document Follow": "frappe.email.doctype.document_follow.document_follow.get_permission_query_conditions",
+ 	"Scheduled Job Type": "frappe.core.doctype.scheduled_job_type.scheduled_job_type.get_permission_query_conditions",
++	"Custom Module Sidebar": "frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar.get_permission_query_conditions",
+ 	"DocType": "frappe.app_state.get_module_permission_query_conditions",
+ 	"Page": "frappe.app_state.get_module_permission_query_conditions",
+ 	"Workspace": "frappe.app_state.get_module_permission_query_conditions",
+@@ -176,6 +177,7 @@ has_permission = {
+ 	"User Invitation": "frappe.core.doctype.user_invitation.user_invitation.has_permission",
+ 	"Document Template": "frappe.desk.doctype.document_template.document_template.has_permission",
+ 	"Document Follow": "frappe.email.doctype.document_follow.document_follow.has_permission",
++	"Custom Module Sidebar": "frappe.desk.doctype.custom_module_sidebar.custom_module_sidebar.has_permission",
+ }
+ 
+ has_website_permission = {"Address": "frappe.contacts.doctype.address.address.has_website_permission"}
+diff --git a/frappe/tests/test_module_home_and_onboarding.py b/frappe/tests/test_module_home_and_onboarding.py
+index bf4f652cd6..e8cd6e594a 100644
+--- a/frappe/tests/test_module_home_and_onboarding.py
++++ b/frappe/tests/test_module_home_and_onboarding.py
+@@ -112,10 +112,10 @@ class DerivedHomeTestCase(IntegrationTestCase):
+ 		"""A sidebar arrangement, at the site layer or one user's own."""
+ 		doc = frappe.get_doc(
+ 			{
+-				"doctype": "Module Sidebar Customization",
++				"doctype": "Custom Module Sidebar",
+ 				"module": module,
+ 				"user": user or "",
+-				"items": [{"item_key": key} for key in keys],
++				"sidebar_items": [{"key": key} for key in keys],
+ 			}
+ 		).insert(ignore_permissions=True)
+ 		# `on_trash` clears the cached `(module, user)` set, which a DB rollback would not
+diff --git a/frappe/tests/test_module_sidebar_boot.py b/frappe/tests/test_module_sidebar_boot.py
+index 2e27f023a4..00411eb43a 100644
+--- a/frappe/tests/test_module_sidebar_boot.py
++++ b/frappe/tests/test_module_sidebar_boot.py
+@@ -172,9 +172,11 @@ class TestModuleSidebarBoot(IntegrationTestCase):
+ 		with sidebarless_module("Test Stranded Delta Module") as module:
+ 			delta = frappe.get_doc(
+ 				{
+-					"doctype": "Module Sidebar Customization",
++					"doctype": "Custom Module Sidebar",
+ 					"module": module,
+-					"added_items": [{"type": "Link", "link_type": "DocType", "link_to": "ToDo"}],
++					"sidebar_items": [
++						{"added": 1, "type": "Link", "link_type": "DocType", "link_to": "ToDo"}
++					],
+ 				}
+ 			).insert(ignore_permissions=True)
+ 			# `on_trash` clears the cached `(module, user)` set, which a DB rollback would not

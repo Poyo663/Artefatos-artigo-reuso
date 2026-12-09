@@ -1,0 +1,424 @@
+diff --git a/docs/features/README.md b/docs/features/README.md
+index edb447321..c41da3ff4 100644
+--- a/docs/features/README.md
++++ b/docs/features/README.md
+@@ -76,7 +76,7 @@ Free-text private notes. One note per (user, work, edition). Notes are not publi
+ Only the target is stored — the progress is computed at read time by counting `bookshelves_books` entries with `bookshelf_id=3` (Already Read) and `created` within the target year. No separate progress counter is maintained.
+ 
+ `YearlyReadingGoals.select_by_username_and_year(username, year)` returns the goal record.
+-Goal update: `update_target(username, year, new_target)`.
++Create or update: `create(username, year, target)` — upserts on `(username, year)`. Delete: `delete_by_username_and_year(username, year)`.
+ 
+ ---
+ 
+diff --git a/openlibrary/core/yearly_reading_goals.py b/openlibrary/core/yearly_reading_goals.py
+index d437c22b9..fd7323e23 100644
+--- a/openlibrary/core/yearly_reading_goals.py
++++ b/openlibrary/core/yearly_reading_goals.py
+@@ -45,10 +45,15 @@ class YearlyReadingGoals:
+ 
+     @classmethod
+     async def create(cls, username: str, year: int, target: int) -> None:
+-        await execute(
+-            f"INSERT INTO {cls.TABLENAME} (username, year, target) VALUES (%(username)s, %(year)s, %(target)s)",
+-            {"username": username, "year": year, "target": target},
++        """Set ``username``'s goal for ``year``, creating the row or updating it in place."""
++        # created and updated come from the column defaults (UTC).
++        query = (
++            f"INSERT INTO {cls.TABLENAME} (username, year, target)"
++            f" VALUES (%(username)s, %(year)s, %(target)s)"
++            f" ON CONFLICT (username, year) DO UPDATE SET"
++            f" target = EXCLUDED.target, updated = DEFAULT"
+         )
++        await execute(query, {"username": username, "year": year, "target": target})
+ 
+     # Read methods:
+     # web.db's `order=` is raw SQL, only `vars=` is parameterized. Limit
+@@ -72,19 +77,6 @@ class YearlyReadingGoals:
+         query = f"SELECT username, year, target, created, updated FROM {cls.TABLENAME} WHERE username = %(username)s AND year = %(year)s"
+         return await fetch_one(query, {"username": username, "year": year}, row_factory=class_row(YearlyReadingGoal))
+ 
+-    @classmethod
+-    async def update_target(cls, username: str, year: int, new_target: int) -> None:
+-        query = f"UPDATE {cls.TABLENAME} SET target = %(target)s, updated = %(updated)s WHERE username = %(username)s AND year = %(year)s"
+-        await execute(
+-            query,
+-            {
+-                "username": username,
+-                "year": year,
+-                "target": new_target,
+-                "updated": datetime.now(),
+-            },
+-        )
+-
+     @classmethod
+     async def delete_by_username_and_year(cls, username: str, year: int) -> None:
+         query = f"DELETE FROM {cls.TABLENAME} WHERE username = %(username)s AND year = %(year)s"
+diff --git a/openlibrary/fastapi/yearly_reading_goals.py b/openlibrary/fastapi/yearly_reading_goals.py
+index 5e1bbd799..664692494 100644
+--- a/openlibrary/fastapi/yearly_reading_goals.py
++++ b/openlibrary/fastapi/yearly_reading_goals.py
+@@ -8,7 +8,7 @@ from datetime import datetime
+ from typing import Annotated
+ 
+ from fastapi import APIRouter, Depends, Form, Query
+-from pydantic import BaseModel, Field, model_validator
++from pydantic import BaseModel, Field
+ 
+ from openlibrary.core.yearly_reading_goals import YearlyReadingGoals
+ from openlibrary.fastapi.auth import (
+@@ -42,46 +42,28 @@ class ReadingGoalUpdateResponse(BaseModel):
+ 
+ 
+ class ReadingGoalForm(BaseModel):
+-    """Form data for creating or updating a reading goal.
++    """Form data for setting or deleting a reading goal.
+ 
+-    Uses Pydantic model_validator to handle complex conditional validation
+-    that depends on multiple fields (is_update flag affects goal validation).
++    ``goal == 0`` deletes the goal for ``year``; any other value creates or
++    updates it (upsert). ``year`` defaults to the current year.
+     """
+ 
+     goal: int = Field(
+-        default=0,
+         ge=0,
+         le=MAX_READING_GOAL,
+-        description="Target number of books to read (0-10000). Use 0 with is_update to delete.",
++        description="Target number of books to read (0-10000). Use 0 to delete the goal.",
+     )
+     year: int | None = Field(
+         default=None,
+         gt=0,
+         le=9999,
+-        description="Year for this reading goal. Defaults to current year for creates, required for updates.",
++        description="Year for this reading goal. Defaults to the current year.",
+     )
+     is_update: str | None = Field(
+         default=None,
+-        description="Set to any value to indicate this is an update operation (not create).",
++        description="Deprecated and ignored. Accepted so existing API callers don't break.",
+     )
+ 
+-    @model_validator(mode="after")
+-    def validate_goal_logic(self) -> ReadingGoalForm:
+-        """Validate goal based on whether this is an update or create operation.
+-
+-        - For creates: goal must be >= 1
+-        - For updates: goal must be >= 0, and year is required
+-        """
+-        is_update = self.is_update is not None
+-
+-        if is_update:
+-            if not self.year:
+-                raise ValueError("Year required to update reading goals")
+-        elif not self.goal:
+-            raise ValueError("Reading goal must be a positive integer")
+-
+-        return self
+-
+ 
+ @router.get("/reading-goal.json", response_model=ReadingGoalsResponse)
+ async def get_reading_goals_endpoint(
+@@ -110,16 +92,11 @@ async def update_reading_goal_endpoint(
+     user: Annotated[AuthenticatedUser, Depends(require_authenticated_user)],
+     form: Annotated[ReadingGoalForm, Form()],
+ ) -> ReadingGoalUpdateResponse:
+-    """Create or update a reading goal for the authenticated user."""
+-    current_year = form.year or datetime.now().year
+-    if form.is_update is not None:
+-        # year is guaranteed to be not None here due to model_validator
+-        assert form.year is not None
+-        if form.goal == 0:
+-            await YearlyReadingGoals.delete_by_username_and_year(user.username, form.year)
+-        else:
+-            await YearlyReadingGoals.update_target(user.username, form.year, form.goal)
++    """Create or update a reading goal, or delete it when ``goal`` is 0."""
++    year = form.year or datetime.now().year
++    if form.goal == 0:
++        await YearlyReadingGoals.delete_by_username_and_year(user.username, year)
+     else:
+-        await YearlyReadingGoals.create(user.username, current_year, form.goal)
++        await YearlyReadingGoals.create(user.username, year, form.goal)
+ 
+     return ReadingGoalUpdateResponse(status="ok")
+diff --git a/openlibrary/plugins/openlibrary/js/reading-goals/index.js b/openlibrary/plugins/openlibrary/js/reading-goals/index.js
+index 540cff997..37ab83a5d 100644
+--- a/openlibrary/plugins/openlibrary/js/reading-goals/index.js
++++ b/openlibrary/plugins/openlibrary/js/reading-goals/index.js
+@@ -86,7 +86,8 @@ export function initGoalSubmitButtons(submitButtons) {
+  * Adds click listener to given reading goal form submission button.
+  *
+  * On click, POSTs form to server.  Updates view depending on whether
+- * the action set a new goal, or updated an existing goal.
++ * the form edits an existing goal (it is rendered inside a
++ * `.reading-goal-progress` component), or sets a new one.
+  * @param {HTMLELement} submitButton Reading goal form submit button
+  */
+ function addGoalSubmissionListener(submitButton) {
+@@ -100,6 +101,7 @@ function addGoalSubmissionListener(submitButton) {
+             throw new Error('Form invalid');
+         }
+         const formData = new FormData(form);
++        const progressComponent = form.closest('.reading-goal-progress');
+ 
+         fetch(form.action, {
+             method: 'POST',
+@@ -117,7 +119,7 @@ function addGoalSubmissionListener(submitButton) {
+             }
+ 
+             const yearlyGoalSections = document.querySelectorAll('.yearly-goal-section');
+-            if (formData.get('is_update')) {
++            if (progressComponent) {
+                 // Progress component exists on page
+                 yearlyGoalSections.forEach(yearlyGoalSection => {
+                     const goalInput = form.querySelector('input[name=goal]');
+@@ -138,7 +140,6 @@ function addGoalSubmissionListener(submitButton) {
+                             setGoalLink.classList.remove('hidden');
+                         }
+                     } else {
+-                        const progressComponent = modal.closest('.reading-goal-progress');
+                         updateProgressComponent(progressComponent, Number(formData.get('goal')));
+                     }
+                 });
+diff --git a/openlibrary/templates/reading_goals/reading_goal_form.html.jinja b/openlibrary/templates/reading_goals/reading_goal_form.html.jinja
+index 1472ad6ff..56f06e492 100644
+--- a/openlibrary/templates/reading_goals/reading_goal_form.html.jinja
++++ b/openlibrary/templates/reading_goals/reading_goal_form.html.jinja
+@@ -1,9 +1,6 @@
+-{% macro goal_form(goal=None, year=None, update=False) %}
++{% macro goal_form(goal=None, year=None) %}
+     <form class="goal-form" action="/reading-goal.json" method="post">
+         <input type="hidden" name="year" value="{{ year if year else '' }}">
+-        {% if update %}
+-            <input type="hidden" name="is_update" value="true">
+-        {% endif %}
+         <div class="goal-form__question">
+             <span id="yearly-goal-prompt">{{ _("How many books would you like to read this year?") }}</span>
+             {% if not goal %}
+diff --git a/openlibrary/templates/reading_goals/reading_goal_progress.html.jinja b/openlibrary/templates/reading_goals/reading_goal_progress.html.jinja
+index 308cd3f1e..4320bbfe7 100644
+--- a/openlibrary/templates/reading_goals/reading_goal_progress.html.jinja
++++ b/openlibrary/templates/reading_goals/reading_goal_progress.html.jinja
+@@ -17,7 +17,7 @@
+                        data-ol-link-track="ReadingGoalProgress|AnnualSummaryLink">{{ _('<span class="reading-goal-progress__books-read">%(books_read)d</span>/<span class="reading-goal-progress__goal">%(goal)d</span> Books', books_read=entry.books_read, goal=entry.goal) | safe }}</a>
+                     <a class="edit-reading-goal-link" href="javascript:;">{{ _("Edit") }}</a>
+                 </div>
+-                {{ dialog(id="yearly-goal-modal-" ~ loop.index, title=_("Edit %(year)d Reading Goal", year=entry.year), content=goal_form(entry.goal, entry.year, true)) }}
++                {{ dialog(id="yearly-goal-modal-" ~ loop.index, title=_("Edit %(year)d Reading Goal", year=entry.year), content=goal_form(entry.goal, entry.year)) }}
+             </div>
+         </div>
+     {% endfor %}
+diff --git a/openlibrary/templates/reading_goals/yearly_goal_dialog.html.jinja b/openlibrary/templates/reading_goals/yearly_goal_dialog.html.jinja
+index 19d3a0607..268aa4ab5 100644
+--- a/openlibrary/templates/reading_goals/yearly_goal_dialog.html.jinja
++++ b/openlibrary/templates/reading_goals/yearly_goal_dialog.html.jinja
+@@ -4,4 +4,4 @@
+    Composes macros — no HTML is passed from Python, only the primitive `year`. #}
+ {% from "reading_goals/reading_goal_form.html.jinja" import goal_form %}
+ {% from "native_dialog.html.jinja" import dialog %}
+-{{ dialog(id="yearly-goal-modal", title=_("Yearly Reading Goal"), content=goal_form(none, year, false)) }}
++{{ dialog(id="yearly-goal-modal", title=_("Yearly Reading Goal"), content=goal_form(none, year)) }}
+diff --git a/openlibrary/tests/core/test_yearly_reading_goals_async.py b/openlibrary/tests/core/test_yearly_reading_goals_async.py
+index 1fec29f99..c372a313f 100644
+--- a/openlibrary/tests/core/test_yearly_reading_goals_async.py
++++ b/openlibrary/tests/core/test_yearly_reading_goals_async.py
+@@ -5,7 +5,8 @@ Integration tests (``TestYearlyReadingGoalsIntegration``) run the same
+ methods against real postgres. See ``docs/core/database.md`` for the pattern.
+ """
+ 
+-from datetime import datetime, timedelta
++import time
++from datetime import UTC, datetime, timedelta
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock, patch
+ 
+@@ -75,26 +76,17 @@ async def test_select_by_username_and_year_without_goal(helpers):
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_create(helpers):
++async def test_create_upserts(helpers):
+     await YearlyReadingGoals.create("testuser", 2026, 25)
+ 
+     (query, params), _kwargs = helpers.execute.await_args
+-    assert query == "INSERT INTO yearly_reading_goals (username, year, target) VALUES (%(username)s, %(year)s, %(target)s)"
++    assert query.startswith("INSERT INTO yearly_reading_goals (username, year, target)")
++    assert "ON CONFLICT (username, year) DO UPDATE" in query
++    assert "target = EXCLUDED.target" in query
++    assert "updated = DEFAULT" in query
+     assert params == {"username": "testuser", "year": 2026, "target": 25}
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_update_target(helpers):
+-    await YearlyReadingGoals.update_target("testuser", 2026, 30)
+-
+-    (query, params), _kwargs = helpers.execute.await_args
+-    assert query.startswith("UPDATE yearly_reading_goals SET target = %(target)s")
+-    assert params["username"] == "testuser"
+-    assert params["year"] == 2026
+-    assert params["target"] == 30
+-    assert isinstance(params["updated"], datetime)
+-
+-
+ @pytest.mark.asyncio
+ async def test_delete_by_username_and_year(helpers):
+     await YearlyReadingGoals.delete_by_username_and_year("testuser", 2026)
+@@ -157,15 +149,41 @@ class TestYearlyReadingGoalsIntegration:
+             await YearlyReadingGoals.select_by_username("alice", order="target ASC; --")
+ 
+     @pytest.mark.asyncio
+-    async def test_update_target(self, pg_db):
++    async def test_create_updates_existing_goal(self, pg_db):
+         await YearlyReadingGoals.create("alice", 2026, 25)
+ 
+-        await YearlyReadingGoals.update_target("alice", 2026, 50)
++        # Saving again for the same year updates the row instead of erroring.
++        await YearlyReadingGoals.create("alice", 2026, 50)
+ 
+-        row = await YearlyReadingGoals.select_by_username_and_year("alice", 2026)
+-        assert row is not None
+-        assert row.target == 50
+-        assert row.updated is not None
++        rows = await YearlyReadingGoals.select_by_username("alice")
++        assert len(rows) == 1
++        assert rows[0].target == 50
++        assert rows[0].updated is not None
++
++    @pytest.mark.asyncio
++    async def test_create_stamps_utc_timestamps(self, pg_db, monkeypatch):
++        # Run the app in a far-from-UTC zone so a local-time value would stand out.
++        monkeypatch.setenv("TZ", "Pacific/Kiritimati")  # UTC+14
++        time.tzset()
++        try:
++            await YearlyReadingGoals.create("alice", 2026, 25)
++            first = await YearlyReadingGoals.select_by_username_and_year("alice", 2026)
++            await YearlyReadingGoals.create("alice", 2026, 50)
++            second = await YearlyReadingGoals.select_by_username_and_year("alice", 2026)
++        finally:
++            monkeypatch.undo()
++            time.tzset()
++
++        utc_now = datetime.now(UTC).replace(tzinfo=None)
++        assert first is not None
++        assert second is not None
++        assert first.created is not None
++        assert second.updated is not None
++        assert abs(first.created - utc_now) < timedelta(minutes=5)
++        assert abs(second.updated - utc_now) < timedelta(minutes=5)
++        # The update keeps created and moves updated forward.
++        assert second.created == first.created
++        assert second.updated >= first.updated
+ 
+     @pytest.mark.asyncio
+     async def test_delete_by_username_and_year(self, pg_db):
+diff --git a/openlibrary/tests/fastapi/test_yearly_reading_goals.py b/openlibrary/tests/fastapi/test_yearly_reading_goals.py
+index eb3202214..c0694e20a 100644
+--- a/openlibrary/tests/fastapi/test_yearly_reading_goals.py
++++ b/openlibrary/tests/fastapi/test_yearly_reading_goals.py
+@@ -1,5 +1,6 @@
+ """Tests for the FastAPI yearly reading goals endpoints."""
+ 
++from datetime import datetime
+ from unittest.mock import AsyncMock, patch
+ 
+ from openlibrary.core.yearly_reading_goals import YearlyReadingGoal
+@@ -48,7 +49,7 @@ def test_get_reading_goals_invalid_year(fastapi_client, mock_authenticated_user)
+     assert response.status_code == 422
+ 
+ 
+-def test_create_reading_goal_success(fastapi_client, mock_authenticated_user):
++def test_save_reading_goal_upserts(fastapi_client, mock_authenticated_user):
+     with patch(
+         "openlibrary.fastapi.yearly_reading_goals.YearlyReadingGoals.create",
+         new_callable=AsyncMock,
+@@ -60,16 +61,12 @@ def test_create_reading_goal_success(fastapi_client, mock_authenticated_user):
+     mock_create.assert_awaited_once_with("testuser", 2026, 25)
+ 
+ 
+-def test_create_reading_goal_invalid_year(fastapi_client, mock_authenticated_user):
+-    response = fastapi_client.post("/reading-goal.json", data={"goal": 25, "year": -500})
+-    assert response.status_code == 422
+-
+-
+-def test_update_reading_goal_success(fastapi_client, mock_authenticated_user):
++def test_save_reading_goal_with_is_update_flag_upserts(fastapi_client, mock_authenticated_user):
++    # is_update is accepted for backwards compatibility and ignored.
+     with patch(
+-        "openlibrary.fastapi.yearly_reading_goals.YearlyReadingGoals.update_target",
++        "openlibrary.fastapi.yearly_reading_goals.YearlyReadingGoals.create",
+         new_callable=AsyncMock,
+-    ) as mock_update:
++    ) as mock_create:
+         response = fastapi_client.post(
+             "/reading-goal.json",
+             data={"goal": 30, "year": 2026, "is_update": "1"},
+@@ -77,10 +74,51 @@ def test_update_reading_goal_success(fastapi_client, mock_authenticated_user):
+ 
+     assert response.status_code == 200
+     assert response.json() == {"status": "ok"}
+-    mock_update.assert_awaited_once_with("testuser", 2026, 30)
++    mock_create.assert_awaited_once_with("testuser", 2026, 30)
++
++
++def test_save_reading_goal_defaults_year_to_current_year(fastapi_client, mock_authenticated_user):
++    with patch(
++        "openlibrary.fastapi.yearly_reading_goals.YearlyReadingGoals.create",
++        new_callable=AsyncMock,
++    ) as mock_create:
++        response = fastapi_client.post("/reading-goal.json", data={"goal": 25})
++
++    assert response.status_code == 200
++    mock_create.assert_awaited_once_with("testuser", datetime.now().year, 25)
++
++
++def test_save_reading_goal_invalid_year(fastapi_client, mock_authenticated_user):
++    response = fastapi_client.post("/reading-goal.json", data={"goal": 25, "year": -500})
++    assert response.status_code == 422
++
++
++def test_save_reading_goal_invalid_goal(fastapi_client, mock_authenticated_user):
++    response = fastapi_client.post("/reading-goal.json", data={"goal": -5, "year": 2026})
++    assert response.status_code == 422
++
++
++def test_save_reading_goal_requires_goal(fastapi_client, mock_authenticated_user):
++    # An absent goal must not be treated as "delete the goal".
++    response = fastapi_client.post("/reading-goal.json", data={"year": 2026})
++    assert response.status_code == 422
+ 
+ 
+ def test_delete_reading_goal_success(fastapi_client, mock_authenticated_user):
++    # goal=0 deletes without needing a client-sent is_update flag.
++    with patch(
++        "openlibrary.fastapi.yearly_reading_goals.YearlyReadingGoals.delete_by_username_and_year",
++        new_callable=AsyncMock,
++    ) as mock_delete:
++        response = fastapi_client.post("/reading-goal.json", data={"goal": 0, "year": 2026})
++
++    assert response.status_code == 200
++    assert response.json() == {"status": "ok"}
++    mock_delete.assert_awaited_once_with("testuser", 2026)
++
++
++def test_delete_reading_goal_with_is_update_flag(fastapi_client, mock_authenticated_user):
++    # is_update is accepted for backwards compatibility and ignored.
+     with patch(
+         "openlibrary.fastapi.yearly_reading_goals.YearlyReadingGoals.delete_by_username_and_year",
+         new_callable=AsyncMock,
+@@ -93,3 +131,14 @@ def test_delete_reading_goal_success(fastapi_client, mock_authenticated_user):
+     assert response.status_code == 200
+     assert response.json() == {"status": "ok"}
+     mock_delete.assert_awaited_once_with("testuser", 2026)
++
++
++def test_delete_reading_goal_defaults_year_to_current_year(fastapi_client, mock_authenticated_user):
++    with patch(
++        "openlibrary.fastapi.yearly_reading_goals.YearlyReadingGoals.delete_by_username_and_year",
++        new_callable=AsyncMock,
++    ) as mock_delete:
++        response = fastapi_client.post("/reading-goal.json", data={"goal": 0})
++
++    assert response.status_code == 200
++    mock_delete.assert_awaited_once_with("testuser", datetime.now().year)

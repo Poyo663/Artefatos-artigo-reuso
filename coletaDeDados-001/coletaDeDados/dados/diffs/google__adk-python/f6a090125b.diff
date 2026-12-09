@@ -1,0 +1,192 @@
+diff --git a/src/google/adk/flows/llm_flows/_resume_utils.py b/src/google/adk/flows/llm_flows/_resume_utils.py
+index b7633ea4..d113682d 100644
+--- a/src/google/adk/flows/llm_flows/_resume_utils.py
++++ b/src/google/adk/flows/llm_flows/_resume_utils.py
+@@ -257,3 +257,53 @@ def decide_resume(
+       return ResumeDecision(ResumeAction.REPLAY_CALLS, call_event)
+ 
+   return ResumeDecision(ResumeAction.PAUSE if pause else ResumeAction.CONTINUE)
++
++
++def decide_step_resume(
++    invocation_context: InvocationContext,
++    tools_dict: dict[str, Any],
++) -> ResumeDecision:
++  """Decides how a flow's next step resumes, if it resumes at all.
++
++  The branch's last event is what decides the case: user content means the
++  normal flow carries on, while a function call that was never executed means
++  the tool has to run first and produce its response event.
++
++  This is the entry point a flow calls; `decide_resume` above is the
++  multi-event core it delegates to once the trivial cases are out of the
++  way. Keeping both here means the flow holds no resume logic of its own,
++  and the "at least two events" precondition `decide_resume` documents is
++  satisfied here rather than by every caller.
++
++  Args:
++    invocation_context: Supplies the branch's events, `is_resumable` and
++      `should_pause_invocation`.
++    tools_dict: The tools this flow can run, by name.
++
++  Returns:
++    CONTINUE for a fresh step, PAUSE when the branch still owes an answer,
++    or REPLAY_CALLS naming the event whose calls were never executed.
++  """
++  if not invocation_context.is_resumable:
++    return ResumeDecision(ResumeAction.CONTINUE)
++
++  events = invocation_context._get_events(  # pylint: disable=protected-access
++      current_invocation=True, current_branch=True
++  )
++  if not events:
++    return ResumeDecision(ResumeAction.CONTINUE)
++
++  # For a multi-event branch, decide whether to pause (unanswered tool calls
++  # or LROs), replay unexecuted tool calls, or continue to the LLM.
++  if len(events) > 1:
++    decision = decide_resume(invocation_context, events, tools_dict)
++    if decision.action in (ResumeAction.PAUSE, ResumeAction.REPLAY_CALLS):
++      return decision
++
++  # A single event, or a multi-event branch that `decide_resume` cleared:
++  # the branch is only still owed something if its last event carries calls
++  # nothing has answered yet -- being last is what makes them unanswered.
++  if not events[-1].partial and events[-1].get_function_calls():
++    return ResumeDecision(ResumeAction.REPLAY_CALLS, events[-1])
++
++  return ResumeDecision(ResumeAction.CONTINUE)
+diff --git a/src/google/adk/flows/llm_flows/base_llm_flow.py b/src/google/adk/flows/llm_flows/base_llm_flow.py
+index 161e0408..975f0e52 100644
+--- a/src/google/adk/flows/llm_flows/base_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/base_llm_flow.py
+@@ -55,7 +55,7 @@ from ._invocation_utils import as_llm_agent as _as_llm_agent
+ from ._invocation_utils import copy_http_options
+ from ._invocation_utils import require_agent as _require_agent
+ from ._invocation_utils import require_run_config as _require_run_config
+-from ._resume_utils import decide_resume
++from ._resume_utils import decide_step_resume
+ from ._resume_utils import ResumeAction
+ from .functions import build_auth_request_event
+ 
+@@ -688,40 +688,16 @@ class BaseLlmFlow(ABC):
+     if invocation_context.end_invocation or preprocess_yielded_final_response:
+       return
+ 
+-    # Resume the LLM agent based on the last event from the current branch.
+-    # 1. User content: continue the normal flow
+-    # 2. Function call: call the tool and get the response event.
+-    events = invocation_context._get_events(
+-        current_invocation=True, current_branch=True
++    # Check if the step should pause or replay function calls from a previous run.
++    resume_decision = decide_step_resume(
++        invocation_context, llm_request.tools_dict
+     )
+-
+-    # For a multi-event branch, decide whether to pause (unanswered tool
+-    # calls or LROs), replay unexecuted tool calls, or continue to the LLM.
+-    if invocation_context.is_resumable and events and len(events) > 1:
+-      decision = decide_resume(
+-          invocation_context, events, llm_request.tools_dict
+-      )
+-      if decision.action is ResumeAction.PAUSE:
+-        return
+-      if decision.action is ResumeAction.REPLAY_CALLS:
+-        async with Aclosing(
+-            self._replay_function_calls(
+-                invocation_context, decision.replay_event(), llm_request
+-            )
+-        ) as agen:
+-          async for event in agen:
+-            yield event
+-        return
+-
+-    if (
+-        invocation_context.is_resumable
+-        and events
+-        and not events[-1].partial
+-        and events[-1].get_function_calls()
+-    ):
++    if resume_decision.action is ResumeAction.PAUSE:
++      return
++    if resume_decision.action is ResumeAction.REPLAY_CALLS:
+       async with Aclosing(
+           self._replay_function_calls(
+-              invocation_context, events[-1], llm_request
++              invocation_context, resume_decision.replay_event(), llm_request
+           )
+       ) as agen:
+         async for event in agen:
+diff --git a/tests/unittests/flows/llm_flows/test_resume_utils.py b/tests/unittests/flows/llm_flows/test_resume_utils.py
+index f62e8ec9..2924e4d7 100644
+--- a/tests/unittests/flows/llm_flows/test_resume_utils.py
++++ b/tests/unittests/flows/llm_flows/test_resume_utils.py
+@@ -26,6 +26,7 @@ from google.adk.flows.llm_flows._resume_utils import _is_sub_branch_answer
+ from google.adk.flows.llm_flows._resume_utils import _needs_call_replay
+ from google.adk.flows.llm_flows._resume_utils import _pause_left_calls_unanswered
+ from google.adk.flows.llm_flows._resume_utils import decide_resume
++from google.adk.flows.llm_flows._resume_utils import decide_step_resume
+ from google.adk.flows.llm_flows._resume_utils import ResumeAction
+ from google.adk.flows.llm_flows._resume_utils import ResumeDecision
+ from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+@@ -321,3 +322,60 @@ class TestResumeDecision:
+     decision = ResumeDecision(ResumeAction.REPLAY_CALLS)
+     with pytest.raises(ValueError, match='carries no event to replay'):
+       decision.replay_event()
++
++
++class TestDecideStepResume:
++  """The entry point: gathers the branch, then defers to `decide_resume`."""
++
++  def _ctx(self, events, *, resumable=True, pausing=None):
++    pausing = pausing or set()
++    ctx = mock.Mock()
++    ctx.is_resumable = resumable
++    ctx._get_events.return_value = events
++    ctx.should_pause_invocation.side_effect = lambda ev: ev.id in pausing
++    return ctx
++
++  def test_a_non_resumable_invocation_never_walks_the_session(self):
++    ctx = self._ctx([_call_event('ask', 'c1')], resumable=False)
++    decision = decide_step_resume(ctx, {'ask': object()})
++    assert decision.action is ResumeAction.CONTINUE
++    ctx._get_events.assert_not_called()
++
++  def test_no_events_continues(self):
++    decision = decide_step_resume(self._ctx([]), {'ask': object()})
++    assert decision.action is ResumeAction.CONTINUE
++
++  def test_a_lone_call_event_is_replayed(self):
++    call = _call_event('ask', 'c1')
++    decision = decide_step_resume(self._ctx([call]), {'ask': object()})
++    assert decision.action is ResumeAction.REPLAY_CALLS
++    assert decision.replay_event() is call
++
++  def test_a_lone_text_event_continues(self):
++    decision = decide_step_resume(
++        self._ctx([_text_event('hi')]), {'ask': object()}
++    )
++    assert decision.action is ResumeAction.CONTINUE
++
++  def test_a_partial_trailing_call_is_not_replayed(self):
++    call = _call_event('ask', 'c1')
++    call.partial = True
++    decision = decide_step_resume(self._ctx([call]), {'ask': object()})
++    assert decision.action is ResumeAction.CONTINUE
++
++  def test_a_multi_event_pause_is_passed_through(self):
++    call = _call_event('ask', 'c1', lro=True)
++    decision = decide_step_resume(
++        self._ctx([call, _text_event('tail')]), {'ask': object()}
++    )
++    assert decision.action is ResumeAction.PAUSE
++
++  def test_a_cleared_branch_still_replays_its_trailing_call(self):
++    # `decide_resume` returns CONTINUE for the answered pair, but the branch
++    # ends on a call nothing has answered, so it still owes a replay.
++    answered = _call_event('ask', 'c1')
++    tail = _call_event('ask', 'c2')
++    events = [answered, _response_event('ask', 'c1'), tail]
++    decision = decide_step_resume(self._ctx(events), {'ask': object()})
++    assert decision.action is ResumeAction.REPLAY_CALLS
++    assert decision.replay_event() is tail

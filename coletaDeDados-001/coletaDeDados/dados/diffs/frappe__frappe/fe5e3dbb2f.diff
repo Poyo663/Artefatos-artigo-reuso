@@ -1,0 +1,502 @@
+diff --git a/frappe/printing/doctype/print_format/print_format.py b/frappe/printing/doctype/print_format/print_format.py
+index 10cc889afb..2e5158953d 100644
+--- a/frappe/printing/doctype/print_format/print_format.py
++++ b/frappe/printing/doctype/print_format/print_format.py
+@@ -9,6 +9,7 @@ import frappe.utils
+ from frappe import _
+ from frappe.custom.doctype.property_setter.property_setter import delete_property_setter
+ from frappe.model.document import Document
++from frappe.printing.layout import iter_fields, iter_nodes, iter_zones
+ from frappe.utils.jinja import validate_template
+ from frappe.utils.print_format_generator import download_pdf, get_html
+ 
+@@ -186,7 +187,6 @@ class PrintFormat(Document):
+ 		block named, instead of breaking every print later."""
+ 		from frappe.utils.jinja import get_jenv
+ 		from frappe.utils.typst_emitter import (
+-			_walk,
+ 			compile_typst_source,
+ 			has_jinja,
+ 			has_typst_blocks,
+@@ -201,7 +201,7 @@ class PrintFormat(Document):
+ 			return
+ 		sample_doc = None
+ 		sample_loaded = False
+-		for where, df in _walk(layout):
++		for where, df in iter_nodes(layout):
+ 			markup = (df.get("typst") or "").strip() if df.get("fieldtype") == "Typst" else ""
+ 			if not markup:
+ 				continue
+@@ -327,24 +327,16 @@ class PrintFormat(Document):
+ 
+ def _iter_conditions(layout):
+ 	"""Yield (label, expression) for every condition in a beta layout."""
+-	zones = [layout.get("header"), layout.get("footer"), *(layout.get("sections") or [])]
+-	for zone in zones:
+-		if not isinstance(zone, dict):
+-			continue
+-		yield from _condition(zone, zone.get("label") or _("Section"), "visible_if")
+-		columns = zone.get("columns")
+-		for column in columns if isinstance(columns, list) else []:
+-			fields = (column or {}).get("fields") if isinstance(column, dict) else None
+-			for df in fields if isinstance(fields, list) else []:
+-				if not isinstance(df, dict):
+-					continue
+-				label = df.get("label") or df.get("fieldname") or _("Field")
+-				yield from _condition(df, label, "visible_if")
+-				yield from _condition(df, label, "row_condition")
+-				table_columns = df.get("table_columns")
+-				for col in table_columns if isinstance(table_columns, list) else []:
+-					if isinstance(col, dict):
+-						yield from _condition(col, col.get("label") or label, "column_condition")
++	for where, zone in iter_zones(layout):
++		yield from _condition(zone, where, "visible_if")
++		for df in iter_fields(zone):
++			label = df.get("label") or df.get("fieldname") or _("Field")
++			yield from _condition(df, label, "visible_if")
++			yield from _condition(df, label, "row_condition")
++			table_columns = df.get("table_columns")
++			for col in table_columns if isinstance(table_columns, list) else []:
++				if isinstance(col, dict):
++					yield from _condition(col, col.get("label") or label, "column_condition")
+ 
+ 
+ def _condition(holder, label, key):
+diff --git a/frappe/printing/layout.py b/frappe/printing/layout.py
+new file mode 100644
+index 0000000000..b25331478f
+--- /dev/null
++++ b/frappe/printing/layout.py
+@@ -0,0 +1,50 @@
++"""Traversal helpers for the print format builder's layout JSON.
++
++A layout is ``{"header": zone, "sections": [zone, ...], "footer": zone}`` where a
++zone is ``{"columns": [{"fields": [df, ...]}, ...]}``. Everything that walks it
++goes through here so each consumer sees the same nodes in the same order:
++header, body sections, footer."""
++
++from collections.abc import Iterator
++
++from frappe import _
++
++
++def iter_zones(layout: dict) -> Iterator[tuple[str, dict]]:
++	header = layout.get("header")
++	if isinstance(header, dict):
++		yield _("Header"), header
++	for section in layout.get("sections") or []:
++		if isinstance(section, dict):
++			yield section.get("label") or _("Section"), section
++	footer = layout.get("footer")
++	if isinstance(footer, dict):
++		yield _("Footer"), footer
++
++
++def iter_columns(zone: dict) -> Iterator[dict]:
++	columns = zone.get("columns")
++	for column in columns if isinstance(columns, list) else []:
++		if isinstance(column, dict):
++			yield column
++
++
++def iter_fields(zone: dict) -> Iterator[dict]:
++	for column in iter_columns(zone):
++		fields = column.get("fields")
++		for df in fields if isinstance(fields, list) else []:
++			if isinstance(df, dict):
++				yield df
++
++
++def iter_layout_columns(layout: dict) -> Iterator[dict]:
++	for _where, zone in iter_zones(layout):
++		yield from iter_columns(zone)
++
++
++def iter_nodes(layout: dict) -> Iterator[tuple[str, dict]]:
++	"""Yield (where, node) for every zone and then each of its fields."""
++	for where, zone in iter_zones(layout):
++		yield where, zone
++		for df in iter_fields(zone):
++			yield where, df
+diff --git a/frappe/public/js/print_format_builder/PrintFormatBuilder.vue b/frappe/public/js/print_format_builder/PrintFormatBuilder.vue
+index 0883026f03..f1f76c0644 100644
+--- a/frappe/public/js/print_format_builder/PrintFormatBuilder.vue
++++ b/frappe/public/js/print_format_builder/PrintFormatBuilder.vue
+@@ -135,6 +135,7 @@ import FieldInspector from "./components/inspector/FieldInspector.vue";
+ import ContextMenu from "./components/editor/ContextMenu.vue";
+ import { getStore } from "./stores";
+ import { field_uid } from "./utils";
++import { section_of } from "./layout";
+ import { computed, ref, onMounted, onUnmounted, provide, nextTick, watch } from "vue";
+ 
+ const props = defineProps(["print_format_name"]);
+@@ -451,21 +452,8 @@ function handle_keydown(e) {
+ 	const ss = $store.value.selected_section.value;
+ 
+ 	if (sf) {
+-		// Navigate up: field → parent section
+-		const lv = $store.value.layout.value;
+-		const all_sections = [lv?.header, ...(lv?.sections || []), lv?.footer].filter(Boolean);
+-		let parent = null;
+-		for (const sec of all_sections) {
+-			for (const col of sec.columns || []) {
+-				if (col.fields?.includes(sf)) {
+-					parent = sec;
+-					break;
+-				}
+-			}
+-			if (parent) break;
+-		}
+ 		$store.value.selected_field.value = null;
+-		$store.value.selected_section.value = parent || null;
++		$store.value.selected_section.value = section_of($store.value.layout.value, sf);
+ 		e.stopPropagation();
+ 	} else if (ss) {
+ 		// Navigate up: section → canvas (clear all)
+diff --git a/frappe/public/js/print_format_builder/components/PrintFormatControls.vue b/frappe/public/js/print_format_builder/components/PrintFormatControls.vue
+index ae1f254121..c00c505910 100644
+--- a/frappe/public/js/print_format_builder/components/PrintFormatControls.vue
++++ b/frappe/public/js/print_format_builder/components/PrintFormatControls.vue
+@@ -415,6 +415,7 @@ import {
+ } from "../utils";
+ import BlockCard from "./BlockCard.vue";
+ import { useStore } from "../stores";
++import { column_of } from "../layout";
+ import { computed, onMounted, onUnmounted, nextTick, ref, watch, inject } from "vue";
+ 
+ // state
+@@ -577,17 +578,10 @@ function add_to_layout(df) {
+ 	// Search body sections and header/footer zones so a selected header field
+ 	// is used as the anchor when inserting from the panel.
+ 	const selected_field = store.selected_field.value;
+-	if (selected_field && !selected_field.remove) {
+-		const all_zones = [lv?.header, lv?.footer, ...sections].filter(Boolean);
+-		for (const section of all_zones) {
+-			for (const column of section.columns) {
+-				const idx = column.fields.indexOf(selected_field);
+-				if (idx !== -1) {
+-					column.fields.splice(idx + 1, 0, clone_field(df));
+-					return;
+-				}
+-			}
+-		}
++	const column = selected_field && !selected_field.remove && column_of(lv, selected_field);
++	if (column) {
++		column.fields.splice(column.fields.indexOf(selected_field) + 1, 0, clone_field(df));
++		return;
+ 	}
+ 
+ 	// Otherwise add to the last column of the selected (or last body) section.
+diff --git a/frappe/public/js/print_format_builder/components/inspector/FieldInspector.vue b/frappe/public/js/print_format_builder/components/inspector/FieldInspector.vue
+index 20ba04f821..097402b3ca 100644
+--- a/frappe/public/js/print_format_builder/components/inspector/FieldInspector.vue
++++ b/frappe/public/js/print_format_builder/components/inspector/FieldInspector.vue
+@@ -101,6 +101,7 @@
+ <script setup>
+ import { computed, inject } from "vue";
+ import { useStore } from "../../stores";
++import { section_of } from "../../layout";
+ import LetterHeadZoneInspector from "./LetterHeadZoneInspector.vue";
+ import SectionPropertiesPanel from "./SectionPropertiesPanel.vue";
+ import RepeaterFieldInspector from "./RepeaterFieldInspector.vue";
+@@ -181,20 +182,9 @@ let inspector_subtitle = computed(() => {
+ 	return "";
+ });
+ 
+-let parent_section = computed(() => {
+-	if (!selected_field.value || !layout.value) return null;
+-	const all_sections = [
+-		layout.value.header,
+-		...(layout.value.sections || []),
+-		layout.value.footer,
+-	].filter(Boolean);
+-	for (const section of all_sections) {
+-		for (const column of section.columns || []) {
+-			if (column.fields?.includes(selected_field.value)) return section;
+-		}
+-	}
+-	return null;
+-});
++let parent_section = computed(() =>
++	selected_field.value ? section_of(layout.value, selected_field.value) : null
++);
+ 
+ function select_parent_section() {
+ 	if (parent_section.value) {
+diff --git a/frappe/public/js/print_format_builder/composables/useLayoutMutations.js b/frappe/public/js/print_format_builder/composables/useLayoutMutations.js
+index 668d35249d..a982f84ee0 100644
+--- a/frappe/public/js/print_format_builder/composables/useLayoutMutations.js
++++ b/frappe/public/js/print_format_builder/composables/useLayoutMutations.js
+@@ -1,18 +1,10 @@
+ import { clone_plain, freshen_field } from "../utils";
++import { column_of, fields } from "../layout";
+ 
+ export function useLayoutMutations(layout, selection) {
+ 	const { selected_field, selected_fields, selected_section } = selection;
+ 
+-	function find_field_column(df) {
+-		const lv = layout.value;
+-		const zones = [lv?.header, lv?.footer, ...(lv?.sections || [])].filter(Boolean);
+-		for (const section of zones) {
+-			for (const column of section.columns || []) {
+-				if (column.fields?.includes(df)) return column;
+-			}
+-		}
+-		return null;
+-	}
++	const find_field_column = (df) => column_of(layout.value, df);
+ 	function duplicate_field(df) {
+ 		if (!df || !layout.value) return;
+ 		const col = find_field_column(df);
+@@ -145,10 +137,7 @@ export function useLayoutMutations(layout, selection) {
+ 		if (selected_section.value === section) {
+ 			selected_section.value = null;
+ 		}
+-		if (
+-			selected_field.value &&
+-			section.columns.some((c) => c.fields.includes(selected_field.value))
+-		) {
++		if (selected_field.value && [...fields(section)].includes(selected_field.value)) {
+ 			selected_field.value = null;
+ 		}
+ 	}
+diff --git a/frappe/public/js/print_format_builder/layout.js b/frappe/public/js/print_format_builder/layout.js
+new file mode 100644
+index 0000000000..63d902d7ac
+--- /dev/null
++++ b/frappe/public/js/print_format_builder/layout.js
+@@ -0,0 +1,36 @@
++export function* zones(layout) {
++	for (const zone of [layout?.header, ...(layout?.sections || []), layout?.footer]) {
++		if (zone && typeof zone === "object") yield zone;
++	}
++}
++
++export function* columns(zone) {
++	for (const col of zone?.columns || []) if (col && typeof col === "object") yield col;
++}
++
++export function* fields(zone) {
++	for (const col of columns(zone)) {
++		for (const df of col.fields || []) if (df && !df.remove) yield df;
++	}
++}
++
++export function* layout_nodes(layout) {
++	for (const zone of zones(layout)) {
++		yield zone;
++		yield* fields(zone);
++	}
++}
++
++export function column_of(layout, df) {
++	for (const zone of zones(layout)) {
++		for (const col of columns(zone)) if (col.fields?.includes(df)) return col;
++	}
++	return null;
++}
++
++export function section_of(layout, df) {
++	for (const zone of zones(layout)) {
++		for (const col of columns(zone)) if (col.fields?.includes(df)) return zone;
++	}
++	return null;
++}
+diff --git a/frappe/public/js/print_format_builder/stores/index.js b/frappe/public/js/print_format_builder/stores/index.js
+index d650aa330c..375b7ae9e6 100644
+--- a/frappe/public/js/print_format_builder/stores/index.js
++++ b/frappe/public/js/print_format_builder/stores/index.js
+@@ -1,10 +1,10 @@
+ import {
+ 	clone_plain,
+ 	create_default_layout,
+-	layout_nodes,
+ 	serialize_layout,
+ 	typst_blockers_client,
+ } from "../utils";
++import { fields, layout_nodes } from "../layout";
+ import { useLayoutHistory } from "./useLayoutHistory";
+ import { usePreviewDoc } from "../composables/usePreviewDoc";
+ import { useSelection } from "../composables/useSelection";
+@@ -66,15 +66,7 @@ export function getStore(print_format_name) {
+ 
+ 	// body fields flattened in layout order — shared by shift-range and marquee select
+ 	function ordered_body_fields() {
+-		const out = [];
+-		for (const section of layout.value?.sections || []) {
+-			for (const column of section.columns || []) {
+-				for (const field of column.fields || []) {
+-					if (!field.remove) out.push(field);
+-				}
+-			}
+-		}
+-		return out;
++		return (layout.value?.sections || []).flatMap((section) => [...fields(section)]);
+ 	}
+ 	function select_field_range(target) {
+ 		const all = ordered_body_fields();
+diff --git a/frappe/public/js/print_format_builder/utils.js b/frappe/public/js/print_format_builder/utils.js
+index 1fe846c590..e5c86762d2 100644
+--- a/frappe/public/js/print_format_builder/utils.js
++++ b/frappe/public/js/print_format_builder/utils.js
+@@ -1,3 +1,5 @@
++import { layout_nodes } from "./layout";
++
+ export function clone_plain(obj) {
+ 	return JSON.parse(JSON.stringify(obj));
+ }
+@@ -64,17 +66,6 @@ const TYPST_STYLE_VALUES = {
+ 	gap: /^\d+(\.\d+)?(px)?$/,
+ };
+ 
+-export function* layout_nodes(layout) {
+-	const zones = [layout?.header, layout?.footer, ...(layout?.sections || [])];
+-	for (const zone of zones) {
+-		if (!zone || typeof zone !== "object") continue;
+-		yield zone;
+-		for (const col of zone.columns || []) {
+-			for (const df of col?.fields || []) if (df && !df.remove) yield df;
+-		}
+-	}
+-}
+-
+ // mirrors safe_color / COLOR_PATTERN: Typst emits rgb("#..."), a non-hex value blocks
+ const TYPST_HEX = /^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+ function non_hex_color(value) {
+diff --git a/frappe/utils/print_format_generator.py b/frappe/utils/print_format_generator.py
+index 095d1756a1..c61071b475 100644
+--- a/frappe/utils/print_format_generator.py
++++ b/frappe/utils/print_format_generator.py
+@@ -6,6 +6,7 @@ from typing import ClassVar
+ 
+ import frappe
+ from frappe import _
++from frappe.printing.layout import iter_fields, iter_layout_columns, iter_zones
+ from frappe.utils.data import cint
+ from frappe.utils.jinja_globals import is_rtl
+ 
+@@ -791,14 +792,6 @@ class PrintFormatGenerator:
+ 			layout[zone] = clean_zone(layout.get(zone))
+ 		return layout
+ 
+-	def layout_columns(self, layout):
+-		for section in layout.get("sections", []):
+-			yield from section.get("columns", [])
+-		for zone in ("header", "footer"):
+-			zone_layout = layout.get(zone)
+-			if isinstance(zone_layout, dict):
+-				yield from zone_layout.get("columns", [])
+-
+ 	@staticmethod
+ 	def has_field_access(doc, meta, fieldname, source_fieldname=None) -> bool:
+ 		fieldname = source_fieldname or fieldname
+@@ -815,7 +808,7 @@ class PrintFormatGenerator:
+ 		The layout is authored against the doctype, not the reader, so a format may
+ 		reference permlevel-restricted fields that this user must not see."""
+ 		meta = self.doc.meta
+-		for column in self.layout_columns(layout):
++		for column in iter_layout_columns(layout):
+ 			fields = [
+ 				df
+ 				for df in column.get("fields", [])
+@@ -865,7 +858,7 @@ class PrintFormatGenerator:
+ 		from frappe.www.printview import column_has_value
+ 
+ 		eval_locals = {"doc": self.doc, "print_settings": self.print_settings}
+-		for column in self.layout_columns(layout):
++		for column in iter_layout_columns(layout):
+ 			for df in column.get("fields", []):
+ 				if df.get("fieldtype") != "Table" or not df.get("table_columns"):
+ 					continue
+@@ -934,18 +927,9 @@ class PrintFormatGenerator:
+ 				section["_hidden"] = not self.eval_condition(
+ 					section["visible_if"], eval_locals, f"section {section.get('label') or ''}"
+ 				)
+-			for column in section["columns"]:
+-				for df in column["fields"]:
+-					self._prepare_field(df, section, eval_locals)
+-
+-		# Also process header/footer zones if they are section objects
+-		for zone_key in ("header", "footer"):
+-			zone = layout.get(zone_key)
+-			if isinstance(zone, dict) and "columns" in zone:
+-				for column in zone.get("columns", []):
+-					for df in column.get("fields", []):
+-						self._prepare_field(df, zone, eval_locals)
+-
++		for _where, zone in iter_zones(layout):
++			for df in iter_fields(zone):
++				self._prepare_field(df, zone, eval_locals)
+ 		return layout
+ 
+ 	def filter_conditional_rows(self, df):
+diff --git a/frappe/utils/test_print_format_generator.py b/frappe/utils/test_print_format_generator.py
+index 0706223c06..4443a17dbf 100644
+--- a/frappe/utils/test_print_format_generator.py
++++ b/frappe/utils/test_print_format_generator.py
+@@ -4,6 +4,7 @@
+ import json
+ 
+ import frappe
++from frappe.printing.layout import iter_layout_columns
+ from frappe.tests import IntegrationTestCase
+ 
+ 
+@@ -335,7 +336,7 @@ class TestPrintFormatGenerator(IntegrationTestCase):
+ 	def _layout_fieldnames(self, generator):
+ 		return [
+ 			df.get("fieldname")
+-			for column in generator.layout_columns(generator.layout)
++			for column in iter_layout_columns(generator.layout)
+ 			for df in column.get("fields", [])
+ 		]
+ 
+diff --git a/frappe/utils/typst_emitter.py b/frappe/utils/typst_emitter.py
+index f2dea95bf5..36ea7c2816 100644
+--- a/frappe/utils/typst_emitter.py
++++ b/frappe/utils/typst_emitter.py
+@@ -17,6 +17,7 @@ import re
+ 
+ import frappe
+ from frappe import _
++from frappe.printing.layout import iter_nodes
+ from frappe.utils.html_utils import unescape_html
+ 
+ #: px (builder/CSS space) → pt (Typst space)
+@@ -148,7 +149,7 @@ def typst_blockers(print_format, layout) -> list[str]:
+ 	colors = _unsafe_colors(print_format)
+ 	styled_fields = []
+ 	seen = set()
+-	for _where, node in _walk(layout):
++	for _where, node in iter_nodes(layout):
+ 		style = node.get("custom_style")
+ 		if isinstance(style, str) and style.strip():
+ 			_effects, unknown = translate_custom_style(style)
+@@ -238,25 +239,11 @@ def has_typst_blocks(layout) -> bool:
+ 	if not isinstance(layout, dict):
+ 		return False
+ 	return any(
+-		df.get("fieldtype") == "Typst" and (df.get("typst") or "").strip() for _where, df in _walk(layout)
++		df.get("fieldtype") == "Typst" and (df.get("typst") or "").strip()
++		for _where, df in iter_nodes(layout)
+ 	)
+ 
+ 
+-def _walk(layout):
+-	zones = [
+-		(_("Header"), layout.get("header")),
+-		(_("Footer"), layout.get("footer")),
+-	] + [(s.get("label") or _("Section"), s) for s in layout.get("sections") or [] if isinstance(s, dict)]
+-	for where, zone in zones:
+-		if not isinstance(zone, dict):
+-			continue
+-		yield where, zone
+-		for column in zone.get("columns") or []:
+-			for df in (column or {}).get("fields") or []:
+-				if isinstance(df, dict):
+-					yield where, df
+-
+-
+ def typst_font_paths() -> list[str]:
+ 	"""Directories Typst loads fonts from — the site's cache plus system fonts."""
+ 	import os

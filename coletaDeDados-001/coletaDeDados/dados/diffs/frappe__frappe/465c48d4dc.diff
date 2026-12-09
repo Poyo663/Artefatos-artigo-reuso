@@ -1,0 +1,182 @@
+diff --git a/frappe/boot.py b/frappe/boot.py
+index d262b9d957..5e8009746f 100644
+--- a/frappe/boot.py
++++ b/frappe/boot.py
+@@ -26,6 +26,9 @@ from frappe.email.inbox import get_email_accounts
+ from frappe.integrations.frappe_providers.cloud_settings import (
+ 	get_boot_context as get_cloud_settings_boot_context,
+ )
++from frappe.integrations.frappe_providers.cloud_settings import (
++	is_v2_site,
++)
+ from frappe.integrations.frappe_providers.frappecloud_billing import current_site_info, is_fc_site
+ from frappe.model.base_document import get_controller
+ from frappe.utils import add_user_info, get_system_timezone
+@@ -134,6 +137,7 @@ def get_bootinfo():
+ 	bootinfo.subscription_conf = add_subscription_conf()
+ 	bootinfo.is_fc_site = is_fc_site()
+ 	bootinfo.cloud_settings = get_cloud_settings_boot_context()
++	bootinfo.is_v2_site = is_v2_site()
+ 	bootinfo.enable_address_autocompletion = frappe.db.get_single_value(
+ 		"Geolocation Settings", "enable_address_autocompletion"
+ 	)
+diff --git a/frappe/email/doctype/email_account/email_account_list.js b/frappe/email/doctype/email_account/email_account_list.js
+index c92f3c3562..5030b050c6 100644
+--- a/frappe/email/doctype/email_account/email_account_list.js
++++ b/frappe/email/doctype/email_account/email_account_list.js
+@@ -1,7 +1,7 @@
+ frappe.listview_settings["Email Account"] = {
+ 	onload(listview) {
+ 		// "+ Add" (and the empty-list button) offers one-click provider sign-in on Frappe Cloud
+-		if (frappe.boot.cloud_settings?.enabled) {
++		if (frappe.boot.is_v2_site) {
+ 			listview.settings.primary_action = add_email_account_dialog;
+ 		}
+ 
+diff --git a/frappe/integrations/frappe_providers/email_oauth.py b/frappe/integrations/frappe_providers/email_oauth.py
+index c1477ea83b..2e732dfc6c 100644
+--- a/frappe/integrations/frappe_providers/email_oauth.py
++++ b/frappe/integrations/frappe_providers/email_oauth.py
+@@ -23,10 +23,10 @@ CALLBACK_PATH = "/api/method/frappe.integrations.frappe_providers.email_oauth.ca
+ # through relay_refresh
+ FRAPPE_CLOUD_RELAY = "frappe-cloud-relay:"
+ DEFAULT_LANDING = "/desk/email-account"
+-# PROVIDERS' keys; frappe checks whitelisted arguments against this type
+-Provider = Literal["microsoft", "google"]
++# ONE_CLICK_PROVIDERS' keys; frappe checks whitelisted arguments against this type
++Provider = Literal["microsoft"]
+ # Mail settings per provider, keyed like Central's PROVIDERS; Central sends the OAuth side (scopes)
+-PROVIDERS: dict[Provider, dict] = {
++ONE_CLICK_PROVIDERS: dict[Provider, dict] = {
+ 	"microsoft": {
+ 		"label": "Microsoft",
+ 		"service": "Outlook.com",  # the only Microsoft option, also for work accounts
+@@ -35,11 +35,6 @@ PROVIDERS: dict[Provider, dict] = {
+ 		"personal_tenant": "9188040d-6c67-4c5b-b112-36a304b66dad",
+ 		"personal_servers": {"email_server": "imap-mail.outlook.com", "smtp_server": "smtp-mail.outlook.com"},
+ 	},
+-	"google": {
+-		"label": "Google",
+-		"service": "GMail",
+-		"servers": {"email_server": "imap.gmail.com", "smtp_server": "smtp.gmail.com"},
+-	},
+ }
+ 
+ 
+@@ -59,7 +54,9 @@ def initiate_mailbox_connect(
+ 		frappe.has_permission("Email Account", "create", throw=True)
+ 	if not is_v2_site():
+ 		frappe.throw(
+-			_("Sign in with {0} is only available on Frappe Cloud").format(PROVIDERS[provider]["label"])
++			_("Sign in with {0} is only available on Frappe Cloud").format(
++				ONE_CLICK_PROVIDERS[provider]["label"]
++			)
+ 		)
+ 
+ 	client = WebApplicationClient(None)
+@@ -90,13 +87,6 @@ def initiate_mailbox_connect(
+ 	return link["authorize_url"]
+ 
+ 
+-@frappe.whitelist(methods=["GET"])
+-def get_one_click_providers() -> list[Provider]:
+-	"""The providers `initiate_mailbox_connect` signs in with on this site; none off Frappe Cloud."""
+-	frappe.has_permission("Email Account", "read", throw=True)
+-	return list(PROVIDERS) if is_v2_site() else []
+-
+-
+ def relay(method: str, **data) -> dict:
+ 	"""Call Central's central.api.email_oauth.<method> through this site's Pilot."""
+ 	client = PilotClient()
+@@ -184,7 +174,7 @@ def connect(
+ 	# straight from the token endpoint over TLS, so no signature check (OIDC Core 3.1.3.7)
+ 	claims = jwt.decode(token["id_token"], options={"verify_signature": False})
+ 	email = claims.get("email") or claims["preferred_username"]
+-	config = PROVIDERS[provider]
++	config = ONE_CLICK_PROVIDERS[provider]
+ 	personal = "personal_tenant" in config and claims.get("tid") == config["personal_tenant"]
+ 	if account_name := note.get("email_account"):
+ 		if not account_email:
+diff --git a/frappe/tests/test_email_oauth.py b/frappe/tests/test_email_oauth.py
+index 193af957fa..1ad81be204 100644
+--- a/frappe/tests/test_email_oauth.py
++++ b/frappe/tests/test_email_oauth.py
+@@ -25,7 +25,7 @@ V2 = {"pilot_endpoint": "http://pilot.test", "pilot_auth_token": "pt"}
+ AUTHORIZE = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+ SCOPES = ["offline_access", "https://outlook.office.com/IMAP.AccessAsUser.All", "email"]
+ LINK = {"authorize_url": f"{AUTHORIZE}?x=1", "client_id": "cid", "scopes": SCOPES}
+-PERSONAL = email_oauth.PROVIDERS["microsoft"]["personal_tenant"]
++PERSONAL = email_oauth.ONE_CLICK_PROVIDERS["microsoft"]["personal_tenant"]
+ USER = "email-oauth-manager@example.com"
+ 
+ 
+@@ -132,7 +132,7 @@ class TestInitiateMailboxConnect(IntegrationTestCase):
+ 		self.pilot.assert_not_called()
+ 
+ 	def test_provider_type_lists_every_provider(self) -> None:
+-		self.assertEqual(set(get_args(email_oauth.Provider)), set(email_oauth.PROVIDERS))
++		self.assertEqual(set(get_args(email_oauth.Provider)), set(email_oauth.ONE_CLICK_PROVIDERS))
+ 
+ 	def test_central_refusal_keeps_no_note(self) -> None:
+ 		self.pilot.side_effect = frappe.ValidationError("Return URL must be the email callback")
+@@ -141,30 +141,15 @@ class TestInitiateMailboxConnect(IntegrationTestCase):
+ 		self.assertIsNone(frappe.cache.get_value(f"pkce_verifier:{state}"))
+ 
+ 
+-class TestOneClickProviders(IntegrationTestCase):
+-	def setUp(self) -> None:
+-		self.enterContext(self.set_user(create_user(USER).name))
++class TestBoot(IntegrationTestCase):
++	def test_desk_boot_says_whether_the_site_is_on_frappe_cloud_v2(self) -> None:
++		from frappe.boot import get_bootinfo
+ 
+-	def test_frappe_cloud_site_offers_every_provider(self) -> None:
+-		with patch.dict(frappe.conf, V2):
+-			self.assertEqual(email_oauth.get_one_click_providers(), list(email_oauth.PROVIDERS))
+-
+-	def test_site_off_frappe_cloud_offers_none(self) -> None:
+-		with patch.dict(frappe.conf, {key: None for key in V2}):
+-			self.assertEqual(email_oauth.get_one_click_providers(), [])
+-
+-	def test_user_without_email_account_permission_is_refused(self) -> None:
+-		user = frappe.get_doc(
+-			{
+-				"doctype": "User",
+-				"email": "email-oauth-nobody@example.com",
+-				"first_name": "Nobody",
+-				"user_type": "Website User",
+-				"send_welcome_email": 0,
+-			}
+-		).insert(ignore_if_duplicate=True)
+-		with self.set_user(user.name), patch.dict(frappe.conf, V2):
+-			self.assertRaises(frappe.PermissionError, email_oauth.get_one_click_providers)
++		with self.set_user("test@example.com"):
++			with patch.dict(frappe.conf, V2):
++				self.assertTrue(get_bootinfo().is_v2_site)
++			with patch.dict(frappe.conf, {key: None for key in V2}):
++				self.assertFalse(get_bootinfo().is_v2_site)
+ 
+ 
+ def id_token(email: str, tid: str = PERSONAL) -> str:
+@@ -276,21 +261,6 @@ class TestCallback(IntegrationTestCase):
+ 		self.assertEqual(second.smtp_server, "smtp.office365.com")
+ 		self.assertEqual(second.service, "Outlook.com")
+ 
+-	def test_google_mailbox_uses_gmail_settings(self) -> None:
+-		# Google's ID token has no tenant, so Microsoft's personal-account servers must not apply
+-		self.pilot.return_value = token("three@email-oauth.example.com", tid=None)
+-		email_oauth.callback(state=self.note(provider="google"), code="c")
+-
+-		self.assertEqual(self.pilot.call_args.args[1]["provider"], "google")
+-		account = frappe.get_doc("Email Account", {"email_id": "three@email-oauth.example.com"})
+-		self.assertEqual(
+-			(account.service, account.email_server, account.smtp_server),
+-			("GMail", "imap.gmail.com", "smtp.gmail.com"),
+-		)
+-		app = frappe.get_doc("Connected App", account.connected_app)
+-		self.assertEqual(app.provider_name, "Google (three@email-oauth.example.com)")
+-		self.assertEqual(app.token_uri, "frappe-cloud-relay:google")
+-
+ 	def test_same_mailbox_again_creates_nothing(self) -> None:
+ 		email_oauth.callback(state=self.note(), code="c1")
+ 		apps = frappe.db.count("Connected App")

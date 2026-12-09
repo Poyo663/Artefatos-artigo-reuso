@@ -1,0 +1,166 @@
+diff --git a/examples/assets_dbt_python/assets_dbt_python/__init__.py b/examples/assets_dbt_python/assets_dbt_python/__init__.py
+index b1d1be7501..ff834fc854 100644
+--- a/examples/assets_dbt_python/assets_dbt_python/__init__.py
++++ b/examples/assets_dbt_python/assets_dbt_python/__init__.py
+@@ -7,24 +7,13 @@
+     define_asset_job,
+     load_assets_from_package_module,
+ )
+-from dagster._utils import file_relative_path
+-from dagster_dbt import DbtCliClientResource, load_assets_from_dbt_project
+ from dagster_duckdb_pandas import DuckDBPandasIOManager
+ 
+-from assets_dbt_python.assets import forecasting, raw_data
+-
+-DBT_PROJECT_DIR = file_relative_path(__file__, "../dbt_project")
+-DBT_PROFILES_DIR = file_relative_path(__file__, "../dbt_project/config")
+-
+-# all assets live in the default dbt_schema
+-dbt_assets = load_assets_from_dbt_project(
++from .assets import forecasting, raw_data
++from .assets.dbt import (
+     DBT_PROJECT_DIR,
+-    DBT_PROFILES_DIR,
+-    # prefix the output assets based on the database they live in plus the name of the schema
+-    key_prefix=["duckdb", "dbt_schema"],
+-    # prefix the source assets based on just the database
+-    # (dagster populates the source schema information automatically)
+-    source_key_prefix=["duckdb"],
++    dbt_project_assets,
++    dbt_resource,
+ )
+ 
+ raw_data_assets = load_assets_from_package_module(
+@@ -49,11 +38,11 @@
+     # this io_manager is responsible for storing/loading our pickled machine learning model
+     "model_io_manager": FilesystemIOManager(),
+     # this resource is used to execute dbt cli commands
+-    "dbt": DbtCliClientResource(project_dir=DBT_PROJECT_DIR, profiles_dir=DBT_PROFILES_DIR),
++    "dbt": dbt_resource,
+ }
+ 
+ defs = Definitions(
+-    assets=[*dbt_assets, *raw_data_assets, *forecasting_assets],
++    assets=[dbt_project_assets, *raw_data_assets, *forecasting_assets],
+     resources=resources,
+     schedules=[
+         ScheduleDefinition(job=everything_job, cron_schedule="@weekly"),
+diff --git a/examples/assets_dbt_python/assets_dbt_python/assets/dbt/__init__.py b/examples/assets_dbt_python/assets_dbt_python/assets/dbt/__init__.py
+new file mode 100644
+index 0000000000..3fc103f429
+--- /dev/null
++++ b/examples/assets_dbt_python/assets_dbt_python/assets/dbt/__init__.py
+@@ -0,0 +1,39 @@
++from typing import Any, Mapping
++
++from dagster import AssetExecutionContext, AssetKey, file_relative_path
++from dagster_dbt import (
++    DagsterDbtTranslator,
++    DbtCliResource,
++    dbt_assets,
++    get_asset_key_for_model,
++)
++
++DBT_PROJECT_DIR = file_relative_path(__file__, "../../../dbt_project")
++
++dbt_resource = DbtCliResource(project_dir=DBT_PROJECT_DIR)
++dbt_parse_invocation = dbt_resource.cli(["parse"]).wait()
++dbt_manifest_path = dbt_parse_invocation.target_path.joinpath("manifest.json")
++
++
++class CustomDagsterDbtTranslator(DagsterDbtTranslator):
++    @classmethod
++    def get_asset_key(cls, dbt_resource_props: Mapping[str, Any]) -> AssetKey:
++        asset_key = super().get_asset_key(dbt_resource_props)
++
++        if dbt_resource_props["resource_type"] == "model":
++            asset_key = asset_key.with_prefix(["duckdb", "dbt_schema"])
++        if dbt_resource_props["resource_type"] == "source":
++            asset_key = asset_key.with_prefix("duckdb")
++
++        return asset_key
++
++
++@dbt_assets(
++    manifest=dbt_manifest_path,
++    dagster_dbt_translator=CustomDagsterDbtTranslator(),
++)
++def dbt_project_assets(context: AssetExecutionContext, dbt: DbtCliResource):
++    yield from dbt.cli(["build"], context=context).stream()
++
++
++daily_order_summary_asset_key = get_asset_key_for_model([dbt_project_assets], "daily_order_summary")
+diff --git a/examples/assets_dbt_python/assets_dbt_python/assets/forecasting/__init__.py b/examples/assets_dbt_python/assets_dbt_python/assets/forecasting/__init__.py
+index 013f75576f..ab5157f8e6 100644
+--- a/examples/assets_dbt_python/assets_dbt_python/assets/forecasting/__init__.py
++++ b/examples/assets_dbt_python/assets_dbt_python/assets/forecasting/__init__.py
+@@ -5,13 +5,15 @@
+ from dagster import AssetIn, asset
+ from scipy import optimize
+ 
++from ..dbt import daily_order_summary_asset_key
++
+ 
+ def model_func(x, a, b):
+     return a * np.exp(b * (x / 10**18 - 1.6095))
+ 
+ 
+ @asset(
+-    ins={"daily_order_summary": AssetIn(key_prefix=["duckdb", "dbt_schema"])},
++    ins={"daily_order_summary": AssetIn(key=daily_order_summary_asset_key)},
+     compute_kind="ml_tool",
+     io_manager_key="model_io_manager",
+ )
+@@ -20,14 +22,17 @@ def order_forecast_model(daily_order_summary: pd.DataFrame) -> Any:
+     df = daily_order_summary
+     return tuple(
+         optimize.curve_fit(
+-            f=model_func, xdata=df.order_date.astype(np.int64), ydata=df.num_orders, p0=[10, 100]
++            f=model_func,
++            xdata=df.order_date.astype(np.int64),
++            ydata=df.num_orders,
++            p0=[10, 100],
+         )[0]
+     )
+ 
+ 
+ @asset(
+     ins={
+-        "daily_order_summary": AssetIn(key_prefix=["duckdb", "dbt_schema"]),
++        "daily_order_summary": AssetIn(key=daily_order_summary_asset_key),
+         "order_forecast_model": AssetIn(),
+     },
+     compute_kind="ml_tool",
+diff --git a/examples/assets_dbt_python/assets_dbt_python_tests/test_assets.py b/examples/assets_dbt_python/assets_dbt_python_tests/test_assets.py
+deleted file mode 100644
+index 8b13789179..0000000000
+--- a/examples/assets_dbt_python/assets_dbt_python_tests/test_assets.py
++++ /dev/null
+@@ -1 +0,0 @@
+-
+diff --git a/examples/assets_dbt_python/dbt_project/config/profiles.yml b/examples/assets_dbt_python/dbt_project/config/profiles.yml
+deleted file mode 100644
+index d1d73c9e39..0000000000
+--- a/examples/assets_dbt_python/dbt_project/config/profiles.yml
++++ /dev/null
+@@ -1,7 +0,0 @@
+-dbt_project:
+-  target: local
+-  outputs:
+-    local:
+-      type: duckdb
+-      path: example.duckdb
+-      schema: dbt_schema
+diff --git a/examples/assets_dbt_python/dbt_project/profiles.yml b/examples/assets_dbt_python/dbt_project/profiles.yml
+new file mode 100644
+index 0000000000..d1d73c9e39
+--- /dev/null
++++ b/examples/assets_dbt_python/dbt_project/profiles.yml
+@@ -0,0 +1,7 @@
++dbt_project:
++  target: local
++  outputs:
++    local:
++      type: duckdb
++      path: example.duckdb
++      schema: dbt_schema

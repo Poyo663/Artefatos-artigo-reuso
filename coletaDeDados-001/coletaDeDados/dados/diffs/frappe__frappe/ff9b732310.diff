@@ -1,0 +1,264 @@
+diff --git a/studio/src/App.vue b/studio/src/App.vue
+index 2e7a0de78b..0df254da94 100644
+--- a/studio/src/App.vue
++++ b/studio/src/App.vue
+@@ -12,7 +12,7 @@
+ 
+ <script setup lang="ts">
+ import { FrappeUIProvider } from "frappe-ui"
+-import { useDiskSync } from "@/utils/useDiskSync"
++import { useLiveEditor } from "@/utils/useLiveEditor"
+ 
+-useDiskSync()
++useLiveEditor()
+ </script>
+diff --git a/studio/src/globals.ts b/studio/src/globals.ts
+index 337bcdc6fa..d2522b3a37 100644
+--- a/studio/src/globals.ts
++++ b/studio/src/globals.ts
+@@ -263,3 +263,17 @@ export function unregisterCustomVueComponents(components: CustomVueComponentMeta
+ 	}
+ 	customVueComponentsRegistry.value = registry
+ }
++
++// Re-sync the registry to the app's current custom components. register() only merges, so on its
++// own a removed component would linger; this also evicts any that no longer exist. Pass an empty
++// frappeApp to clear them all (e.g. a non-standard app). Shared by the editor and the preview.
++export async function reloadCustomVueComponents(frappeApp: string): Promise<CustomVueComponentMeta[]> {
++	const before = Object.keys(customVueComponentsRegistry.value)
++	const components = await registerCustomVueComponents(frappeApp)
++
++	const current = new Set(components.map((comp) => comp.component_name))
++	const removed = before.filter((name) => !current.has(name)).map((name) => ({ component_name: name }))
++	if (removed.length) unregisterCustomVueComponents(removed as CustomVueComponentMeta[])
++
++	return components
++}
+diff --git a/studio/src/stores/studioStore.ts b/studio/src/stores/studioStore.ts
+index 2334d5cd4d..6d19e62e5a 100644
+--- a/studio/src/stores/studioStore.ts
++++ b/studio/src/stores/studioStore.ts
+@@ -18,11 +18,10 @@ import { studioVariables } from "@/data/studioVariables"
+ import Block from "@/utils/block"
+ import useCanvasStore from "@/stores/canvasStore"
+ import useCodeStore from "@/stores/codeStore"
+-import { registerCustomVueComponents, unregisterCustomVueComponents } from "@/globals"
++import { reloadCustomVueComponents } from "@/globals"
+ import {
+ 	registerStudioPageScripts,
+ 	unregisterStudioPageScripts,
+-	setPageScriptHotUpdateHandler,
+ } from "@/data/studioPageScripts"
+ import { setCustomComponentFilePaths } from "@/utils/components"
+ import type { CustomVueComponentMeta } from "@/types/vue"
+@@ -415,18 +414,12 @@ const useStudioStore = defineStore("store", () => {
+ 	// custom components
+ 	async function setCustomComponents() {
+ 		await loadCustomVueComponents()
+-		setCustomComponentListener()
+ 		setCustomComponentFilePaths(customVueComponents.value)
+ 	}
+ 
+ 	async function loadCustomVueComponents() {
+-		if (customVueComponents.value.length) {
+-			unregisterCustomVueComponents(customVueComponents.value)
+-			customVueComponents.value = []
+-		}
+-		if (activeApp.value?.is_standard) {
+-			customVueComponents.value = await registerCustomVueComponents(activeApp.value.frappe_app!)
+-		}
++		const frappeApp = activeApp.value?.is_standard ? activeApp.value.frappe_app! : ""
++		customVueComponents.value = await reloadCustomVueComponents(frappeApp)
+ 	}
+ 
+ 	// Register per-page code scripts (<page>.ts) for exported apps so the editor can load them.
+@@ -437,15 +430,6 @@ const useStudioStore = defineStore("store", () => {
+ 		}
+ 	}
+ 
+-	function setCustomComponentListener() {
+-		if (activeApp.value?.is_standard && import.meta.hot) {
+-			// Auto-refresh custom components when .vue files are added/removed/renamed in studio folders
+-			import.meta.hot.on("studio:custom-components-changed", () => {
+-				loadCustomVueComponents()
+-			})
+-		}
+-	}
+-
+ 	// build
+ 	function generateAppBuild() {
+ 		if (!activeApp.value) return
+@@ -531,10 +515,6 @@ const useStudioStore = defineStore("store", () => {
+ 	// active page so new refs/functions and changed dependency code show up on the canvas, in the
+ 	// value selectors and in completions — no reload. Non-active pages refresh lazily on navigation
+ 	// (studioPageScripts caches the latest setup).
+-	setPageScriptHotUpdateHandler((pageName, setup) => {
+-		if (activePage.value?.name === pageName) codeStore.applyPageScriptHMR(setup)
+-	})
+-
+ 	async function setPageData(page: StudioPage) {
+ 		await codeStore.setPageVariables(page)
+ 		await codeStore.setPageResources(page, true)
+@@ -604,6 +584,7 @@ const useStudioStore = defineStore("store", () => {
+ 		getAppPageRoute,
+ 		// custom components
+ 		setCustomComponents,
++		loadCustomVueComponents,
+ 		customVueComponents,
+ 		// cross-panel navigation
+ 		selectedVueFile,
+diff --git a/studio/src/utils/useDiskSync.ts b/studio/src/utils/useDiskSync.ts
+deleted file mode 100644
+index ece8e6f076..0000000000
+--- a/studio/src/utils/useDiskSync.ts
++++ /dev/null
+@@ -1,38 +0,0 @@
+-import { inject, onMounted, onBeforeUnmount } from "vue"
+-
+-import { fetchApp } from "@/utils/helpers"
+-import useStudioStore from "@/stores/studioStore"
+-import useComponentStore from "@/stores/componentStore"
+-
+-// Refresh the open editor when its app changes on disk (studio_doc_update from studio/realtime.py).
+-// Call once at the editor root (App.vue). Only external (disk) edits refresh the editor — its own
+-// saves are already live on the canvas, and rebuilding from them would drop selection/undo.
+-export function useDiskSync() {
+-	const socket = inject<any>("socket")
+-	const store = useStudioStore()
+-
+-	async function sync({ doctype, name, studio_app, source }: { doctype: string; name: string; studio_app: string; source: string }) {
+-		if (source !== "disk") return
+-
+-		// components are global (no app scope), so react regardless of which app is open. Re-fetching
+-		// the definition re-renders its instances reactively — no page rebuild needed.
+-		if (doctype === "Studio Component") {
+-			await useComponentStore().reloadComponent(name)
+-			return
+-		}
+-
+-		if (studio_app !== store.activeApp?.name) return
+-
+-		if (doctype === "Studio App") {
+-			const app = await fetchApp(studio_app)
+-			if (app) store.activeApp = app
+-		} else if (doctype === "Studio Page") {
+-			await store.setAppPages(studio_app)
+-			// rebuild the open page's canvas from the synced blocks if it's the one that changed
+-			if (name === store.selectedPage) await store.setPage(name)
+-		}
+-	}
+-
+-	onMounted(() => socket?.on("studio_doc_update", sync))
+-	onBeforeUnmount(() => socket?.off("studio_doc_update", sync))
+-}
+\ No newline at end of file
+diff --git a/studio/src/utils/useLiveEditor.ts b/studio/src/utils/useLiveEditor.ts
+new file mode 100644
+index 0000000000..2ee2adcccb
+--- /dev/null
++++ b/studio/src/utils/useLiveEditor.ts
+@@ -0,0 +1,64 @@
++import { inject, onMounted, onBeforeUnmount } from "vue"
++
++import { fetchApp } from "@/utils/helpers"
++import { setPageScriptHotUpdateHandler } from "@/data/studioPageScripts"
++import useStudioStore from "@/stores/studioStore"
++import useCodeStore from "@/stores/codeStore"
++import useComponentStore from "@/stores/componentStore"
++
++// Keep the open editor in sync with changes made outside it. Three sources, two transports:
++//   - page/app/component JSON synced from disk -> backend socket (studio_doc_update)
++//   - custom .vue components hot-reloaded by Vite (dev only)
++//   - page .ts scripts hot-swapped in place by Vite (dev only)
++// Call once at the editor root (App.vue). Sibling of useLivePreview, which does this for the render.
++export function useLiveEditor() {
++	const store = useStudioStore()
++	const socket = inject<any>("socket")
++
++	// 1. JSON changed on disk and was synced to the DB. Only external (disk) edits refresh the
++	// editor — its own saves are already live on the canvas, and rebuilding would drop selection.
++	async function onDiskSync({ doctype, name, studio_app, source }: DiskSyncInfo) {
++		if (source !== "disk") return
++
++		// components are global (no app scope), so react regardless of which app is open. Re-fetching
++		// the definition re-renders its instances reactively — no page rebuild needed.
++		if (doctype === "Studio Component") {
++			await useComponentStore().reloadComponent(name)
++			return
++		}
++
++		if (studio_app !== store.activeApp?.name) return
++
++		if (doctype === "Studio App") {
++			const app = await fetchApp(studio_app)
++			if (app) store.activeApp = app
++		} else if (doctype === "Studio Page") {
++			await store.setAppPages(studio_app)
++			// rebuild the open page's canvas from the synced blocks if it's the one that changed
++			if (name === store.selectedPage) await store.setPage(name)
++		}
++	}
++
++	// 2. A custom .vue component was added/removed/renamed in a studio folder (Vite emits this in
++	// dev; content edits hot-reload on their own). Reload the app's component set.
++	const onCustomComponentsChanged = () => store.loadCustomVueComponents()
++
++	onMounted(() => {
++		socket?.on("studio_doc_update", onDiskSync)
++		import.meta.hot?.on("studio:custom-components-changed", onCustomComponentsChanged)
++	})
++	onBeforeUnmount(() => {
++		socket?.off("studio_doc_update", onDiskSync)
++		import.meta.hot?.off("studio:custom-components-changed", onCustomComponentsChanged)
++	})
++
++	// 3. A page .ts script hot-updated. Not a subscription — the exported script self-accepts and
++	// routes the new setup() here via a window global (see studioPageScripts.applyPageScriptHotUpdate);
++	// we just re-run it on the canvas if it's the open page.
++	setPageScriptHotUpdateHandler((pageName, setup) => {
++		if (store.activePage?.name === pageName) useCodeStore().applyPageScriptHMR(setup)
++	})
++}
++
++// payload of the studio_doc_update realtime event (studio/realtime.py)
++type DiskSyncInfo = { doctype: string; name: string; studio_app: string; source: string }
+diff --git a/studio/src/utils/useLivePreview.ts b/studio/src/utils/useLivePreview.ts
+index 6e7437a67e..8944b400b8 100644
+--- a/studio/src/utils/useLivePreview.ts
++++ b/studio/src/utils/useLivePreview.ts
+@@ -1,7 +1,10 @@
+ import { inject, onMounted, onBeforeUnmount, type Ref } from "vue"
+ import { useDebounceFn } from "@vueuse/core"
+ 
++import { reloadCustomVueComponents } from "@/globals"
++import { setPageScriptHotUpdateHandler } from "@/data/studioPageScripts"
+ import useComponentStore from "@/stores/componentStore"
++import useCodeStore from "@/stores/codeStore"
+ import type { StudioPage } from "@/types/Studio/StudioPage"
+ 
+ // Re-render the preview when the open page changes in the DB — an editor save, an AI edit, or a disk
+@@ -19,6 +22,22 @@ export function useLivePreview(page: Ref<StudioPage | null>, reload: () => void)
+ 		}
+ 	}
+ 
+-	onMounted(() => socket?.on("studio_doc_update", onDocUpdate))
+-	onBeforeUnmount(() => socket?.off("studio_doc_update", onDocUpdate))
++	// a custom .vue component was added/removed/renamed in a studio folder (Vite emits this in dev;
++	// content edits hot-reload on their own). Re-register so the preview picks it up.
++	const onCustomComponentsChanged = () => reloadCustomVueComponents((window as any).frappe_app)
++
++	onMounted(() => {
++		socket?.on("studio_doc_update", onDocUpdate)
++		import.meta.hot?.on("studio:custom-components-changed", onCustomComponentsChanged)
++	})
++	onBeforeUnmount(() => {
++		socket?.off("studio_doc_update", onDocUpdate)
++		import.meta.hot?.off("studio:custom-components-changed", onCustomComponentsChanged)
++	})
++
++	// a page .ts script hot-updated (routed here via a window global, see studioPageScripts). Re-run
++	// its setup so the shown page picks up the change in place, without re-navigating.
++	setPageScriptHotUpdateHandler((pageName, setup) => {
++		if (page.value?.name === pageName) useCodeStore().applyPageScriptHMR(setup)
++	})
+ }

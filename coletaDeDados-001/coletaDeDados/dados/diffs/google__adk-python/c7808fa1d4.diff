@@ -1,0 +1,288 @@
+diff --git a/contributing/samples/mcp/mcp_progress_callback_agent/agent.py b/contributing/samples/mcp/mcp_progress_callback_agent/agent.py
+index 5b8021b4..fffde5ea 100644
+--- a/contributing/samples/mcp/mcp_progress_callback_agent/agent.py
++++ b/contributing/samples/mcp/mcp_progress_callback_agent/agent.py
+@@ -51,8 +51,8 @@ from google.adk.agents.callback_context import CallbackContext
+ from google.adk.agents.llm_agent import LlmAgent
+ from google.adk.tools.mcp_tool import McpToolset
+ from google.adk.tools.mcp_tool import StdioConnectionParams
++from google.adk.tools.mcp_tool.mcp_tool import ProgressFnT
+ from mcp import StdioServerParameters
+-from mcp.shared.session import ProgressFnT
+ 
+ _current_dir = os.path.dirname(os.path.abspath(__file__))
+ _mock_server_path = os.path.join(_current_dir, "mock_progress_server.py")
+diff --git a/src/google/adk/tools/mcp_tool/mcp_tool.py b/src/google/adk/tools/mcp_tool/mcp_tool.py
+index 234cb980..e92f144c 100644
+--- a/src/google/adk/tools/mcp_tool/mcp_tool.py
++++ b/src/google/adk/tools/mcp_tool/mcp_tool.py
+@@ -14,7 +14,6 @@
+ 
+ from __future__ import annotations
+ 
+-import asyncio
+ import base64
+ from collections.abc import Awaitable
+ import inspect
+@@ -30,7 +29,6 @@ from fastapi.openapi.models import APIKeyIn
+ from google.genai.types import FunctionDeclaration
+ from mcp import ClientSession
+ from mcp.shared.exceptions import McpError
+-from mcp.shared.session import ProgressFnT
+ from mcp.types import Tool as McpBaseTool
+ from opentelemetry import propagate
+ from typing_extensions import override
+@@ -104,6 +102,40 @@ def _read_field(model: Any, *names: str) -> Any:
+   )
+ 
+ 
++def _is_async_callable(target: Any) -> bool:
++  """Whether calling ``target`` returns a coroutine.
++
++  Functions are callable objects, but not all callable objects are functions:
++  ``iscoroutinefunction`` is False for an instance whose ``__call__`` is async,
++  so check that too.
++  """
++  return inspect.iscoroutinefunction(target) or (
++      hasattr(target, "__call__")
++      and inspect.iscoroutinefunction(target.__call__)
++  )
++
++
++class ProgressFnT(Protocol):
++  """The call signature a progress callback must have.
++
++  This copies the SDK's `ProgressFnT` rather than importing it. The SDK keeps
++  that protocol in `mcp.shared.session`, a module that exists to hold the
++  session base class; a release that reorganizes it takes this import with it,
++  and every MCP tool fails to import. Structural typing means a callback
++  written against either declaration satisfies both.
++
++  The three parameters are positional because the SDK calls them positionally.
++  """
++
++  async def __call__(
++      self,
++      progress: float,
++      total: float | None,
++      message: str | None,
++  ) -> None:
++    ...
++
++
+ @runtime_checkable
+ class ProgressCallbackFactory(Protocol):
+   """Factory protocol for creating per-tool progress callbacks.
+@@ -321,14 +353,7 @@ class McpTool(BaseAuthenticatedTool):
+   ) -> Any:
+     """Invokes a callable, handling both sync and async cases."""
+ 
+-    # Functions are callable objects, but not all callable objects are functions
+-    # checking coroutine function is not enough. We also need to check whether
+-    # Callable's __call__ function is a coroutine function
+-    is_async = inspect.iscoroutinefunction(target) or (
+-        hasattr(target, "__call__")
+-        and inspect.iscoroutinefunction(target.__call__)
+-    )
+-    if is_async:
++    if _is_async_callable(target):
+       return await target(**args_to_call)
+     else:
+       return target(**args_to_call)
+@@ -585,19 +610,21 @@ class McpTool(BaseAuthenticatedTool):
+     ):
+       return None
+ 
+-    # Determine if callback is a factory by checking if it's a coroutine
+-    # function. ProgressFnT is an async function, while ProgressCallbackFactory
+-    # is a sync function that returns an async function.
+-    if asyncio.iscoroutinefunction(self._progress_callback):
+-      return self._progress_callback
+-
+-    # If it's a regular callable (not async), treat it as a factory
+-    if callable(self._progress_callback) and not inspect.iscoroutinefunction(
+-        self._progress_callback
+-    ):
+-      return self._progress_callback(self.name, callback_context=tool_context)
+-
+-    return self._progress_callback
++    # A ProgressFnT is an async callable; a ProgressCallbackFactory is a plain
++    # one that returns an async callable.
++    #
++    # The casts carry that decision to the type checker, which cannot narrow a
++    # union on a call like this. They became necessary once ADK declared
++    # `ProgressFnT` itself: while it came from the SDK the annotation resolved
++    # to `Any` here and every branch type-checked vacuously.
++    if _is_async_callable(self._progress_callback):
++      return cast(ProgressFnT, self._progress_callback)
++
++    if callable(self._progress_callback):
++      factory = cast(ProgressCallbackFactory, self._progress_callback)
++      return factory(self.name, callback_context=tool_context)
++
++    return cast(ProgressFnT, self._progress_callback)
+ 
+   async def _get_headers(
+       self, tool_context: ToolContext, credential: AuthCredential
+diff --git a/src/google/adk/tools/mcp_tool/mcp_toolset.py b/src/google/adk/tools/mcp_tool/mcp_toolset.py
+index f4da389b..977cd4ac 100644
+--- a/src/google/adk/tools/mcp_tool/mcp_toolset.py
++++ b/src/google/adk/tools/mcp_tool/mcp_toolset.py
+@@ -36,7 +36,6 @@ from mcp import SamplingCapability
+ from mcp import StdioServerParameters
+ from mcp.client.session import ElicitationFnT
+ from mcp.client.session import SamplingFnT
+-from mcp.shared.session import ProgressFnT
+ from mcp.types import ListResourcesResult
+ from mcp.types import ListToolsResult
+ from mcp.types import Tool as McpBaseTool
+@@ -64,6 +63,7 @@ from .mcp_session_manager import StreamableHTTPConnectionParams
+ from .mcp_tool import _RESERVED_TOOL_NAMES
+ from .mcp_tool import MCPTool
+ from .mcp_tool import ProgressCallbackFactory
++from .mcp_tool import ProgressFnT
+ 
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+diff --git a/tests/unittests/telemetry/functional/_scenarios.py b/tests/unittests/telemetry/functional/_scenarios.py
+index 2a5d22b6..08ec228e 100644
+--- a/tests/unittests/telemetry/functional/_scenarios.py
++++ b/tests/unittests/telemetry/functional/_scenarios.py
+@@ -51,6 +51,7 @@ from google.adk.tools.agent_tool import AgentTool
+ from google.adk.tools.function_tool import FunctionTool
+ from google.adk.tools.mcp_tool.mcp_session_manager import _DebugHttpxClientFactory
+ from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
++from google.adk.tools.mcp_tool.mcp_tool import ProgressFnT
+ from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
+ from google.adk.tools.skill_toolset import SkillToolset
+ from google.adk.workflow._base_node import START
+@@ -65,7 +66,6 @@ from google.genai.types import Part
+ import httpx
+ from mcp import ClientSession as McpClientSession
+ from mcp import StdioServerParameters
+-from mcp.shared.session import ProgressFnT
+ from mcp.types import CallToolResult
+ from mcp.types import ListToolsResult
+ from mcp.types import PaginatedRequestParams
+diff --git a/tests/unittests/tools/mcp_tool/test_mcp_tool.py b/tests/unittests/tools/mcp_tool/test_mcp_tool.py
+index 48fa2931..4e8564dc 100644
+--- a/tests/unittests/tools/mcp_tool/test_mcp_tool.py
++++ b/tests/unittests/tools/mcp_tool/test_mcp_tool.py
+@@ -13,6 +13,7 @@
+ # limitations under the License.
+ 
+ import asyncio
++import inspect
+ import time
+ from types import SimpleNamespace
+ from unittest.mock import AsyncMock
+@@ -34,6 +35,8 @@ from google.adk.tools.mcp_tool.mcp_session_manager import _SESSION_IDLE_TTL_SECO
+ from google.adk.tools.mcp_tool.mcp_session_manager import MCPSessionManager
+ from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
+ from google.adk.tools.mcp_tool.mcp_tool import MCPTool
++from google.adk.tools.mcp_tool.mcp_tool import ProgressCallbackFactory
++from google.adk.tools.mcp_tool.mcp_tool import ProgressFnT
+ from google.adk.tools.tool_context import ToolContext
+ from google.genai.types import FunctionDeclaration
+ from mcp.types import CallToolResult
+@@ -1377,6 +1380,46 @@ class TestMCPTool:
+     # callback_context is the tool_context itself (ToolContext extends CallbackContext)
+     assert factory_calls[0][1] is tool_context
+ 
++  @pytest.mark.asyncio
++  async def test_run_async_impl_with_progress_callback_object(self):
++    """An instance whose __call__ is async is a callback, not a factory.
++
++    `iscoroutinefunction` is False for such an instance, so it used to reach
++    the factory branch and get called with the wrong arguments.
++    """
++
++    class ProgressCallback:
++
++      async def __call__(
++          self, progress: float, total: float | None, message: str | None
++      ) -> None:
++        pass
++
++    my_progress_callback = ProgressCallback()
++
++    tool = MCPTool(
++        mcp_tool=self.mock_mcp_tool,
++        mcp_session_manager=self.mock_session_manager,
++        progress_callback=my_progress_callback,
++    )
++
++    mcp_response = CallToolResult(
++        content=[TextContent(type="text", text="success")]
++    )
++    self.mock_session.call_tool = AsyncMock(return_value=mcp_response)
++
++    args = {"param1": "test_value"}
++    await tool._run_async_impl(
++        args=args, tool_context=Mock(spec=ToolContext), credential=None
++    )
++
++    self.mock_session.call_tool.assert_called_once_with(
++        "test_tool",
++        arguments=args,
++        progress_callback=my_progress_callback,
++        meta=None,
++    )
++
+   @pytest.mark.asyncio
+   async def test_run_async_require_confirmation_callable_with_context_type(
+       self,
+@@ -2061,3 +2104,53 @@ class TestVendorExtensionFields:
+ 
+     assert "_meta" not in result
+     assert result["meta"] == {"acme.com/trace": "trace-1"}
++
++
++class TestProgressFnT:
++  """Tests for the progress-callback protocol ADK declares."""
++
++  def test_no_sdk_class_in_the_protocol_ancestry(self):
++    """The protocol must not be built on the SDK's.
++
++    `mcp.shared.session` exists to hold the session base class. A release that
++    reorganizes it takes a subclass down with it, and with it every MCP tool.
++    """
++    sdk_ancestors = [
++        klass
++        for klass in ProgressFnT.__mro__
++        if klass.__module__ == "mcp" or klass.__module__.startswith("mcp.")
++    ]
++    assert not sdk_ancestors
++
++  def test_same_call_signature_as_the_sdk_protocol(self):
++    """ADK's protocol must keep describing what the SDK actually calls.
++
++    The callback is handed to `ClientSession.call_tool`, which invokes it
++    positionally. A rename or a changed default here would mislead everyone
++    who writes a callback against the annotation.
++    """
++    sdk_protocol = pytest.importorskip("mcp.shared.session").ProgressFnT
++
++    ours = inspect.signature(ProgressFnT.__call__)
++    theirs = inspect.signature(sdk_protocol.__call__)
++    assert [p.name for p in ours.parameters.values()] == [
++        p.name for p in theirs.parameters.values()
++    ]
++    assert [p.kind for p in ours.parameters.values()] == [
++        p.kind for p in theirs.parameters.values()
++    ]
++    assert [p.default for p in ours.parameters.values()] == [
++        p.default for p in theirs.parameters.values()
++    ]
++
++  def test_factory_protocol_stays_runtime_checkable(self):
++    """`isinstance` against the factory must not raise.
++
++    The decorator sits on the line above the class, so inserting anything
++    between the two silently moves it to the new class.
++    """
++
++    def factory(tool_name, *, callback_context=None, **kwargs):
++      return None
++
++    assert isinstance(factory, ProgressCallbackFactory)

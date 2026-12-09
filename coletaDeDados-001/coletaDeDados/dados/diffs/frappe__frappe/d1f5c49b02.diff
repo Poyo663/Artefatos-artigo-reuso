@@ -1,0 +1,198 @@
+diff --git a/frappe/database/query.py b/frappe/database/query.py
+index f7cc143cf7..22b3074cad 100644
+--- a/frappe/database/query.py
++++ b/frappe/database/query.py
+@@ -93,7 +93,7 @@ def func_between(key: Field, value: Union[List, Tuple]) -> frappe.qb:
+ 
+ def func_is(key, value):
+ 	"Wrapper for IS"
+-	return Field(key).isnotnull() if value.lower() == "set" else Field(key).isnull()
++	return key.isnotnull() if value.lower() == "set" else key.isnull()
+ 
+ 
+ def func_timespan(key: Field, value: str) -> frappe.qb:
+@@ -238,7 +238,7 @@ class Query:
+ 		Returns:
+ 		        conditions (frappe.qb): frappe.qb object
+ 		"""
+-		if kwargs.get("orderby"):
++		if kwargs.get("orderby") and kwargs.get("orderby") != "KEEP_DEFAULT_ORDERING":
+ 			orderby = kwargs.get("orderby")
+ 			if isinstance(orderby, str) and len(orderby.split()) > 1:
+ 				for ordby in orderby.split(","):
+@@ -250,6 +250,7 @@ class Query:
+ 
+ 		if kwargs.get("limit"):
+ 			conditions = conditions.limit(kwargs.get("limit"))
++			conditions = conditions.offset(kwargs.get("offset", 0))
+ 
+ 		if kwargs.get("distinct"):
+ 			conditions = conditions.distinct()
+@@ -257,6 +258,9 @@ class Query:
+ 		if kwargs.get("for_update"):
+ 			conditions = conditions.for_update()
+ 
++		if kwargs.get("groupby"):
++			conditions = conditions.groupby(kwargs.get("groupby"))
++
+ 		return conditions
+ 
+ 	def misc_query(self, table: str, filters: Union[List, Tuple] = None, **kwargs):
+@@ -308,6 +312,10 @@ class Query:
+ 			conditions = self.add_conditions(conditions, **kwargs)
+ 			return conditions
+ 
++		for key, value in filters.items():
++			if isinstance(value, bool):
++				filters.update({key: str(int(value))})
++
+ 		for key in filters:
+ 			value = filters.get(key)
+ 			_operator = self.OPERATOR_MAP["="]
+@@ -354,6 +362,36 @@ class Query:
+ 
+ 		return criterion
+ 
++	def set_fields(self, fields, **kwargs):
++		fields = kwargs.get("pluck") if kwargs.get("pluck") else fields or "name"
++		if isinstance(fields, str) and "," in fields:
++			fields = fields.split(",")
++			fields = [field.replace(" ", "") if "as" not in field else field for field in fields]
++
++		if isinstance(fields, str):
++			if fields == "*":
++				return fields
++			if " as " in fields:
++				fields, reference = fields.split(" as ")
++				fields = Field(fields).as_(reference)
++		else:
++			if issubclass(type(fields), Criterion):
++				return fields
++			updated_fields = list()
++			for field in fields:
++				if not isinstance(field, Criterion) and field:
++					if " as " in field:
++						field, reference = field.split(" as ")
++						updated_fields.append(Field(field).as_(reference))
++					else:
++						updated_fields.append(Field(field))
++			fields = updated_fields
++
++		if not isinstance(fields, (list, tuple, str, Criterion)):
++			fields = list(fields)
++
++		return fields
++
+ 	def get_sql(
+ 		self,
+ 		table: str,
+@@ -364,12 +402,17 @@ class Query:
+ 		# Clean up state before each query
+ 		self.tables = {}
+ 		criterion = self.build_conditions(table, filters, **kwargs)
++		fields = self.set_fields(fields, **kwargs)
++
++		join = kwargs.get("join").replace(" ", "_") if kwargs.get("join") else "left_join"
+ 
+ 		if len(self.tables) > 1:
+ 			primary_table = self.tables[table]
+ 			del self.tables[table]
+ 			for table_object in self.tables.values():
+-				criterion = criterion.left_join(table_object).on(table_object.parent == primary_table.name)
++				criterion = getattr(criterion, join)(table_object).on(
++					table_object.parent == primary_table.name
++				)
+ 
+ 		if isinstance(fields, (list, tuple)):
+ 			query = criterion.select(*kwargs.get("field_objects", fields))
+diff --git a/frappe/integrations/doctype/webhook/__init__.py b/frappe/integrations/doctype/webhook/__init__.py
+index 915d2819ee..077b39101e 100644
+--- a/frappe/integrations/doctype/webhook/__init__.py
++++ b/frappe/integrations/doctype/webhook/__init__.py
+@@ -25,7 +25,7 @@ def run_webhooks(doc, method):
+ 			# query webhooks
+ 			webhooks_list = frappe.get_all(
+ 				"Webhook",
+-				fields=["name", "`condition`", "webhook_docevent", "webhook_doctype"],
++				fields=["name", "condition", "webhook_docevent", "webhook_doctype"],
+ 				filters={"enabled": True},
+ 			)
+ 
+diff --git a/frappe/model/db_query.py b/frappe/model/db_query.py
+index 6ac3402235..49b324b794 100644
+--- a/frappe/model/db_query.py
++++ b/frappe/model/db_query.py
+@@ -163,7 +163,7 @@ class DatabaseQuery(object):
+ 		if not self.columns:
+ 			return []
+ 
+-		result = self.build_and_run(ignore_permissions=ignore_permissions)
++		result = self.build_and_run(ignore_permissions=ignore_permissions, pluck=pluck)
+ 
+ 		if with_comment_count and not as_list and self.doctype:
+ 			self.add_comment_count(result)
+@@ -177,7 +177,7 @@ class DatabaseQuery(object):
+ 
+ 		return result
+ 
+-	def build_and_run(self, ignore_permissions):
++	def build_and_run(self, ignore_permissions, pluck):
+ 		args = self.prepare_args()
+ 		args.limit = self.add_limit()
+ 
+@@ -203,7 +203,18 @@ class DatabaseQuery(object):
+ 			% args
+ 		)
+ 		if ignore_permissions:
+-			sql = self.query.get_sql(self.doctype, fields=self.temp_fields, filters=self.temp_filters)
++			sql = self.query.get_sql(
++				self.doctype,
++				fields=self.temp_fields,
++				filters=self.temp_filters,
++				pluck=pluck,
++				join=self.join,
++				orderby=self.order_by,
++				groupby=self.group_by,
++				distinct=self.distinct,
++				limit=self.limit_page_length,
++				offset=self.limit_start,
++			)
+ 			return sql.run(
+ 				as_dict=not self.as_list,
+ 				debug=self.debug,
+diff --git a/frappe/share.py b/frappe/share.py
+index 3edcb1be38..2933017048 100644
+--- a/frappe/share.py
++++ b/frappe/share.py
+@@ -104,12 +104,12 @@ def get_users(doctype, name):
+ 	return frappe.db.get_all(
+ 		"DocShare",
+ 		fields=[
+-			"`name`",
+-			"`user`",
+-			"`read`",
+-			"`write`",
+-			"`submit`",
+-			"`share`",
++			"name",
++			"user",
++			"read",
++			"write",
++			"submit",
++			"share",
+ 			"everyone",
+ 			"owner",
+ 			"creation",
+diff --git a/frappe/workflow/doctype/workflow_action/workflow_action.py b/frappe/workflow/doctype/workflow_action/workflow_action.py
+index 038a3021d2..545ad6ec77 100644
+--- a/frappe/workflow/doctype/workflow_action/workflow_action.py
++++ b/frappe/workflow/doctype/workflow_action/workflow_action.py
+@@ -290,7 +290,7 @@ def update_completed_workflow_actions_using_user(doc, user=None):
+ def get_next_possible_transitions(workflow_name, state, doc=None):
+ 	transitions = frappe.get_all(
+ 		"Workflow Transition",
+-		fields=["allowed", "action", "state", "allow_self_approval", "next_state", "`condition`"],
++		fields=["allowed", "action", "state", "allow_self_approval", "next_state", "condition"],
+ 		filters=[["parent", "=", workflow_name], ["state", "=", state]],
+ 	)
+ 

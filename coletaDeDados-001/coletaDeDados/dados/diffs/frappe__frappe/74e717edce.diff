@@ -1,0 +1,1191 @@
+diff --git a/ui/components.d.ts b/ui/components.d.ts
+index 19b0da9c99..7c25cbef76 100644
+--- a/ui/components.d.ts
++++ b/ui/components.d.ts
+@@ -18,10 +18,7 @@ declare module 'vue' {
+     ButtonField: typeof import('./src/components/FormLayout/fields/ButtonField.vue')['default']
+     CameraSource: typeof import('./src/components/FileUpload/sources/CameraSource.vue')['default']
+     CheckField: typeof import('./src/components/FormLayout/fields/CheckField.vue')['default']
+-    CodeEditor: typeof import('./src/components/CodeEditor/CodeEditor.vue')['default']
+-    'CodeEditor.story': typeof import('./src/components/CodeEditor/stories/CodeEditor.story.vue')['default']
+     CodeEditorField: typeof import('./src/components/FormLayout/fields/CodeEditorField.vue')['default']
+-    CodePreview: typeof import('./src/components/CodeEditor/CodePreview.vue')['default']
+     DateField: typeof import('./src/components/FormLayout/fields/DateField.vue')['default']
+     DatetimeField: typeof import('./src/components/FormLayout/fields/DatetimeField.vue')['default']
+     DemoCurrencyField: typeof import('./src/components/FormLayout/stories/DemoCurrencyField.vue')['default']
+@@ -76,10 +73,7 @@ declare global {
+   const ButtonField: typeof import('./src/components/FormLayout/fields/ButtonField.vue')['default']
+   const CameraSource: typeof import('./src/components/FileUpload/sources/CameraSource.vue')['default']
+   const CheckField: typeof import('./src/components/FormLayout/fields/CheckField.vue')['default']
+-  const CodeEditor: typeof import('./src/components/CodeEditor/CodeEditor.vue')['default']
+-  const 'CodeEditor.story': typeof import('./src/components/CodeEditor/stories/CodeEditor.story.vue')['default']
+   const CodeEditorField: typeof import('./src/components/FormLayout/fields/CodeEditorField.vue')['default']
+-  const CodePreview: typeof import('./src/components/CodeEditor/CodePreview.vue')['default']
+   const DateField: typeof import('./src/components/FormLayout/fields/DateField.vue')['default']
+   const DatetimeField: typeof import('./src/components/FormLayout/fields/DatetimeField.vue')['default']
+   const DemoCurrencyField: typeof import('./src/components/FormLayout/stories/DemoCurrencyField.vue')['default']
+diff --git a/ui/package.json b/ui/package.json
+index 649259a1f6..c5d003349b 100644
+--- a/ui/package.json
++++ b/ui/package.json
+@@ -17,10 +17,6 @@
+       "import": "./src/components/FileUpload/index.ts",
+       "types": "./src/components/FileUpload/index.ts"
+     },
+-    "./CodeEditor": {
+-      "import": "./src/components/CodeEditor/index.ts",
+-      "types": "./src/components/CodeEditor/index.ts"
+-    },
+     "./vite": {
+       "import": "./vite/index.js"
+     },
+@@ -39,17 +35,6 @@
+   "author": "Frappe Technologies Pvt. Ltd.",
+   "license": "MIT",
+   "dependencies": {
+-    "@codemirror/lang-css": "^6.3.0",
+-    "@codemirror/lang-html": "^6.4.9",
+-    "@codemirror/lang-javascript": "^6.2.2",
+-    "@codemirror/lang-json": "^6.0.1",
+-    "@codemirror/lang-markdown": "^6.3.1",
+-    "@codemirror/lang-python": "^6.1.6",
+-    "@codemirror/lang-sass": "^6.0.2",
+-    "@codemirror/lang-sql": "^6.8.0",
+-    "@codemirror/lang-xml": "^6.1.0",
+-    "@codemirror/lang-yaml": "^6.1.3",
+-    "codemirror": "^6.0.1",
+     "cropperjs": "^2.1.1",
+     "leaflet": "^1.9.4",
+     "leaflet-draw": "^1.0.4",
+diff --git a/ui/src/components/CodeEditor/CodeEditor.vue b/ui/src/components/CodeEditor/CodeEditor.vue
+deleted file mode 100644
+index 2301560edc..0000000000
+--- a/ui/src/components/CodeEditor/CodeEditor.vue
++++ /dev/null
+@@ -1,487 +0,0 @@
+-<template>
+-	<div ref="el" class="code-editor" />
+-</template>
+-
+-<script setup lang="ts">
+-// Writer primitive: a CodeMirror 6 editor, nothing else (no preview logic — that
+-// lives in the sibling `CodePreview`). CodeMirror is lazy-loaded in `onMounted`
+-// via dynamic `import()` (the `GeolocationField` convention) so the static graph
+-// stays editor-free and each language tree-shakes into its own async chunk —
+-// apps that never render a code field pay no runtime cost.
+-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+-import type { EditorView } from "@codemirror/view";
+-import type { Compartment, Extension } from "@codemirror/state";
+-import { loadLanguage } from "./languages";
+-import type { CodeEditorEmits, CodeEditorProps } from "./types";
+-
+-const props = withDefaults(defineProps<CodeEditorProps>(), {
+-	language: "plain",
+-	readonly: false,
+-	placeholder: "",
+-	variant: "subtle",
+-});
+-const emit = defineEmits<CodeEditorEmits>();
+-
+-const el = ref<HTMLElement | null>(null);
+-
+-let view: EditorView | null = null;
+-let languageCompartment: Compartment | null = null;
+-let readonlyCompartment: Compartment | null = null;
+-let variantCompartment: Compartment | null = null;
+-// Imported CodeMirror modules, held so the watchers can reconfigure without a
+-// second dynamic import.
+-let cmView: typeof import("@codemirror/view") | null = null;
+-let cmState: typeof import("@codemirror/state") | null = null;
+-// Guards the `modelValue` watcher against the editor's own `updateListener`: when
+-// we dispatch an external change (e.g. the wrapper's JSON pretty-print) we must
+-// not echo it straight back out as fresh input.
+-let syncingFromProp = false;
+-// Tracks whether content overflows `maxHeight` so the `overflow` emit only fires
+-// on transitions, not on every keystroke. The observer watches the scroller box.
+-let overflowObserver: ResizeObserver | null = null;
+-let lastOverflow = false;
+-// `onMounted` is async (it awaits CodeMirror's dynamic imports). If the component
+-// unmounts mid-load, `onBeforeUnmount` runs while `view` is still null and its
+-// cleanup no-ops — then the resumed `onMounted` would create an orphan view +
+-// observer that nothing destroys. This flag lets the resume bail instead.
+-let destroyed = false;
+-
+-// Push `maxHeight` onto the editor via a CSS var (the theme reads
+-// `var(--cm-max-height, none)`), then re-check overflow.
+-function applyMaxHeight() {
+-	if (el.value) el.value.style.setProperty("--cm-max-height", props.maxHeight ?? "none");
+-	measureOverflow();
+-}
+-
+-// Emit when the scroller becomes (un)scrollable — i.e. content crosses the cap.
+-function measureOverflow() {
+-	if (!view) return;
+-	const s = view.scrollDOM;
+-	const overflowing = s.scrollHeight > s.clientHeight + 1;
+-	if (overflowing === lastOverflow) return;
+-	lastOverflow = overflowing;
+-	emit("overflow", overflowing);
+-}
+-
+-// Build the language `Compartment` contents for a key. For `json` we also wire
+-// the lint gutter + parse linter so invalid JSON is marked inline at its
+-// position — the field contract has no error channel, so validation surfaces
+-// here rather than in the field chrome.
+-async function buildLanguageExtension(key?: string): Promise<Extension> {
+-	const exts: Extension[] = [];
+-	const lang = await loadLanguage(key);
+-	if (lang) exts.push(lang);
+-	if (key === "json") {
+-		const { jsonParseLinter } = await import("@codemirror/lang-json");
+-		const { linter, lintGutter } = await import("@codemirror/lint");
+-		exts.push(lintGutter(), linter(jsonParseLinter()));
+-	}
+-	return exts;
+-}
+-
+-function buildReadonly(ro: boolean): Extension {
+-	if (!cmState || !cmView) return [];
+-	return [cmState.EditorState.readOnly.of(ro), cmView.EditorView.editable.of(!ro)];
+-}
+-
+-// Per-variant surface (background + border + focus treatment), mirroring
+-// frappe-ui's `subtle | outline | ghost` input variants so a code field sits
+-// flush with the TextInput/Textarea fields around it. The base `theme` owns
+-// everything else (typography, radius, gutters, tooltips) and deliberately does
+-// NOT set bg/border, so these fragments are the sole source of surface chrome —
+-// no precedence fight. Added after `theme` in the extensions array, so they win
+-// over `basicSetup`'s defaults the same way `theme` already does.
+-function buildVariant(v?: string): Extension {
+-	if (!cmView) return [];
+-	const ring = "0 0 0 2px var(--outline-gray-3, #cbd5e1)";
+-	const fragments: Record<string, Record<string, Record<string, string>>> = {
+-		subtle: {
+-			"&": {
+-				backgroundColor: "var(--surface-gray-2, #f1f5f9)",
+-				border: "1px solid var(--surface-gray-2, #e2e8f0)",
+-			},
+-			"&.cm-focused": {
+-				backgroundColor: "var(--surface-base, white)",
+-				borderColor: "var(--outline-gray-4, #94a3b8)",
+-				boxShadow: ring,
+-			},
+-		},
+-		outline: {
+-			"&": {
+-				backgroundColor: "var(--surface-base, white)",
+-				border: "1px solid var(--outline-gray-2, #e2e8f0)",
+-			},
+-			"&.cm-focused": {
+-				borderColor: "var(--outline-gray-4, #94a3b8)",
+-				boxShadow: ring,
+-			},
+-		},
+-		ghost: {
+-			"&": {
+-				backgroundColor: "transparent",
+-				border: "1px solid transparent",
+-			},
+-			"&.cm-focused": {
+-				boxShadow: "none",
+-			},
+-		},
+-	};
+-	return cmView.EditorView.theme(fragments[v ?? "subtle"] ?? fragments.subtle);
+-}
+-
+-onMounted(async () => {
+-	// SSR guard — no editor without a DOM.
+-	if (typeof document === "undefined" || !el.value) return;
+-
+-	cmView = await import("@codemirror/view");
+-	cmState = await import("@codemirror/state");
+-	const { basicSetup } = await import("codemirror");
+-	// `basicSetup` leaves Tab as a focus-move (CodeMirror's a11y default); bind it
+-	// to indent/dedent so Tab behaves like an editor, not a form field. Escape
+-	// still releases focus, so keyboard users can tab out via Esc-then-Tab.
+-	const { indentWithTab } = await import("@codemirror/commands");
+-	const { EditorView } = cmView;
+-	const { Compartment, Prec } = cmState;
+-
+-	languageCompartment = new Compartment();
+-	readonlyCompartment = new Compartment();
+-	variantCompartment = new Compartment();
+-
+-	// lucide `chevron-down`, used as a CSS mask so the fold marker inherits the
+-	// gutter's `currentColor` (and so flips with the theme) instead of baking a
+-	// fill. Single-quoted attrs keep it embeddable in this double-quoted string.
+-	const FOLD_CHEVRON =
+-		"url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\")";
+-
+-	// Chrome theme. Every color is a frappe-ui `--surface-*` / `--ink-*` token,
+-	// and those tokens are re-mapped under `[data-theme="dark"]` — so the editor
+-	// follows the app's light/dark scheme for free (no JS observation, no second
+-	// theme to swap). The literal fallbacks are the light values, used only when a
+-	// consumer renders the editor outside the token system.
+-	const theme = EditorView.theme({
+-		"&": {
+-			fontSize: "13px",
+-			color: "var(--ink-gray-8, #1e293b)",
+-			borderRadius: "var(--radius-md, 0.5rem)",
+-			overflow: "hidden",
+-			// Height cap, driven by the `--cm-max-height` CSS var the component sets
+-			// from the `maxHeight` prop (`none` when unset, so the editor grows to
+-			// fit). The inner `.cm-scroller` scrolls once content passes the cap.
+-			maxHeight: "var(--cm-max-height, none)",
+-		},
+-		"&.cm-focused": {
+-			outline: "none",
+-		},
+-		".cm-scroller": {
+-			overflow: "auto",
+-		},
+-		".cm-content": {
+-			fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+-			caretColor: "var(--ink-gray-8, #1e293b)",
+-			padding: "6px 0",
+-			minHeight: "4.5rem",
+-		},
+-		".cm-cursor, .cm-dropCursor": {
+-			borderLeftColor: "var(--ink-gray-8, #1e293b)",
+-		},
+-		"&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
+-			backgroundColor: "var(--surface-gray-3, #cbd5e1)",
+-		},
+-		".cm-line": {
+-			padding: "0 6px",
+-		},
+-		// Transparent so the gutter inherits whatever surface the active variant
+-		// paints (gray-2 for `subtle`, white for `outline`, nothing for `ghost`) —
+-		// otherwise a hardcoded gutter color seams against the filled `subtle`
+-		// surface. The gray-2 right border stays: invisible on the gray-2 `subtle`
+-		// fill, a faint separator on the white `outline` surface.
+-		".cm-gutters": {
+-			backgroundColor: "transparent",
+-			borderRight: "1px solid var(--surface-gray-2, #e2e8f0)",
+-			color: "var(--ink-gray-5, #64748b)",
+-		},
+-		// Fold marker. `basicSetup` renders a bare text caret pinned to the
+-		// cell's top-left; center it and swap the glyph for a masked chevron
+-		// (inherits the gutter `currentColor`). The marker carries no open/closed
+-		// class, but its `title` differs — so rotate it to point right when folded.
+-		".cm-foldGutter .cm-gutterElement": {
+-			display: "flex",
+-			alignItems: "center",
+-			justifyContent: "center",
+-			padding: "0 2px",
+-			cursor: "pointer",
+-		},
+-		".cm-foldGutter .cm-gutterElement:hover": {
+-			color: "var(--ink-gray-8, #1e293b)",
+-		},
+-		".cm-foldGutter .cm-gutterElement > span": {
+-			display: "block",
+-			width: "14px",
+-			height: "14px",
+-			fontSize: "0",
+-			backgroundColor: "currentColor",
+-			transition: "transform 0.12s ease",
+-			WebkitMaskImage: FOLD_CHEVRON,
+-			maskImage: FOLD_CHEVRON,
+-			WebkitMaskRepeat: "no-repeat",
+-			maskRepeat: "no-repeat",
+-			WebkitMaskPosition: "center",
+-			maskPosition: "center",
+-			WebkitMaskSize: "14px 14px",
+-			maskSize: "14px 14px",
+-		},
+-		".cm-foldGutter .cm-gutterElement > span[title='Unfold line']": {
+-			transform: "rotate(-90deg)",
+-		},
+-		// `basicSetup` highlights the active line/gutter in a default light blue;
+-		// override to a subtle espresso gray (token-flipped in dark mode). One step
+-		// darker than the `subtle` gray-2 fill so the focused row reads against it.
+-		".cm-activeLine": {
+-			backgroundColor: "var(--surface-gray-3, #e8e8e8)",
+-		},
+-		".cm-activeLineGutter": {
+-			backgroundColor: "var(--surface-gray-3, #e8e8e8)",
+-			color: "var(--ink-gray-7, #525252)",
+-		},
+-		// Autocomplete / hover tooltips (from `basicSetup`) default to a light
+-		// popup — theme them off `--surface-elevation-2` (the elevated popover surface)
+-		// so the dropdown follows dark mode instead of flashing white.
+-		".cm-tooltip": {
+-			backgroundColor: "var(--surface-elevation-2, white)",
+-			border: "1px solid var(--surface-gray-3, #cbd5e1)",
+-			borderRadius: "var(--radius-md, 0.5rem)",
+-			color: "var(--ink-gray-8, #1e293b)",
+-			boxShadow: "0 4px 12px rgba(0, 0, 0, 0.12)",
+-			overflow: "hidden",
+-		},
+-		".cm-tooltip-autocomplete > ul": {
+-			fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+-		},
+-		".cm-tooltip-autocomplete > ul > li": {
+-			color: "var(--ink-gray-7, #475569)",
+-			padding: "2px 6px",
+-		},
+-		".cm-tooltip-autocomplete > ul > li[aria-selected]": {
+-			backgroundColor: "var(--surface-gray-3, #e2e8f0)",
+-			color: "var(--ink-gray-9, #0f172a)",
+-		},
+-		".cm-completionIcon": {
+-			color: "var(--ink-gray-5, #64748b)",
+-		},
+-		".cm-completionMatchedText": {
+-			color: "var(--ink-blue-6)",
+-			textDecoration: "none",
+-			fontWeight: "600",
+-		},
+-		".cm-completionDetail": {
+-			color: "var(--ink-gray-5, #64748b)",
+-			fontStyle: "italic",
+-		},
+-	});
+-
+-	// Syntax highlighting keyed to `--ink-*` tokens so the palette flips with the
+-	// app theme. `basicSetup` already installs CodeMirror's default (light-tuned)
+-	// highlight style; layering this at the highest precedence makes it win for
+-	// every tag we define, and the default only fills the rare gaps we don't.
+-	const { HighlightStyle, syntaxHighlighting } = await import("@codemirror/language");
+-	const { tags } = await import("@lezer/highlight");
+-	const highlightStyle = HighlightStyle.define([
+-		{
+-			tag: [tags.keyword, tags.moduleKeyword, tags.controlKeyword],
+-			color: "var(--ink-blue-6)",
+-		},
+-		{
+-			tag: [tags.string, tags.special(tags.string), tags.regexp],
+-			color: "var(--ink-green-6)",
+-		},
+-		{
+-			tag: [tags.comment, tags.lineComment, tags.blockComment],
+-			color: "var(--ink-gray-5)",
+-			fontStyle: "italic",
+-		},
+-		{ tag: [tags.number, tags.bool, tags.null, tags.atom], color: "var(--ink-amber-6)" },
+-		{ tag: [tags.typeName, tags.className, tags.namespace], color: "var(--ink-amber-6)" },
+-		{
+-			tag: [
+-				tags.function(tags.variableName),
+-				tags.function(tags.propertyName),
+-				tags.labelName,
+-			],
+-			color: "var(--ink-blue-6)",
+-		},
+-		{ tag: [tags.propertyName, tags.attributeName], color: "var(--ink-red-6)" },
+-		{ tag: [tags.tagName, tags.angleBracket], color: "var(--ink-red-6)" },
+-		{
+-			tag: [tags.operator, tags.punctuation, tags.separator, tags.bracket],
+-			color: "var(--ink-gray-6)",
+-		},
+-		{
+-			tag: [tags.variableName, tags.definition(tags.variableName)],
+-			color: "var(--ink-gray-8)",
+-		},
+-		{ tag: tags.meta, color: "var(--ink-gray-5)" },
+-		{ tag: [tags.link, tags.url], color: "var(--ink-blue-6)", textDecoration: "underline" },
+-		{ tag: tags.heading, color: "var(--ink-blue-6)", fontWeight: "bold" },
+-		{ tag: tags.strong, fontWeight: "bold" },
+-		{ tag: tags.emphasis, fontStyle: "italic" },
+-		{ tag: tags.strikethrough, textDecoration: "line-through" },
+-		{ tag: tags.invalid, color: "var(--ink-red-8)" },
+-	]);
+-	const highlight = Prec.highest(syntaxHighlighting(highlightStyle));
+-
+-	const updateListener = EditorView.updateListener.of((update) => {
+-		if (update.docChanged) {
+-			if (!syncingFromProp) emit("update:modelValue", update.state.doc.toString());
+-			// Content height may have changed (capped scroller won't trigger the
+-			// ResizeObserver, so re-check here on every doc edit).
+-			measureOverflow();
+-		}
+-	});
+-
+-	// Blur is the commit point (mirrors the typed-field contract).
+-	const blurHandler = EditorView.domEventHandlers({
+-		blur: () => {
+-			if (view) emit("change", view.state.doc.toString());
+-		},
+-	});
+-
+-	// Escape releases focus. `indentWithTab` rebinds Tab to indent, which would
+-	// otherwise trap keyboard users inside the editor with no way out (WCAG
+-	// 2.1.2). Escape blurs the content DOM so they can Tab on to the next field —
+-	// Esc-then-Tab, the standard CodeMirror keyboard-trap escape hatch.
+-	const escapeHandler = EditorView.domEventHandlers({
+-		keydown: (e, v) => {
+-			if (e.key === "Escape") {
+-				v.contentDOM.blur();
+-				return true;
+-			}
+-			return false;
+-		},
+-	});
+-
+-	const extensions: Extension[] = [
+-		basicSetup,
+-		cmView.keymap.of([indentWithTab]),
+-		escapeHandler,
+-		languageCompartment.of(await buildLanguageExtension(props.language)),
+-		readonlyCompartment.of(buildReadonly(!!props.readonly)),
+-		updateListener,
+-		blurHandler,
+-		theme,
+-		variantCompartment.of(buildVariant(props.variant)),
+-		highlight,
+-	];
+-	if (props.placeholder) {
+-		extensions.push(cmView.placeholder(props.placeholder));
+-	}
+-
+-	// Bail if the component unmounted while the dynamic imports above were in
+-	// flight — otherwise we'd create a view + observer that `onBeforeUnmount`
+-	// already ran past and nothing would ever destroy.
+-	if (destroyed || !el.value) return;
+-
+-	view = new EditorView({
+-		doc: props.modelValue ?? "",
+-		extensions,
+-		parent: el.value,
+-	});
+-
+-	applyMaxHeight();
+-	// Catches overflow changes the doc-edit path misses: wrapping reflow on width
+-	// change, and the cap being applied/removed. Fires once on observe for the
+-	// initial measurement.
+-	if (typeof ResizeObserver !== "undefined") {
+-		overflowObserver = new ResizeObserver(() => measureOverflow());
+-		overflowObserver.observe(view.scrollDOM);
+-	}
+-});
+-
+-// Sync external `modelValue` changes into the view. This is also what makes the
+-// wrapper's JSON pretty-print visible: when it rewrites the value on commit, this
+-// dispatches the reformatted string back into the editor.
+-//
+-// Rather than replacing the whole doc (which would reset the caret to the end,
+-// collapse the selection, jump the scroll, and abort IME composition), we diff
+-// off the common prefix/suffix and change only the differing middle. CodeMirror
+-// then maps the existing selection through that change, so an unchanged caret
+-// stays put — important when a consumer transforms the value live, not just on
+-// the unfocused blur/pretty-print path.
+-watch(
+-	() => props.modelValue,
+-	(val) => {
+-		if (!view) return;
+-		const current = view.state.doc.toString();
+-		const next = val ?? "";
+-		if (next === current) return;
+-
+-		// Longest common prefix.
+-		let from = 0;
+-		const max = Math.min(current.length, next.length);
+-		while (from < max && current[from] === next[from]) from++;
+-		// Longest common suffix (not overlapping the prefix on either side).
+-		let curEnd = current.length;
+-		let nextEnd = next.length;
+-		while (curEnd > from && nextEnd > from && current[curEnd - 1] === next[nextEnd - 1]) {
+-			curEnd--;
+-			nextEnd--;
+-		}
+-
+-		syncingFromProp = true;
+-		view.dispatch({
+-			changes: { from, to: curEnd, insert: next.slice(from, nextEnd) },
+-		});
+-		syncingFromProp = false;
+-	}
+-);
+-
+-// Swap the language (and JSON linter) without recreating the view. The extension
+-// build is async (it dynamic-imports the `@codemirror/lang-*` package), so a fast
+-// A→B switch races two builds; the monotonic `langSeq` token drops a stale build
+-// whose import resolves after a newer one, so the latest `props.language` always
+-// wins regardless of import-resolution order.
+-let langSeq = 0;
+-watch(
+-	() => props.language,
+-	async (key) => {
+-		const seq = ++langSeq;
+-		const ext = await buildLanguageExtension(key);
+-		if (!view || !languageCompartment || seq !== langSeq) return;
+-		view.dispatch({
+-			effects: languageCompartment.reconfigure(ext),
+-		});
+-	}
+-);
+-
+-watch(
+-	() => props.readonly,
+-	(ro) => {
+-		if (!view || !readonlyCompartment) return;
+-		view.dispatch({ effects: readonlyCompartment.reconfigure(buildReadonly(!!ro)) });
+-	}
+-);
+-
+-// Swap the surface variant without recreating the view.
+-watch(
+-	() => props.variant,
+-	(v) => {
+-		if (!view || !variantCompartment) return;
+-		view.dispatch({ effects: variantCompartment.reconfigure(buildVariant(v)) });
+-	}
+-);
+-
+-// Re-cap on `maxHeight` change (the expand/collapse toggle drives this).
+-watch(
+-	() => props.maxHeight,
+-	() => applyMaxHeight()
+-);
+-
+-onBeforeUnmount(() => {
+-	destroyed = true;
+-	overflowObserver?.disconnect();
+-	overflowObserver = null;
+-	if (view) {
+-		view.destroy();
+-		view = null;
+-	}
+-});
+-</script>
+diff --git a/ui/src/components/CodeEditor/CodePreview.vue b/ui/src/components/CodeEditor/CodePreview.vue
+deleted file mode 100644
+index e65a9200e5..0000000000
+--- a/ui/src/components/CodeEditor/CodePreview.vue
++++ /dev/null
+@@ -1,45 +0,0 @@
+-<template>
+-	<!-- Display-only, sanitized render. Mirrors `HtmlField`'s sanitize-before-render
+-	     convention (DOMPurify is a transitive frappe-ui dep). The container always
+-	     renders for a preview-capable language (even when empty) so the consumer's
+-	     min-height/border holds instead of collapsing; non-preview languages render
+-	     nothing. -->
+-	<!-- eslint-disable-next-line vue/no-v-html -->
+-	<div
+-		v-if="isPreviewLanguage"
+-		class="prose prose-sm max-w-none text-ink-gray-8"
+-		v-html="sanitized"
+-	/>
+-</template>
+-
+-<script setup lang="ts">
+-// Preview primitive — separate from the writer. Renders read-only sanitized
+-// output for the two languages that have a meaningful preview:
+-//   markdown → marked() → DOMPurify.sanitize → v-html
+-//   html     → DOMPurify.sanitize → v-html
+-// Any other language renders nothing (the wrapper only mounts this for fieldtypes
+-// that want a preview). No emit — display only.
+-import { computed } from "vue";
+-import DOMPurify from "dompurify";
+-import { marked } from "marked";
+-import type { CodePreviewProps } from "./types";
+-
+-const props = defineProps<CodePreviewProps>();
+-
+-const isPreviewLanguage = computed(
+-	() => props.language === "markdown" || props.language === "html"
+-);
+-
+-const sanitized = computed(() => {
+-	const src = props.modelValue ?? "";
+-	if (!src) return "";
+-	if (props.language === "markdown") {
+-		// `marked.parse` is sync for string input (no async extensions here).
+-		return DOMPurify.sanitize(marked.parse(src) as string);
+-	}
+-	if (props.language === "html") {
+-		return DOMPurify.sanitize(src);
+-	}
+-	return "";
+-});
+-</script>
+diff --git a/ui/src/components/CodeEditor/index.ts b/ui/src/components/CodeEditor/index.ts
+deleted file mode 100644
+index 0380dd1b34..0000000000
+--- a/ui/src/components/CodeEditor/index.ts
++++ /dev/null
+@@ -1,16 +0,0 @@
+-// Code-editor primitives: a CodeMirror 6 writer (`CodeEditor`) and a sanitized
+-// read-only `CodePreview`, kept as two independent pieces. The code-family
+-// FormLayout fields (`JSON` / `Markdown Editor` / `HTML Editor` / `Code`) compose
+-// them through `CodeEditorField`, but both are exported so apps can build their
+-// own code surfaces. CodeMirror is lazy-loaded inside `CodeEditor`, so importing
+-// this barrel pulls in no editor code until a field actually mounts.
+-export { default as CodeEditor } from "./CodeEditor.vue";
+-export { default as CodePreview } from "./CodePreview.vue";
+-export { loadLanguage, fieldtypeToLanguage } from "./languages";
+-export type {
+-  CodeLanguage,
+-  CodeEditorVariant,
+-  CodeEditorProps,
+-  CodeEditorEmits,
+-  CodePreviewProps,
+-} from "./types";
+diff --git a/ui/src/components/CodeEditor/languages.ts b/ui/src/components/CodeEditor/languages.ts
+deleted file mode 100644
+index ade8369bf7..0000000000
+--- a/ui/src/components/CodeEditor/languages.ts
++++ /dev/null
+@@ -1,123 +0,0 @@
+-// Lazy language loading + fieldtype → language mapping for CodeEditor.
+-//
+-// `loadLanguage` dynamically imports the matching `@codemirror/lang-*` package
+-// so each language tree-shakes into its own async chunk (apps that never render
+-// a code field pay nothing). `fieldtypeToLanguage` derives the key from a
+-// FormLayout field the way core Frappe derives an Ace mode from `field.options`.
+-
+-import type { Extension } from "@codemirror/state";
+-import type { FieldMeta } from "../FormLayout/types";
+-
+-/**
+- * Dynamically import the CodeMirror language extension for `key`.
+- * Returns `null` for plain text / unknown keys (no highlighting).
+- */
+-export async function loadLanguage(key?: string): Promise<Extension | null> {
+-  switch (key) {
+-    case "json": {
+-      const { json } = await import("@codemirror/lang-json");
+-      return json();
+-    }
+-    case "html": {
+-      const { html } = await import("@codemirror/lang-html");
+-      return html();
+-    }
+-    case "javascript": {
+-      const { javascript } = await import("@codemirror/lang-javascript");
+-      return javascript();
+-    }
+-    case "python": {
+-      const { python } = await import("@codemirror/lang-python");
+-      return python();
+-    }
+-    case "sql": {
+-      const { sql } = await import("@codemirror/lang-sql");
+-      return sql();
+-    }
+-    case "markdown": {
+-      const { markdown } = await import("@codemirror/lang-markdown");
+-      return markdown();
+-    }
+-    case "css": {
+-      const { css } = await import("@codemirror/lang-css");
+-      return css();
+-    }
+-    case "scss": {
+-      // `lang-sass` covers both — `indented: false` selects SCSS (brace) syntax.
+-      const { sass } = await import("@codemirror/lang-sass");
+-      return sass({ indented: false });
+-    }
+-    case "yaml": {
+-      const { yaml } = await import("@codemirror/lang-yaml");
+-      return yaml();
+-    }
+-    case "xml": {
+-      const { xml } = await import("@codemirror/lang-xml");
+-      return xml();
+-    }
+-    default:
+-      return null;
+-  }
+-}
+-
+-/**
+- * Map a FormLayout field to a CodeMirror language key.
+- *   JSON → json, Markdown Editor → markdown, HTML Editor → html.
+- *   Code → normalize `field.options` (core stores the Ace mode there).
+- */
+-export function fieldtypeToLanguage(field: FieldMeta): string {
+-  switch (field.fieldtype) {
+-    case "JSON":
+-      return "json";
+-    case "Markdown Editor":
+-      return "markdown";
+-    case "HTML Editor":
+-      return "html";
+-    case "Code":
+-      return normalizeCodeOption(field.options);
+-    default:
+-      return "plain";
+-  }
+-}
+-
+-// Each canonical language key lists the aliases a `Code` field's `options` might
+-// carry — short forms (`js`, `py`), file extensions (`mjs`, `yml`), and common
+-// names (`node`, `postgresql`). `field.options` is matched case-insensitively.
+-const CODE_OPTION_ALIASES: Record<string, string[]> = {
+-  javascript: [
+-    "javascript",
+-    "js",
+-    "jsx",
+-    "mjs",
+-    "cjs",
+-    "node",
+-    "ecmascript",
+-    "typescript",
+-    "ts",
+-  ],
+-  python: ["python", "py", "python3"],
+-  html: ["html", "htm", "xhtml"],
+-  css: ["css"],
+-  scss: ["scss", "sass"],
+-  sql: ["sql", "mysql", "mariadb", "postgres", "postgresql", "pgsql", "sqlite"],
+-  yaml: ["yaml", "yml"],
+-  xml: ["xml", "rss", "svg", "xsl", "xsd"],
+-  json: ["json", "jsonc", "json5"],
+-  markdown: ["markdown", "md", "mkd", "mdown"],
+-  // Jinja templates are HTML-ish — highlight as HTML.
+-  html_template: ["jinja", "jinja2", "j2", "twig"],
+-};
+-
+-// alias → canonical key (built once). `html_template` resolves to `html`.
+-const ALIAS_TO_LANGUAGE: Record<string, string> = (() => {
+-  const map: Record<string, string> = {};
+-  for (const [key, aliases] of Object.entries(CODE_OPTION_ALIASES)) {
+-    const lang = key === "html_template" ? "html" : key;
+-    for (const alias of aliases) map[alias] = lang;
+-  }
+-  return map;
+-})();
+-
+-function normalizeCodeOption(option?: string): string {
+-  return ALIAS_TO_LANGUAGE[(option ?? "").trim().toLowerCase()] ?? "plain";
+-}
+diff --git a/ui/src/components/CodeEditor/stories/CodeEditor.story.vue b/ui/src/components/CodeEditor/stories/CodeEditor.story.vue
+deleted file mode 100644
+index ae4a9114b8..0000000000
+--- a/ui/src/components/CodeEditor/stories/CodeEditor.story.vue
++++ /dev/null
+@@ -1,95 +0,0 @@
+-<template>
+-	<div class="p-6 max-w-3xl space-y-8">
+-		<!-- ── Composition showcase ─────────────────────────────────────────────
+-		     The writer (`CodeEditor`) and preview (`CodePreview`) are two agnostic
+-		     primitives; how the preview is triggered is a composition choice. These
+-		     three blocks show the common ways — editor-only, Write/Preview toggle,
+-		     and side-by-side split — so the field wrapper's toggle is just one of
+-		     them, not baked into the primitive. -->
+-
+-		<div>
+-			<div class="mb-2 flex items-center gap-3">
+-				<h3 class="text-xl-semibold text-ink-gray-9">Editor only</h3>
+-				<Select v-model="language" :options="languages" />
+-				<Select v-model="variant" :options="variants" />
+-			</div>
+-			<CodeEditor
+-				v-model="code"
+-				:language="language"
+-				:variant="variant"
+-				placeholder="Type some code…"
+-			/>
+-			<pre class="mt-3 text-xs text-ink-gray-6">value = {{ code }}</pre>
+-		</div>
+-
+-		<div>
+-			<div class="mb-2 flex items-center gap-3">
+-				<h3 class="text-xl-semibold text-ink-gray-9">Write / Preview toggle</h3>
+-				<div class="flex gap-1">
+-					<Button
+-						:variant="mode === 'write' ? 'subtle' : 'ghost'"
+-						size="sm"
+-						label="Write"
+-						@click="mode = 'write'"
+-					/>
+-					<Button
+-						:variant="mode === 'preview' ? 'subtle' : 'ghost'"
+-						size="sm"
+-						label="Preview"
+-						@click="mode = 'preview'"
+-					/>
+-				</div>
+-			</div>
+-			<CodeEditor v-show="mode === 'write'" v-model="markdown" language="markdown" />
+-			<CodePreview
+-				v-if="mode === 'preview'"
+-				:modelValue="markdown"
+-				language="markdown"
+-				class="min-h-[4.5rem] rounded-md border border-surface-gray-2 p-3"
+-			/>
+-		</div>
+-
+-		<div>
+-			<h3 class="mb-2 text-xl-semibold text-ink-gray-9">Side-by-side split</h3>
+-			<div class="grid grid-cols-2 gap-3">
+-				<CodeEditor v-model="htmlSrc" language="html" />
+-				<CodePreview
+-					:modelValue="htmlSrc"
+-					language="html"
+-					class="min-h-[4.5rem] rounded-md border border-surface-gray-2 p-3"
+-				/>
+-			</div>
+-		</div>
+-	</div>
+-</template>
+-
+-<script setup lang="ts">
+-import { ref } from "vue";
+-import { Button, Select } from "frappe-ui";
+-import CodeEditor from "../CodeEditor.vue";
+-import CodePreview from "../CodePreview.vue";
+-import type { CodeEditorVariant } from "../types";
+-
+-const languages = [
+-	"plain",
+-	"json",
+-	"javascript",
+-	"python",
+-	"sql",
+-	"css",
+-	"scss",
+-	"html",
+-	"xml",
+-	"yaml",
+-	"markdown",
+-];
+-const language = ref("javascript");
+-const variants = ["subtle", "outline", "ghost"];
+-const variant = ref<CodeEditorVariant>("subtle");
+-const code = ref(`function greet(name) {\n\treturn \`Hello, \${name}!\`;\n}`);
+-
+-const mode = ref<"write" | "preview">("write");
+-const markdown = ref(`# Notes\n\nSome **bold** text and a [link](https://frappe.io).`);
+-
+-const htmlSrc = ref(`<h2>Title</h2>\n<p>Edit the HTML on the left.</p>`);
+-</script>
+diff --git a/ui/src/components/CodeEditor/tests/CodeEditor.test.ts b/ui/src/components/CodeEditor/tests/CodeEditor.test.ts
+deleted file mode 100644
+index 1bf3e0ef0b..0000000000
+--- a/ui/src/components/CodeEditor/tests/CodeEditor.test.ts
++++ /dev/null
+@@ -1,104 +0,0 @@
+-import { describe, expect, it } from "vitest";
+-import { createApp } from "vue";
+-import CodeEditor from "../CodeEditor.vue";
+-import CodePreview from "../CodePreview.vue";
+-import { fieldtypeToLanguage } from "../languages";
+-import type { FieldMeta } from "../../FormLayout/types";
+-
+-const field = (over: Partial<FieldMeta>): FieldMeta => ({
+-  fieldname: "f",
+-  fieldtype: "Data",
+-  ...over,
+-});
+-
+-describe("CodeEditor module", () => {
+-  // The writer lazy-loads CodeMirror in `onMounted` and CodeMirror measures
+-  // layout on mount, which a headless DOM (happy-dom/jsdom) can't render — so we
+-  // only assert the component imports cleanly as a valid SFC, not mount/measure.
+-  it("CodeEditor imports as a valid component", () => {
+-    expect(CodeEditor).toBeTypeOf("object");
+-  });
+-
+-  it("CodePreview renders sanitized markdown", () => {
+-    const host = document.createElement("div");
+-    const app = createApp(CodePreview, {
+-      modelValue: "# Title",
+-      language: "markdown",
+-    });
+-    app.mount(host);
+-    expect(host.innerHTML).toContain("<h1");
+-    expect(host.textContent).toContain("Title");
+-    app.unmount();
+-  });
+-
+-  it("CodePreview renders sanitized html", () => {
+-    const host = document.createElement("div");
+-    const app = createApp(CodePreview, {
+-      modelValue: "<p>hi</p><script>alert(1)</script>",
+-      language: "html",
+-    });
+-    app.mount(host);
+-    expect(host.innerHTML).toContain("<p>hi</p>");
+-    // The script tag is stripped by DOMPurify.
+-    expect(host.innerHTML).not.toContain("alert(1)");
+-    app.unmount();
+-  });
+-
+-  it("CodePreview renders nothing for non-preview languages", () => {
+-    const host = document.createElement("div");
+-    const app = createApp(CodePreview, {
+-      modelValue: "const a = 1;",
+-      language: "javascript",
+-    });
+-    app.mount(host);
+-    expect(host.textContent).toBe("");
+-    app.unmount();
+-  });
+-
+-  it("maps fieldtypes to CodeMirror languages", () => {
+-    expect(fieldtypeToLanguage(field({ fieldtype: "JSON" }))).toBe("json");
+-    expect(fieldtypeToLanguage(field({ fieldtype: "Markdown Editor" }))).toBe(
+-      "markdown"
+-    );
+-    expect(fieldtypeToLanguage(field({ fieldtype: "HTML Editor" }))).toBe(
+-      "html"
+-    );
+-    expect(
+-      fieldtypeToLanguage(field({ fieldtype: "Code", options: "Python" }))
+-    ).toBe("python");
+-    expect(
+-      fieldtypeToLanguage(field({ fieldtype: "Code", options: "SQL" }))
+-    ).toBe("sql");
+-    // SCSS / YAML / XML now have their own language packages.
+-    expect(
+-      fieldtypeToLanguage(field({ fieldtype: "Code", options: "SCSS" }))
+-    ).toBe("scss");
+-    expect(
+-      fieldtypeToLanguage(field({ fieldtype: "Code", options: "YAML" }))
+-    ).toBe("yaml");
+-    expect(
+-      fieldtypeToLanguage(field({ fieldtype: "Code", options: "XML" }))
+-    ).toBe("xml");
+-    // Unknown / empty options fall through to plain.
+-    expect(fieldtypeToLanguage(field({ fieldtype: "Data" }))).toBe("plain");
+-    expect(
+-      fieldtypeToLanguage(field({ fieldtype: "Code", options: "brainfuck" }))
+-    ).toBe("plain");
+-  });
+-
+-  it("normalizes Code option aliases (py/js/yml…) case-insensitively", () => {
+-    const lang = (options: string) =>
+-      fieldtypeToLanguage(field({ fieldtype: "Code", options }));
+-    expect(lang("py")).toBe("python");
+-    expect(lang("JS")).toBe("javascript");
+-    expect(lang("node")).toBe("javascript");
+-    expect(lang("yml")).toBe("yaml");
+-    expect(lang("md")).toBe("markdown");
+-    expect(lang("postgresql")).toBe("sql");
+-    expect(lang("sass")).toBe("scss");
+-    // Jinja-family templates highlight as HTML.
+-    expect(lang("jinja2")).toBe("html");
+-    // Surrounding whitespace and mixed case are tolerated.
+-    expect(lang("  Python  ")).toBe("python");
+-  });
+-});
+diff --git a/ui/src/components/CodeEditor/types.ts b/ui/src/components/CodeEditor/types.ts
+deleted file mode 100644
+index b4e99c163a..0000000000
+--- a/ui/src/components/CodeEditor/types.ts
++++ /dev/null
+@@ -1,55 +0,0 @@
+-// Props/emits for the CodeEditor writer primitive. Kept here so the field
+-// wrapper and stories can share the same contract without importing the .vue.
+-
+-/** A language key understood by `loadLanguage` (and `fieldtypeToLanguage`). */
+-export type CodeLanguage =
+-  | "json"
+-  | "html"
+-  | "javascript"
+-  | "python"
+-  | "sql"
+-  | "markdown"
+-  | "css"
+-  | "scss"
+-  | "yaml"
+-  | "xml"
+-  | "plain";
+-
+-/**
+- * Visual style variant, mirroring frappe-ui's input convention
+- * (`InputVariant`): `subtle` is the filled default that sits flush with the
+- * TextInput/Textarea fields around it, `outline` is a bordered-on-white box,
+- * `ghost` is borderless.
+- */
+-export type CodeEditorVariant = "subtle" | "outline" | "ghost";
+-
+-export interface CodeEditorProps {
+-  modelValue: string;
+-  /** CodeMirror language key; falls through to plain text when unset/unknown. */
+-  language?: string;
+-  readonly?: boolean;
+-  placeholder?: string;
+-  /** Surface style; mirrors frappe-ui inputs. Defaults to `subtle`. */
+-  variant?: CodeEditorVariant;
+-  /**
+-   * CSS length capping the editor's scroll height (e.g. `"13.5rem"`). When the
+-   * content exceeds it the editor scrolls internally; unset means it grows to
+-   * fit. Pairs with the `overflow` emit so a wrapper can offer expand/collapse.
+-   */
+-  maxHeight?: string;
+-}
+-
+-export type CodeEditorEmits = {
+-  /** Live document text on every change — mirrors the textarea field contract. */
+-  "update:modelValue": [value: string];
+-  /** Commit (blur). The field wrapper normalizes (e.g. JSON pretty-print) here. */
+-  change: [value: string];
+-  /** Whether the content currently exceeds `maxHeight` (only changes are emitted). */
+-  overflow: [overflowing: boolean];
+-};
+-
+-export interface CodePreviewProps {
+-  modelValue: string;
+-  /** Only `markdown` / `html` render a preview; anything else renders nothing. */
+-  language?: string;
+-}
+diff --git a/ui/src/components/FormLayout/fields/CodeEditorField.vue b/ui/src/components/FormLayout/fields/CodeEditorField.vue
+index e011d1eeac..3cb08e304e 100644
+--- a/ui/src/components/FormLayout/fields/CodeEditorField.vue
++++ b/ui/src/components/FormLayout/fields/CodeEditorField.vue
+@@ -51,9 +51,9 @@
+ 				v-show="layout !== 'toggle' || mode === 'write'"
+ 				:modelValue="value"
+ 				:language="language"
+-				:readonly="field.readOnly"
++				:disabled="field.readOnly"
+ 				:placeholder="field.placeholder"
+-				:maxHeight="expanded ? undefined : COLLAPSED_HEIGHT"
++				:style="expanded ? undefined : { '--cm-max-height': COLLAPSED_HEIGHT }"
+ 				@update:modelValue="onInput"
+ 				@change="onCommit"
+ 				@overflow="overflowing = $event"
+@@ -79,7 +79,8 @@
+ // `doc` (Frappe JSON/Code fields store strings) — the contract is unchanged.
+ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+ import { Button } from "frappe-ui";
+-import { CodeEditor, CodePreview, fieldtypeToLanguage } from "../../CodeEditor";
++import { CodeEditor, CodePreview } from "frappe-ui/code-editor";
++import { fieldtypeToLanguage } from "./fieldtypeToLanguage";
+ import type { FieldComponentEmits, FieldComponentProps } from "../types";
+ 
+ const props = withDefaults(
+diff --git a/ui/src/components/FormLayout/fields/fieldtypeToLanguage.ts b/ui/src/components/FormLayout/fields/fieldtypeToLanguage.ts
+new file mode 100644
+index 0000000000..2f84535b9c
+--- /dev/null
++++ b/ui/src/components/FormLayout/fields/fieldtypeToLanguage.ts
+@@ -0,0 +1,69 @@
++// Maps a Frappe FormLayout fieldtype to a CodeMirror language key for the
++// CodeEditor primitive (now published from `frappe-ui/code-editor`). This is
++// FormLayout-specific glue — it understands Frappe fieldtypes and the Ace mode
++// stored in `field.options` — so it lives here with the field wrapper rather than
++// in the framework-agnostic editor primitive.
++
++import type { FieldMeta } from "../types";
++
++/**
++ * Map a FormLayout field to a CodeMirror language key.
++ *   JSON → json, Markdown Editor → markdown, HTML Editor → html.
++ *   Code → normalize `field.options` (core stores the Ace mode there).
++ */
++export function fieldtypeToLanguage(field: FieldMeta): string {
++  switch (field.fieldtype) {
++    case "JSON":
++      return "json";
++    case "Markdown Editor":
++      return "markdown";
++    case "HTML Editor":
++      return "html";
++    case "Code":
++      return normalizeCodeOption(field.options);
++    default:
++      return "plain";
++  }
++}
++
++// Each canonical language key lists the aliases a `Code` field's `options` might
++// carry — short forms (`js`, `py`), file extensions (`mjs`, `yml`), and common
++// names (`node`, `postgresql`). `field.options` is matched case-insensitively.
++const CODE_OPTION_ALIASES: Record<string, string[]> = {
++  javascript: [
++    "javascript",
++    "js",
++    "jsx",
++    "mjs",
++    "cjs",
++    "node",
++    "ecmascript",
++    "typescript",
++    "ts",
++  ],
++  python: ["python", "py", "python3"],
++  html: ["html", "htm", "xhtml"],
++  css: ["css"],
++  scss: ["scss", "sass"],
++  sql: ["sql", "mysql", "mariadb", "postgres", "postgresql", "pgsql", "sqlite"],
++  yaml: ["yaml", "yml"],
++  xml: ["xml", "rss", "svg", "xsl", "xsd"],
++  json: ["json", "jsonc", "json5"],
++  markdown: ["markdown", "md", "mkd", "mdown"],
++  // Jinja templates are HTML-ish — highlight as HTML.
++  html_template: ["jinja", "jinja2", "j2", "twig"],
++};
++
++// alias → canonical key (built once). `html_template` resolves to `html`.
++const ALIAS_TO_LANGUAGE: Record<string, string> = (() => {
++  const map: Record<string, string> = {};
++  for (const [key, aliases] of Object.entries(CODE_OPTION_ALIASES)) {
++    const lang = key === "html_template" ? "html" : key;
++    for (const alias of aliases) map[alias] = lang;
++  }
++  return map;
++})();
++
++function normalizeCodeOption(option?: string): string {
++  return ALIAS_TO_LANGUAGE[(option ?? "").trim().toLowerCase()] ?? "plain";
++}
+diff --git a/ui/src/components/FormLayout/tests/fieldtypeToLanguage.test.ts b/ui/src/components/FormLayout/tests/fieldtypeToLanguage.test.ts
+new file mode 100644
+index 0000000000..5f9921b936
+--- /dev/null
++++ b/ui/src/components/FormLayout/tests/fieldtypeToLanguage.test.ts
+@@ -0,0 +1,58 @@
++import { describe, expect, it } from "vitest";
++import { fieldtypeToLanguage } from "../fields/fieldtypeToLanguage";
++import type { FieldMeta } from "../types";
++
++const field = (over: Partial<FieldMeta>): FieldMeta => ({
++  fieldname: "f",
++  fieldtype: "Data",
++  ...over,
++});
++
++describe("fieldtypeToLanguage", () => {
++  it("maps fieldtypes to CodeMirror languages", () => {
++    expect(fieldtypeToLanguage(field({ fieldtype: "JSON" }))).toBe("json");
++    expect(fieldtypeToLanguage(field({ fieldtype: "Markdown Editor" }))).toBe(
++      "markdown"
++    );
++    expect(fieldtypeToLanguage(field({ fieldtype: "HTML Editor" }))).toBe(
++      "html"
++    );
++    expect(
++      fieldtypeToLanguage(field({ fieldtype: "Code", options: "Python" }))
++    ).toBe("python");
++    expect(
++      fieldtypeToLanguage(field({ fieldtype: "Code", options: "SQL" }))
++    ).toBe("sql");
++    // SCSS / YAML / XML now have their own language packages.
++    expect(
++      fieldtypeToLanguage(field({ fieldtype: "Code", options: "SCSS" }))
++    ).toBe("scss");
++    expect(
++      fieldtypeToLanguage(field({ fieldtype: "Code", options: "YAML" }))
++    ).toBe("yaml");
++    expect(
++      fieldtypeToLanguage(field({ fieldtype: "Code", options: "XML" }))
++    ).toBe("xml");
++    // Unknown / empty options fall through to plain.
++    expect(fieldtypeToLanguage(field({ fieldtype: "Data" }))).toBe("plain");
++    expect(
++      fieldtypeToLanguage(field({ fieldtype: "Code", options: "brainfuck" }))
++    ).toBe("plain");
++  });
++
++  it("normalizes Code option aliases (py/js/yml…) case-insensitively", () => {
++    const lang = (options: string) =>
++      fieldtypeToLanguage(field({ fieldtype: "Code", options }));
++    expect(lang("py")).toBe("python");
++    expect(lang("JS")).toBe("javascript");
++    expect(lang("node")).toBe("javascript");
++    expect(lang("yml")).toBe("yaml");
++    expect(lang("md")).toBe("markdown");
++    expect(lang("postgresql")).toBe("sql");
++    expect(lang("sass")).toBe("scss");
++    // Jinja-family templates highlight as HTML.
++    expect(lang("jinja2")).toBe("html");
++    // Surrounding whitespace and mixed case are tolerated.
++    expect(lang("  Python  ")).toBe("python");
++  });
++});

@@ -1,0 +1,317 @@
+diff --git a/CHANGES b/CHANGES
+index b2bc9ead4..c64933bae 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -84,9 +84,11 @@ Deprecated
+ * ``env._read_parallel()`` is deprecated
+ * ``env.write_doctree()`` is deprecated
+ * ``env._nitpick_ignore`` is deprecated
++* ``env.versionchanges`` is deprecated
+ * ``env.dump()`` is deprecated
+ * ``env.dumps()`` is deprecated
+ * ``env.topickle()`` is deprecated
++* ``env.note_versionchange()`` is deprecated
+ * ``sphinx.writers.latex.Table.caption_footnotetexts`` is deprecated
+ * ``sphinx.writers.latex.Table.header_footnotetexts`` is deprecated
+ * ``sphinx.writers.latex.LaTeXTranslator.footnotestack`` is deprecated
+diff --git a/doc/extdev/index.rst b/doc/extdev/index.rst
+index 55f7fb827..f6f1b8fd0 100644
+--- a/doc/extdev/index.rst
++++ b/doc/extdev/index.rst
+@@ -385,6 +385,11 @@ The following is a list of deprecated interface.
+      - 3.0
+      - :confval:`nitpick_ignore`
+ 
++   * - ``BuildEnvironment.versionchanges``
++     - 1.8
++     - 3.0
++     - N/A
++
+    * - ``BuildEnvironment.update()``
+      - 1.8
+      - 3.0
+@@ -410,6 +415,11 @@ The following is a list of deprecated interface.
+      - 3.0
+      - ``Builder.write_doctree()``
+ 
++   * - ``BuildEnvironment.note_versionchange()``
++     - 1.8
++     - 3.0
++     - ``ChangesDomain.note_changeset()``
++
+    * - ``warn()`` (template helper function)
+      - 1.8
+      - 3.0
+diff --git a/sphinx/application.py b/sphinx/application.py
+index 5c6bfc52e..adca8acb4 100644
+--- a/sphinx/application.py
++++ b/sphinx/application.py
+@@ -80,6 +80,7 @@
+     'sphinx.builders.xml',
+     'sphinx.config',
+     'sphinx.domains.c',
++    'sphinx.domains.changeset',
+     'sphinx.domains.cpp',
+     'sphinx.domains.javascript',
+     'sphinx.domains.math',
+diff --git a/sphinx/builders/changes.py b/sphinx/builders/changes.py
+index 011aa6ebe..3f9bffa0d 100644
+--- a/sphinx/builders/changes.py
++++ b/sphinx/builders/changes.py
+@@ -11,11 +11,13 @@
+ 
+ import codecs
+ from os import path
++from typing import cast
+ 
+ from six import iteritems
+ 
+ from sphinx import package_dir
+ from sphinx.builders import Builder
++from sphinx.domains.changeset import ChangeSetDomain
+ from sphinx.locale import _, __
+ from sphinx.theming import HTMLThemeFactory
+ from sphinx.util import logging
+@@ -60,6 +62,7 @@ def get_outdated_docs(self):
+     def write(self, *ignored):
+         # type: (Any) -> None
+         version = self.config.version
++        domain = cast(ChangeSetDomain, self.env.get_domain('changeset'))
+         libchanges = {}     # type: Dict[unicode, List[Tuple[unicode, unicode, int]]]
+         apichanges = []     # type: List[Tuple[unicode, unicode, int]]
+         otherchanges = {}   # type: Dict[Tuple[unicode, unicode], List[Tuple[unicode, unicode, int]]]  # NOQA
+@@ -67,21 +70,22 @@ def write(self, *ignored):
+             logger.info(bold(__('no changes in version %s.') % version))
+             return
+         logger.info(bold('writing summary file...'))
+-        for type, docname, lineno, module, descname, content in \
+-                self.env.versionchanges[version]:
+-            if isinstance(descname, tuple):
+-                descname = descname[0]
+-            ttext = self.typemap[type]
+-            context = content.replace('\n', ' ')
+-            if descname and docname.startswith('c-api'):
++        for changeset in domain.get_changesets_for(version):
++            if isinstance(changeset.descname, tuple):
++                descname = changeset.descname[0]
++            else:
++                descname = changeset.descname
++            ttext = self.typemap[changeset.type]
++            context = changeset.content.replace('\n', ' ')
++            if descname and changeset.docname.startswith('c-api'):
+                 if context:
+                     entry = '<b>%s</b>: <i>%s:</i> %s' % (descname, ttext,
+                                                           context)
+                 else:
+                     entry = '<b>%s</b>: <i>%s</i>.' % (descname, ttext)
+-                apichanges.append((entry, docname, lineno))
+-            elif descname or module:
+-                if not module:
++                apichanges.append((entry, changeset.docname, changeset.lineno))
++            elif descname or changeset.module:
++                if not changeset.module:
+                     module = _('Builtins')
+                 if not descname:
+                     descname = _('Module level')
+@@ -90,15 +94,15 @@ def write(self, *ignored):
+                                                           context)
+                 else:
+                     entry = '<b>%s</b>: <i>%s</i>.' % (descname, ttext)
+-                libchanges.setdefault(module, []).append((entry, docname,
+-                                                          lineno))
++                libchanges.setdefault(module, []).append((entry, changeset.docname,
++                                                          changeset.lineno))
+             else:
+                 if not context:
+                     continue
+                 entry = '<i>%s:</i> %s' % (ttext.capitalize(), context)
+-                title = self.env.titles[docname].astext()
+-                otherchanges.setdefault((docname, title), []).append(
+-                    (entry, docname, lineno))
++                title = self.env.titles[changeset.docname].astext()
++                otherchanges.setdefault((changeset.docname, title), []).append(
++                    (entry, changeset.docname, changeset.lineno))
+ 
+         ctx = {
+             'project': self.config.project,
+diff --git a/sphinx/directives/other.py b/sphinx/directives/other.py
+index c6c82ff43..07da5ee6e 100644
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -261,8 +261,8 @@ def run(self):
+                                                 classes=['versionmodified']),
+                                    translatable=False)
+             node.append(para)
+-        # XXX should record node.source as well
+-        self.env.note_versionchange(node['type'], node['version'], node, node.line)
++
++        self.env.get_domain('changeset').note_changeset(node)  # type: ignore
+         return [node] + messages
+ 
+ 
+diff --git a/sphinx/domains/changeset.py b/sphinx/domains/changeset.py
+new file mode 100644
+index 000000000..8e62cb735
+--- /dev/null
++++ b/sphinx/domains/changeset.py
+@@ -0,0 +1,88 @@
++# -*- coding: utf-8 -*-
++"""
++    sphinx.domains.changeset
++    ~~~~~~~~~~~~~~~~~~~~~~~~
++
++    The changeset domain.
++
++    :copyright: Copyright 2007-2018 by the Sphinx team, see AUTHORS.
++    :license: BSD, see LICENSE for details.
++"""
++
++from typing import NamedTuple
++
++from six import iteritems
++
++from sphinx.domains import Domain
++
++
++if False:
++    # For type annotation
++    from typing import Any, Dict, List  # NOQA
++    from docutils import nodes  # NOQA
++    from sphinx.application import Sphinx  # NOQA
++    from sphinx.environment import BuildEnvironment  # NOQA
++
++
++ChangeSet = NamedTuple('ChangeSet', [('type', str),
++                                     ('docname', str),
++                                     ('lineno', int),
++                                     ('module', str),
++                                     ('descname', str),
++                                     ('content', str)])
++
++
++class ChangeSetDomain(Domain):
++    """Domain for changesets."""
++
++    name = 'changeset'
++    label = 'changeset'
++
++    initial_data = {
++        'changes': {},      # version -> list of ChangeSet
++    }  # type: Dict
++
++    def clear_doc(self, docname):
++        # type: (unicode) -> None
++        for version, changes in iteritems(self.data['changes']):
++            for changeset in changes[:]:
++                if changeset.docname == docname:
++                    changes.remove(changeset)
++
++    def merge_domaindata(self, docnames, otherdata):
++        # type: (List[unicode], Dict) -> None
++        # XXX duplicates?
++        for version, otherchanges in iteritems(otherdata['changes']):
++            changes = self.data['changes'].setdefault(version, [])
++            for changeset in otherchanges:
++                if changeset.docname in docnames:
++                    changes.append(changeset)
++
++    def process_doc(self, env, docname, document):
++        # type: (BuildEnvironment, unicode, nodes.Node) -> None
++        pass  # nothing to do here. All changesets are registered on calling directive.
++
++    def note_changeset(self, node):
++        # type: (nodes.Node) -> None
++        version = node['version']
++        module = self.env.ref_context.get('py:module')
++        objname = self.env.temp_data.get('object')
++        changeset = ChangeSet(node['type'], self.env.docname, node.line,  # type: ignore
++                              module, objname, node.astext())
++        self.data['changes'].setdefault(version, []).append(changeset)
++
++    def get_changesets_for(self, version):
++        # type: (unicode) -> List[ChangeSet]
++        return self.data['changes'].get(version, [])
++
++
++def setup(app):
++    # type: (Sphinx) -> Dict[unicode, Any]
++    app.add_domain(ChangeSetDomain)
++
++    return {
++        'version': 'builtin',
++        'env_version': 1,
++        'parallel_read_safe': True,
++        'parallel_write_safe': True,
++    }
+diff --git a/sphinx/environment/__init__.py b/sphinx/environment/__init__.py
+index 20ff9e336..6a44e16d5 100644
+--- a/sphinx/environment/__init__.py
++++ b/sphinx/environment/__init__.py
+@@ -186,9 +186,6 @@ def __init__(self, app=None):
+         self.indexentries = {}      # type: Dict[unicode, List[Tuple[unicode, unicode, unicode, unicode, unicode]]]  # NOQA
+                                     # docname -> list of
+                                     # (type, unicode, target, aliasname)
+-        self.versionchanges = {}    # type: Dict[unicode, List[Tuple[unicode, unicode, int, unicode, unicode, unicode]]]  # NOQA
+-                                    # version -> list of (type, docname,
+-                                    # lineno, module, descname, content)
+ 
+         # these map absolute path -> (docnames, unique filename)
+         self.images = FilenameUniqDict()    # type: FilenameUniqDict
+@@ -321,10 +318,6 @@ def clear_doc(self, docname):
+             self.reread_always.discard(docname)
+             self.included.discard(docname)
+ 
+-            for version, changes in self.versionchanges.items():
+-                new = [change for change in changes if change[1] != docname]
+-                changes[:] = new
+-
+         for domain in self.domains.values():
+             domain.clear_doc(docname)
+ 
+@@ -343,10 +336,6 @@ def merge_info_from(self, docnames, other, app):
+             if docname in other.included:
+                 self.included.add(docname)
+ 
+-        for version, changes in other.versionchanges.items():
+-            self.versionchanges.setdefault(version, []).extend(
+-                change for change in changes if change[1] in docnames)
+-
+         for domainname, domain in self.domains.items():
+             domain.merge_domaindata(docnames, other.domaindata[domainname])
+         app.emit('env-merge-info', self, docnames, other)
+@@ -571,13 +560,6 @@ def note_reread(self):
+         """
+         self.reread_always.add(self.docname)
+ 
+-    def note_versionchange(self, type, version, node, lineno):
+-        # type: (unicode, unicode, nodes.Node, int) -> None
+-        self.versionchanges.setdefault(version, []).append(
+-            (type, self.temp_data['docname'], lineno,
+-             self.ref_context.get('py:module'),
+-             self.temp_data.get('object'), node.astext()))
+-
+     def note_toctree(self, docname, toctreenode):
+         # type: (unicode, addnodes.toctree) -> None
+         """Note a TOC tree directive in a document and gather information about
+@@ -857,3 +839,21 @@ def topickle(self, filename):
+                       RemovedInSphinx30Warning)
+         with open(filename, 'wb') as f:
+             self.dump(self, f)
++
++    @property
++    def versionchanges(self):
++        # type: () -> Dict[unicode, List[Tuple[unicode, unicode, int, unicode, unicode, unicode]]]  # NOQA
++        warnings.warn('env.versionchanges() is deprecated. '
++                      'Please use ChangeSetDomain instead.',
++                      RemovedInSphinx30Warning)
++        return self.domaindata['changeset']['changes']
++
++    def note_versionchange(self, type, version, node, lineno):
++        # type: (unicode, unicode, nodes.Node, int) -> None
++        warnings.warn('env.note_versionchange() is deprecated. '
++                      'Please use ChangeSetDomain.note_changeset() instead.',
++                      RemovedInSphinx30Warning)
++        node['type'] = type
++        node['version'] = version
++        node.line = lineno
++        self.get_domain('changeset').note_changeset(node)  # type: ignore

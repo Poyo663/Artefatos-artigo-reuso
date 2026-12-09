@@ -1,0 +1,1009 @@
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index a5b34515..57ddbca3 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -574,213 +574,22 @@ class Runner:
+ 
+     Events flow through ic._event_queue via NodeRunner.
+     """
++    from .workflow import _node_runner_utils
+ 
+-    caller_ctx = context.get_current()
+-
+-    async def _run() -> AsyncGenerator[Event, None]:
+-      nonlocal invocation_id, new_message, session
+-      with _instrumentation.record_invocation(
+-          entrypoint_node=node or self.agent,
+-          conversation_id=session_id,
+-          run_config=run_config or RunConfig(),
+-      ):
+-        # 1. Setup
+-        if session is None:
+-          session = await self._get_or_create_session(
+-              user_id=user_id,
+-              session_id=session_id,
+-              get_session_config=(run_config or RunConfig()).get_session_config,
+-          )
+-
+-        # Validate and resolve resume inputs
+-        resume_inputs = self._extract_resume_inputs(new_message)
+-        self._validate_new_message(new_message, resume_inputs)
+-
+-        if not invocation_id and new_message:
+-          invocation_id = self._resolve_invocation_id_from_fr(
+-              session, new_message
+-          )
+-          if not invocation_id:
+-            active_scope = _find_active_task_scope(session)
+-            if active_scope:
+-              _, inv_id = active_scope
+-              invocation_id = inv_id
+-        elif invocation_id and new_message:
+-          # A caller-supplied id is reconciled against the responses rather
+-          # than trusted: resuming under an id that does not own the call
+-          # means the call is not found and the response is dropped, losing
+-          # the tool result. This is the same reconciliation the non-node
+-          # path performs, through the same helper, so a root LlmAgent gets
+-          # one answer no matter which path the runner picked for it.
+-          invocation_id = self._resolve_invocation_id(
+-              session, new_message, invocation_id
+-          )
+-
+-        ic = self._new_invocation_context(
+-            session,
+-            new_message=new_message,
+-            run_config=run_config or RunConfig(),
++    async with aclosing(
++        _node_runner_utils.run_node_async(
++            self,
++            user_id=user_id,
++            session_id=session_id,
+             invocation_id=invocation_id,
++            new_message=new_message,
++            state_delta=state_delta,
++            run_config=run_config,
++            yield_user_message=yield_user_message,
++            node=node,
++            session=session,
+         )
+-        if node and node is not self.agent:
+-          ic.agent = node
+-          self._restore_branch_from_history(
+-              ic, node, root=self.agent, invocation_id=invocation_id
+-          )
+-        ic._event_queue = asyncio.Queue()
+-
+-        # 2. Append user message to session and resolve node_input
+-        node_input = None
+-        if resume_inputs or invocation_id:
+-          # Resume: recover the original user content. new_message here is a
+-          # function response (or None), so it can't populate user_content.
+-          node_input = self._find_user_message_for_invocation(
+-              ic.session.events, ic.invocation_id
+-          )
+-          if node_input:
+-            ic.user_content = node_input
+-        if not node_input:
+-          # Fresh: use user message as node_input
+-          node_input = new_message
+-
+-        # Failures in the setup hooks below (on_user_message_callback, the
+-        # user-event session append, and before_run_callback) must also notify
+-        # on_run_error_callback: they are part of runner execution even though
+-        # they run before the main event loop. Notification-only; the original
+-        # exception is always re-raised, and after_run stays success-only.
+-        run_error = None
+-        try:
+-          try:
+-            # Run callbacks on user message
+-            if new_message:
+-              modified_user_message = (
+-                  await ic.plugin_manager.run_on_user_message_callback(
+-                      invocation_context=ic, user_message=new_message
+-                  )
+-              )
+-              if modified_user_message is not None:
+-                new_message = modified_user_message
+-                ic.user_content = new_message
+-
+-            # Append user message to session for history
+-            if new_message:
+-              user_event = await self._append_user_event(
+-                  ic, new_message, state_delta=state_delta
+-              )
+-              if yield_user_message and user_event:
+-                yield user_event
+-
+-            # Run before_run callbacks. A returned Content halts execution and ends
+-            # the run with that content (same contract as the non-workflow path).
+-            early_exit_result = await ic.plugin_manager.run_before_run_callback(
+-                invocation_context=ic
+-            )
+-            if isinstance(early_exit_result, types.Content):
+-              early_exit_event = Event(
+-                  invocation_id=ic.invocation_id,
+-                  author='model',
+-                  content=early_exit_result,
+-              )
+-              _apply_run_config_custom_metadata(early_exit_event, ic.run_config)
+-              if self._should_append_event(
+-                  early_exit_event, is_live_call=False
+-              ):
+-                await self.session_service.append_event(
+-                    session=ic.session,
+-                    event=early_exit_event,
+-                )
+-              yield early_exit_event
+-            else:
+-              # 3. Start root node in background
+-              from .agents.context import Context
+-              from .workflow._dynamic_node_scheduler import DynamicNodeScheduler
+-              from .workflow._errors import DynamicNodeFailError
+-              from .workflow._errors import NodeInterruptedError
+-              from .workflow._workflow import _LoopState
+-
+-              root_ctx = Context(ic)
+-              root_node = node or self.agent
+-              is_agent = isinstance(self.agent, BaseAgent)
+-              has_sub_agents = is_agent and bool(
+-                  getattr(self.agent, 'sub_agents', None)
+-              )
+-              use_scheduler = is_agent and has_sub_agents
+-
+-              # The root chat coordinator's isolation_scope stays None: its own
+-              # events (FCs, text, synthesized FRs from completed task
+-              # delegations) are also unscoped, so the content-builder's
+-              # isolation_scope filter lets the coordinator see all of them
+-              # across user turns. Task sub-agents are scoped under their
+-              # originating function-call id and so remain invisible to the
+-              # coordinator's view.
+-
+-              done_sentinel = object()
+-
+-              async def _drive_root_node() -> None:
+-                try:
+-                  if use_scheduler:
+-                    # Rehydration warning: DynamicNodeScheduler relies on session.events scanning.
+-                    # Stateful live EUC/LRO streams may rehydrate freshly if not yet persisted.
+-                    scheduler = DynamicNodeScheduler(state=_LoopState())
+-                    root_ctx._workflow_scheduler = scheduler
+-
+-                  try:
+-                    await root_ctx._run_node_internal(
+-                        root_node,
+-                        node_input=node_input,
+-                        resume_inputs=resume_inputs,
+-                    )
+-                  except NodeInterruptedError:
+-                    # The node was interrupted (e.g. for HITL).
+-                    pass
+-                  except DynamicNodeFailError as e:
+-                    raise e.error
+-                finally:
+-                  assert ic._event_queue is not None
+-                  await ic._event_queue.put((done_sentinel, None))
+-
+-              task = asyncio.create_task(_drive_root_node())
+-
+-              # 4. Main loop: consume events, persist, yield
+-              try:
+-                async with aclosing(
+-                    self._consume_event_queue(ic, done_sentinel)
+-                ) as agen:
+-                  async for event in agen:
+-                    yield event
+-              finally:
+-                # _cleanup_root_task re-raises a root-node Exception (if any) after
+-                # the event stream has drained.
+-                await self._cleanup_root_task(task, self.agent.name)
+-          except Exception as e:
+-            # An unhandled exception escaped runner execution. Notify plugins
+-            # (notification-only) and re-raise. after_run stays success-only.
+-            run_error = e
+-            await _notify_run_error(ic.plugin_manager, ic, e)
+-            raise
+-        finally:
+-          # Success path (also caller early-stop via GeneratorExit, which is not
+-          # an Exception): run after_run and compaction. _cleanup_root_task has
+-          # already run in the inner finally above when a root task was created.
+-          # A failure in this success cleanup (e.g. an after_run plugin raising,
+-          # which PluginManager surfaces as a RuntimeError) is itself an
+-          # unhandled runner error, so notify on_run_error_callback once and
+-          # re-raise. on_run_error is notification-only and never raises, so
+-          # there is no recursive notification.
+-          if run_error is None:
+-            try:
+-              await ic.plugin_manager.run_after_run_callback(
+-                  invocation_context=ic
+-              )
+-              await self._run_post_invocation_compaction(
+-                  session=session,
+-                  skip_token_compaction=ic.token_compaction_checked,
+-              )
+-            except Exception as e:
+-              await _notify_run_error(ic.plugin_manager, ic, e)
+-              raise
+-
+-    async with aclosing(_with_caller_context(_run(), caller_ctx)) as agen:
++    ) as agen:
+       async for event in agen:
+         yield event
+ 
+diff --git a/src/google/adk/workflow/_node_runner_utils.py b/src/google/adk/workflow/_node_runner_utils.py
+new file mode 100644
+index 00000000..06c4d4cd
+--- /dev/null
++++ b/src/google/adk/workflow/_node_runner_utils.py
+@@ -0,0 +1,265 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Private helper module for workflow and node execution in ADK."""
++
++from __future__ import annotations
++
++import asyncio
++from contextlib import aclosing
++import logging
++from typing import Any
++from typing import AsyncGenerator
++from typing import Optional
++from typing import TYPE_CHECKING
++
++from google.genai import types
++from opentelemetry import context
++
++from ..agents.base_agent import BaseAgent
++from ..agents.context import Context
++from ..agents.run_config import RunConfig
++from ..events.event import Event
++from ..sessions.session import Session
++from ..telemetry import _instrumentation
++from ..utils._runner_utils import _notify_run_error
++from ..utils._runner_utils import _with_caller_context
++from ._dynamic_node_scheduler import DynamicNodeScheduler
++from ._errors import DynamicNodeFailError
++from ._errors import NodeInterruptedError
++from ._workflow import _LoopState
++
++if TYPE_CHECKING:
++  from ..runners import Runner
++  from ._base_node import BaseNode
++
++logger = logging.getLogger("google_adk." + __name__)
++
++
++async def run_node_async(
++    runner: Runner,
++    *,
++    user_id: str,
++    session_id: str,
++    invocation_id: Optional[str] = None,
++    new_message: Optional[types.Content] = None,
++    state_delta: Optional[dict[str, Any]] = None,
++    run_config: Optional[RunConfig] = None,
++    yield_user_message: bool = False,
++    node: BaseNode | None = None,
++    session: Optional[Session] = None,
++) -> AsyncGenerator[Event, None]:
++  """Runs a BaseNode or Workflow in async mode."""
++  from ..runners import _apply_run_config_custom_metadata
++  from ..runners import _find_active_task_scope
++
++  caller_ctx = context.get_current()
++
++  async def _run() -> AsyncGenerator[Event, None]:
++    nonlocal invocation_id, new_message, session
++    with _instrumentation.record_invocation(
++        entrypoint_node=node or runner.agent,
++        conversation_id=session_id,
++        run_config=run_config or RunConfig(),
++    ):
++      # 1. Setup
++      if session is None:
++        session = await runner._get_or_create_session(  # pylint: disable=protected-access
++            user_id=user_id,
++            session_id=session_id,
++            get_session_config=(run_config or RunConfig()).get_session_config,
++        )
++
++      # Validate and resolve resume inputs
++      resume_inputs = runner._extract_resume_inputs(new_message)  # pylint: disable=protected-access
++      runner._validate_new_message(new_message, resume_inputs)  # pylint: disable=protected-access
++
++      if not invocation_id and new_message:
++        invocation_id = runner._resolve_invocation_id_from_fr(  # pylint: disable=protected-access
++            session, new_message
++        )
++        if not invocation_id:
++          active_scope = _find_active_task_scope(session)
++          if active_scope:
++            _, inv_id = active_scope
++            invocation_id = inv_id
++      elif invocation_id and new_message:
++        # A caller-supplied id is reconciled against the responses rather
++        # than trusted: resuming under an id that does not own the call
++        # means the call is not found and the response is dropped, losing
++        # the tool result. This is the same reconciliation the non-node
++        # path performs, through the same helper, so a root LlmAgent gets
++        # one answer no matter which path the runner picked for it.
++        invocation_id = runner._resolve_invocation_id(  # pylint: disable=protected-access
++            session, new_message, invocation_id
++        )
++
++      ic = runner._new_invocation_context(  # pylint: disable=protected-access
++          session,
++          new_message=new_message,
++          run_config=run_config or RunConfig(),
++          invocation_id=invocation_id,
++      )
++      if node and node is not runner.agent:
++        ic.agent = node
++        runner._restore_branch_from_history(  # pylint: disable=protected-access
++            ic, node, root=runner.agent, invocation_id=invocation_id
++        )
++      ic._event_queue = asyncio.Queue()  # pylint: disable=protected-access
++
++      # 2. Append user message to session and resolve node_input
++      node_input = None
++      if resume_inputs or invocation_id:
++        node_input = runner._find_user_message_for_invocation(  # pylint: disable=protected-access
++            ic.session.events, ic.invocation_id
++        )
++        if node_input:
++          ic.user_content = node_input
++      if not node_input:
++        node_input = new_message
++
++      # Failures in the setup hooks below (on_user_message_callback, the
++      # user-event session append, and before_run_callback) must also notify
++      # on_run_error_callback: they are part of runner execution even though
++      # they run before the main event loop. Notification-only; the original
++      # exception is always re-raised, and after_run stays success-only.
++      run_error = None
++      try:
++        try:
++          # Run callbacks on user message
++          if new_message:
++            modified_user_message = (
++                await ic.plugin_manager.run_on_user_message_callback(
++                    invocation_context=ic, user_message=new_message
++                )
++            )
++            if modified_user_message is not None:
++              new_message = modified_user_message
++              ic.user_content = new_message
++
++          # Append user message to session for history
++          if new_message:
++            user_event = await runner._append_user_event(  # pylint: disable=protected-access
++                ic, new_message, state_delta=state_delta
++            )
++            if yield_user_message and user_event:
++              yield user_event
++
++          # Run before_run callbacks. A returned Content halts execution and ends
++          # the run with that content (same contract as the non-workflow path).
++          early_exit_result = await ic.plugin_manager.run_before_run_callback(
++              invocation_context=ic
++          )
++          if isinstance(early_exit_result, types.Content):
++            early_exit_event = Event(
++                invocation_id=ic.invocation_id,
++                author="model",
++                content=early_exit_result,
++            )
++            _apply_run_config_custom_metadata(early_exit_event, ic.run_config)
++            if runner._should_append_event(  # pylint: disable=protected-access
++                early_exit_event, is_live_call=False
++            ):
++              await runner.session_service.append_event(
++                  session=ic.session,
++                  event=early_exit_event,
++              )
++            yield early_exit_event
++          else:
++            # 3. Start root node in background
++            root_ctx = Context(ic)
++            root_node = node or runner.agent
++            is_agent = isinstance(runner.agent, BaseAgent)
++            has_sub_agents = is_agent and bool(
++                getattr(runner.agent, "sub_agents", None)
++            )
++            use_scheduler = is_agent and has_sub_agents
++
++            # The root chat coordinator's isolation_scope stays None: its own
++            # events (FCs, text, synthesized FRs from completed task
++            # delegations) are also unscoped, so the content-builder's
++            # isolation_scope filter lets the coordinator see all of them
++            # across user turns. Task sub-agents are scoped under their
++            # originating function-call id and so remain invisible to the
++            # coordinator's view.
++
++            done_sentinel = object()
++
++            async def _drive_root_node() -> None:
++              try:
++                if use_scheduler:
++                  # Rehydration warning: DynamicNodeScheduler relies on session.events scanning.
++                  # Stateful live EUC/LRO streams may rehydrate freshly if not yet persisted.
++                  scheduler = DynamicNodeScheduler(state=_LoopState())
++                  root_ctx._workflow_scheduler = scheduler  # pylint: disable=protected-access
++
++                try:
++                  await root_ctx._run_node_internal(  # pylint: disable=protected-access
++                      root_node,
++                      node_input=node_input,
++                      resume_inputs=resume_inputs,
++                  )
++                except NodeInterruptedError:
++                  # The node was interrupted (e.g. for HITL).
++                  pass
++                except DynamicNodeFailError as e:
++                  raise e.error
++              finally:
++                assert ic._event_queue is not None  # pylint: disable=protected-access
++                await ic._event_queue.put((done_sentinel, None))  # pylint: disable=protected-access
++
++            task = asyncio.create_task(_drive_root_node())
++
++            # 4. Main loop: consume events, persist, yield
++            try:
++              async with aclosing(
++                  runner._consume_event_queue(ic, done_sentinel)  # pylint: disable=protected-access
++              ) as agen:
++                async for event in agen:
++                  yield event
++            finally:
++              # _cleanup_root_task re-raises a root-node Exception (if any) after
++              # the event stream has drained.
++              await runner._cleanup_root_task(task, runner.agent.name)  # pylint: disable=protected-access
++        except Exception as e:
++          # An unhandled exception escaped runner execution. Notify plugins
++          # (notification-only) and re-raise. after_run stays success-only.
++          run_error = e
++          await _notify_run_error(ic.plugin_manager, ic, e)
++          raise
++      finally:
++        # Success path (also caller early-stop via GeneratorExit, which is not
++        # an Exception): run after_run and compaction. _cleanup_root_task has
++        # already run in the inner finally above when a root task was created.
++        # A failure in this success cleanup (e.g. an after_run plugin raising,
++        # which PluginManager surfaces as a RuntimeError) is itself an
++        # unhandled runner error, so notify on_run_error_callback once and
++        # re-raise. on_run_error is notification-only and never raises, so
++        # there is no recursive notification.
++        if run_error is None:
++          try:
++            await ic.plugin_manager.run_after_run_callback(
++                invocation_context=ic
++            )
++            await runner._run_post_invocation_compaction(  # pylint: disable=protected-access
++                session=session,
++                skip_token_compaction=ic.token_compaction_checked,
++            )
++          except Exception as e:
++            await _notify_run_error(ic.plugin_manager, ic, e)
++            raise
++
++  async with aclosing(_with_caller_context(_run(), caller_ctx)) as agen:
++    async for event in agen:
++      yield event
+diff --git a/tests/unittests/test_runners.py b/tests/unittests/test_runners.py
+index f2dcffdf..9795560f 100644
+--- a/tests/unittests/test_runners.py
++++ b/tests/unittests/test_runners.py
+@@ -2775,55 +2775,26 @@ async def test_run_async_does_not_leak_context_base_agent():
+ 
+ 
+ @pytest.mark.asyncio
+-async def test_run_node_async_does_not_leak_context():
+-  """Caller OpenTelemetry context is preserved during _run_node_async iteration."""
+-  from typing import Any
+-
+-  from google.adk.agents.context import Context
+-  from google.adk.workflow._base_node import BaseNode
+-  from opentelemetry import context as otel_context
+-
+-  class _TestEchoNode(BaseNode):
+-
+-    async def _run_impl(
+-        self, *, ctx: Context, node_input: Any
+-    ) -> AsyncGenerator[Any, None]:
+-      yield "echo"
++async def test_run_node_async_forwards_to_node_runner_utils():
++  """Runner._run_node_async delegates to _node_runner_utils.run_node_async."""
++  from google.adk.workflow import _node_runner_utils
+ 
+-  session_service = InMemorySessionService()
+   runner = Runner(
+-      app_name=TEST_APP_ID,
+-      node=_TestEchoNode(name="test_node"),
+-      session_service=session_service,
+-      artifact_service=InMemoryArtifactService(),
+-      auto_create_session=True,
++      app_name="test_app",
++      agent=MockLlmAgent("root_agent"),
++      session_service=InMemorySessionService(),
+   )
++  with mock.patch.object(_node_runner_utils, "run_node_async") as mock_run:
+ 
+-  test_key = otel_context.create_key("test_key_run_node_async")
+-  token = otel_context.attach(
+-      otel_context.set_value(test_key, "caller_val_run_node_async")
+-  )
+-  caller_ctx = otel_context.get_current()
+-  try:
++    async def _dummy(*args, **kwargs):
++      if False:
++        yield
++
++    mock_run.return_value = _dummy()
+     events = []
+-    async with aclosing(
+-        runner._run_node_async(
+-            user_id=TEST_USER_ID,
+-            session_id=TEST_SESSION_ID,
+-            new_message=types.Content(
+-                role="user", parts=[types.Part(text="hello")]
+-            ),
+-            yield_user_message=True,
+-        )
+-    ) as agen:
+-      async for event in agen:
+-        assert otel_context.get_current() == caller_ctx
+-        assert otel_context.get_value(test_key) == "caller_val_run_node_async"
+-        events.append(event)
+-    assert events
+-    assert otel_context.get_current() == caller_ctx
+-  finally:
+-    otel_context.detach(token)
++    async for e in runner._run_node_async(user_id="u", session_id="s"):
++      events.append(e)
++    mock_run.assert_called_once()
+ 
+ 
+ @pytest.mark.asyncio
+@@ -3628,92 +3599,5 @@ async def test_resolve_invocation_id_accepts_responses_from_one_invocation():
+   assert runner._resolve_invocation_id(session, both, None) == "inv_a"
+ 
+ 
+-@pytest.mark.asyncio
+-async def test_run_node_prefers_the_response_owner_over_a_supplied_invocation_id():
+-  """A caller-supplied invocation id is reconciled against the response.
+-
+-  Resuming under an id that does not own the call means the call is not found
+-  and the tool result is discarded. `run_async` already prefers the response's
+-  own invocation; the node path must agree.
+-  """
+-  session_service = InMemorySessionService()
+-  node_agent = MockLlmAgent("solo")
+-  runner = Runner(
+-      app=App(name="test_app", root_agent=node_agent),
+-      session_service=session_service,
+-  )
+-  session = await session_service.create_session(
+-      app_name="test_app", user_id="u", session_id="s"
+-  )
+-  await session_service.append_event(
+-      session,
+-      Event(
+-          invocation_id="inv_real",
+-          author="solo",
+-          content=types.Content(parts=[_fc_part("t", "fc-1")]),
+-      ),
+-  )
+-
+-  used: dict[str, str] = {}
+-  original = runner._new_invocation_context
+-
+-  def _capture(*args, **kwargs):
+-    ctx = original(*args, **kwargs)
+-    used.setdefault("invocation_id", ctx.invocation_id)
+-    return ctx
+-
+-  runner._new_invocation_context = _capture
+-
+-  async for _ in runner._run_node_async(
+-      user_id="u",
+-      session_id="s",
+-      invocation_id="inv_wrong",
+-      new_message=types.Content(role="user", parts=[_fr_part("t", "fc-1")]),
+-      node=node_agent,
+-  ):
+-    pass
+-
+-  assert used["invocation_id"] == "inv_real"
+-
+-
+-@pytest.mark.asyncio
+-async def test_run_node_rejects_responses_straddling_two_invocations():
+-  """A supplied id does not buy leniency the no-id path does not give.
+-
+-  Taking only the first response's owner would silently resume under one
+-  invocation and discard the other tool result.
+-  """
+-  session_service = InMemorySessionService()
+-  node_agent = MockLlmAgent("solo")
+-  runner = Runner(
+-      app=App(name="test_app", root_agent=node_agent),
+-      session_service=session_service,
+-  )
+-  session = await session_service.create_session(
+-      app_name="test_app", user_id="u", session_id="s"
+-  )
+-  for invocation_id, call_id in (("inv_a", "fc-1"), ("inv_b", "fc-2")):
+-    await session_service.append_event(
+-        session,
+-        Event(
+-            invocation_id=invocation_id,
+-            author="solo",
+-            content=types.Content(parts=[_fc_part("t", call_id)]),
+-        ),
+-    )
+-
+-  with pytest.raises(ValueError, match="multiple"):
+-    async for _ in runner._run_node_async(
+-        user_id="u",
+-        session_id="s",
+-        invocation_id="inv_wrong",
+-        new_message=types.Content(
+-            role="user", parts=[_fr_part("t", "fc-1"), _fr_part("t", "fc-2")]
+-        ),
+-        node=node_agent,
+-    ):
+-      pass
+-
+-
+ if __name__ == "__main__":
+   pytest.main([__file__])
+diff --git a/tests/unittests/workflow/test_node_runner_utils.py b/tests/unittests/workflow/test_node_runner_utils.py
+new file mode 100644
+index 00000000..784f9c1a
+--- /dev/null
++++ b/tests/unittests/workflow/test_node_runner_utils.py
+@@ -0,0 +1,333 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Unit tests for _node_runner_utils helper module."""
++
++from __future__ import annotations
++
++from contextlib import aclosing
++from typing import Any
++from typing import AsyncGenerator
++
++from google.adk.agents.base_agent import BaseAgent
++from google.adk.agents.context import Context
++from google.adk.agents.invocation_context import InvocationContext
++from google.adk.agents.llm_agent import LlmAgent
++from google.adk.apps.app import App
++from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
++from google.adk.events.event import Event
++from google.adk.plugins.base_plugin import BasePlugin
++from google.adk.runners import Runner
++from google.adk.sessions.in_memory_session_service import InMemorySessionService
++from google.adk.workflow import _node_runner_utils
++from google.adk.workflow._base_node import BaseNode
++from google.genai import types
++from opentelemetry import context as otel_context
++import pytest
++
++
++def _fc_part(name: str, id_: str) -> types.Part:
++  return types.Part(
++      function_call=types.FunctionCall(name=name, id=id_, args={})
++  )
++
++
++def _fr_part(name: str, id_: str) -> types.Part:
++  return types.Part(
++      function_response=types.FunctionResponse(name=name, id=id_, response={})
++  )
++
++
++class _SimpleTestNode(BaseNode):
++
++  def __init__(self, name: str = "simple_node"):
++    super().__init__(name=name)
++
++  async def _run_impl(
++      self, *, ctx: Context, node_input: Any
++  ) -> AsyncGenerator[Event, None]:
++    yield Event(
++        author=self.name,
++        content=types.Content(
++            role="model", parts=[types.Part(text="node response")]
++        ),
++    )
++
++
++class _MockLlmAgent(LlmAgent):
++  """Mock LLM agent for unit testing."""
++
++  def __init__(self, name: str):
++    super().__init__(name=name, model="gemini-1.5-pro", sub_agents=[])
++
++  async def _run_async_impl(
++      self, invocation_context: InvocationContext
++  ) -> AsyncGenerator[Event, None]:
++    yield Event(
++        invocation_id=invocation_context.invocation_id,
++        author=self.name,
++        content=types.Content(
++            role="model", parts=[types.Part(text="Test LLM response")]
++        ),
++    )
++
++
++class _FailingTestNode(BaseNode):
++
++  def __init__(self, name: str = "failing_node"):
++    super().__init__(name=name)
++
++  async def _run_impl(
++      self, *, ctx: Context, node_input: Any
++  ) -> AsyncGenerator[Event, None]:
++    raise RuntimeError("node boom")
++    yield  # pylint: disable=unreachable
++
++
++async def test_run_node_async_executes_node_and_yields_events():
++  """Executing a node via run_node_async streams its emitted events."""
++  session_service = InMemorySessionService()
++  node = _SimpleTestNode("test_node")
++  app = App(name="test_app", root_agent=BaseAgent(name="root_agent"))
++  runner = Runner(app=app, session_service=session_service)
++
++  session = await session_service.create_session(
++      app_name="test_app", user_id="user_1", session_id="session_1"
++  )
++
++  events = []
++  async for event in _node_runner_utils.run_node_async(
++      runner,
++      user_id="user_1",
++      session_id="session_1",
++      node=node,
++      session=session,
++      new_message=types.Content(
++          role="user", parts=[types.Part.from_text(text="hello")]
++      ),
++  ):
++    events.append(event)
++
++  assert len(events) == 1
++  assert events[0].author == "test_node"
++  assert events[0].content.parts[0].text == "node response"
++
++
++async def test_run_node_async_halts_on_early_exit_from_plugin():
++  """Returning Content from before_run_callback halts execution early."""
++  session_service = InMemorySessionService()
++  node = _SimpleTestNode("test_node")
++
++  class EarlyExitPlugin(BasePlugin):
++
++    def __init__(self):
++      super().__init__(name="early_exit")
++
++    async def before_run_callback(
++        self, *, invocation_context: InvocationContext
++    ) -> types.Content | None:
++      return types.Content(
++          role="model", parts=[types.Part(text="blocked by safety")]
++      )
++
++  app = App(
++      name="test_app",
++      root_agent=BaseAgent(name="root_agent"),
++      plugins=[EarlyExitPlugin()],
++  )
++  runner = Runner(app=app, session_service=session_service)
++
++  session = await session_service.create_session(
++      app_name="test_app", user_id="user_1", session_id="session_1"
++  )
++
++  events = []
++  async for event in _node_runner_utils.run_node_async(
++      runner,
++      user_id="user_1",
++      session_id="session_1",
++      node=node,
++      session=session,
++  ):
++    events.append(event)
++
++  assert len(events) == 1
++  assert events[0].author == "model"
++  assert events[0].content.parts[0].text == "blocked by safety"
++
++
++async def test_run_node_async_notifies_plugins_on_failure():
++  """An unhandled error in node execution notifies error plugins before re-raising."""
++  session_service = InMemorySessionService()
++  node = _FailingTestNode("failing_node")
++
++  error_notified = []
++
++  class ErrorTrackingPlugin(BasePlugin):
++
++    def __init__(self):
++      super().__init__(name="error_tracker")
++
++    async def on_run_error_callback(
++        self, *, invocation_context: InvocationContext, error: Exception
++    ) -> None:
++      error_notified.append(error)
++
++  app = App(
++      name="test_app",
++      root_agent=BaseAgent(name="root_agent"),
++      plugins=[ErrorTrackingPlugin()],
++  )
++  runner = Runner(app=app, session_service=session_service)
++
++  session = await session_service.create_session(
++      app_name="test_app", user_id="user_1", session_id="session_1"
++  )
++
++  with pytest.raises(RuntimeError, match="node boom"):
++    async for _ in _node_runner_utils.run_node_async(
++        runner,
++        user_id="user_1",
++        session_id="session_1",
++        node=node,
++        session=session,
++    ):
++      pass
++
++  assert len(error_notified) == 1
++  assert str(error_notified[0]) == "node boom"
++
++
++async def test_run_node_async_does_not_leak_context():
++  """Caller OpenTelemetry context is preserved during run_node_async iteration."""
++
++  class _TestEchoNode(BaseNode):
++
++    async def _run_impl(
++        self, *, ctx: Context, node_input: Any
++    ) -> AsyncGenerator[Any, None]:
++      yield "echo"
++
++  session_service = InMemorySessionService()
++  runner = Runner(
++      app_name="test_app",
++      node=_TestEchoNode(name="test_node"),
++      session_service=session_service,
++      artifact_service=InMemoryArtifactService(),
++      auto_create_session=True,
++  )
++
++  test_key = otel_context.create_key("test_key_run_node_async")
++  token = otel_context.attach(
++      otel_context.set_value(test_key, "caller_val_run_node_async")
++  )
++  caller_ctx = otel_context.get_current()
++  try:
++    events = []
++    async with aclosing(
++        _node_runner_utils.run_node_async(
++            runner,
++            user_id="user_1",
++            session_id="session_1",
++            new_message=types.Content(
++                role="user", parts=[types.Part(text="hello")]
++            ),
++            yield_user_message=True,
++        )
++    ) as agen:
++      async for event in agen:
++        assert otel_context.get_current() == caller_ctx
++        events.append(event)
++    assert otel_context.get_current() == caller_ctx
++    assert len(events) == 2
++  finally:
++    otel_context.detach(token)
++
++
++async def test_run_node_async_prefers_response_owner_over_supplied_invocation_id():
++  """A caller-supplied invocation id is reconciled against the response."""
++  session_service = InMemorySessionService()
++  node_agent = _MockLlmAgent("solo")
++  runner = Runner(
++      app=App(name="test_app", root_agent=node_agent),
++      session_service=session_service,
++  )
++  session = await session_service.create_session(
++      app_name="test_app", user_id="u", session_id="s"
++  )
++  await session_service.append_event(
++      session,
++      Event(
++          invocation_id="inv_real",
++          author="solo",
++          content=types.Content(parts=[_fc_part("t", "fc-1")]),
++      ),
++  )
++
++  used: dict[str, str] = {}
++  original = runner._new_invocation_context
++
++  def _capture(*args, **kwargs):
++    ctx = original(*args, **kwargs)
++    used.setdefault("invocation_id", ctx.invocation_id)
++    return ctx
++
++  runner._new_invocation_context = _capture
++
++  async for _ in _node_runner_utils.run_node_async(
++      runner,
++      user_id="u",
++      session_id="s",
++      invocation_id="inv_wrong",
++      new_message=types.Content(role="user", parts=[_fr_part("t", "fc-1")]),
++      node=node_agent,
++  ):
++    pass
++
++  assert used["invocation_id"] == "inv_real"
++
++
++async def test_run_node_async_rejects_responses_straddling_two_invocations():
++  """A supplied id does not allow resuming responses from multiple invocations."""
++  session_service = InMemorySessionService()
++  node_agent = _MockLlmAgent("solo")
++  runner = Runner(
++      app=App(name="test_app", root_agent=node_agent),
++      session_service=session_service,
++  )
++  session = await session_service.create_session(
++      app_name="test_app", user_id="u", session_id="s"
++  )
++  for invocation_id, call_id in (("inv_a", "fc-1"), ("inv_b", "fc-2")):
++    await session_service.append_event(
++        session,
++        Event(
++            invocation_id=invocation_id,
++            author="solo",
++            content=types.Content(parts=[_fc_part("t", call_id)]),
++        ),
++    )
++
++  with pytest.raises(ValueError, match="multiple"):
++    async for _ in _node_runner_utils.run_node_async(
++        runner,
++        user_id="u",
++        session_id="s",
++        invocation_id="inv_wrong",
++        new_message=types.Content(
++            role="user", parts=[_fr_part("t", "fc-1"), _fr_part("t", "fc-2")]
++        ),
++        node=node_agent,
++    ):
++      pass

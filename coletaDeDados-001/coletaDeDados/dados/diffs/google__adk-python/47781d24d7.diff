@@ -1,0 +1,546 @@
+diff --git a/src/google/adk/agents/invocation_context.py b/src/google/adk/agents/invocation_context.py
+index 55b6e7bb..b332af8b 100644
+--- a/src/google/adk/agents/invocation_context.py
++++ b/src/google/adk/agents/invocation_context.py
+@@ -570,38 +570,6 @@ class InvocationContext(BaseModel):
+ 
+     return False
+ 
+-  # TODO: Move this method from invocation_context to a dedicated module.
+-  def _find_matching_function_call(
+-      self, function_response_event: Event
+-  ) -> Event | None:
+-    """Finds the function call event in the current invocation that matches the function response id."""
+-    from ..flows.llm_flows.functions import find_event_by_function_call_id
+-
+-    function_responses = function_response_event.get_function_responses()
+-    if not function_responses:
+-      return None
+-
+-    events = self._get_events(current_invocation=True)
+-    if events and events[-1].id == function_response_event.id:
+-      search_space = events[:-1]
+-    else:
+-      search_space = events
+-
+-    function_response_id = function_responses[0].id
+-    if not function_response_id:
+-      return None
+-    return find_event_by_function_call_id(search_space, function_response_id)
+-
+-  def stamp_event_branch_context(self, event: Event) -> None:
+-    """Stamps the event with the branch and isolation scope of its matching function call."""
+-    if function_call := self._find_matching_function_call(event):
+-      event.branch = function_call.branch
+-      if (
+-          event.isolation_scope is None
+-          and function_call.isolation_scope is not None
+-      ):
+-        event.isolation_scope = function_call.isolation_scope
+-
+ 
+ def new_invocation_context_id() -> str:
+   return "e-" + platform_uuid.new_uuid()
+diff --git a/src/google/adk/agents/llm_agent.py b/src/google/adk/agents/llm_agent.py
+index 97fe380f..c6aeea82 100644
+--- a/src/google/adk/agents/llm_agent.py
++++ b/src/google/adk/agents/llm_agent.py
+@@ -42,6 +42,7 @@ from ..code_executors.base_code_executor import BaseCodeExecutor
+ from ..events.event import Event
+ from ..flows.llm_flows.auto_flow import AutoFlow
+ from ..flows.llm_flows.base_llm_flow import BaseLlmFlow
++from ..flows.llm_flows.functions import find_matching_function_call
+ from ..flows.llm_flows.single_flow import SingleFlow
+ from ..models.base_llm import BaseLlm
+ from ..models.llm_request import LlmRequest
+@@ -983,7 +984,9 @@ class LlmAgent(BaseAgent, abc.ABC):
+ 
+     # Last event is from user or another agent.
+     if last_event.author == 'user':
+-      function_call_event = ctx._find_matching_function_call(last_event)
++      function_call_event = find_matching_function_call(
++          ctx._get_events(current_invocation=True), last_event
++      )
+       if not function_call_event:
+         raise ValueError(
+             'No agent to transfer to for resuming agent from function response'
+diff --git a/src/google/adk/flows/llm_flows/functions.py b/src/google/adk/flows/llm_flows/functions.py
+index eb1e7425..ecc38968 100644
+--- a/src/google/adk/flows/llm_flows/functions.py
++++ b/src/google/adk/flows/llm_flows/functions.py
+@@ -337,17 +337,28 @@ def _collect_function_call_ids(events: list[Event]) -> set[str]:
+ 
+ def find_matching_function_call(
+     events: list[Event],
++    function_response_event: Optional[Event] = None,
+ ) -> Optional[Event]:
+-  """Finds the function call event that matches the function response id of the last event."""
++  """Finds the function call event that matches the function response id."""
+   if not events:
+     return None
+ 
+-  last_event = events[-1]
+-  function_responses = last_event.get_function_responses()
++  target_response_event = (
++      function_response_event
++      if function_response_event is not None
++      else events[-1]
++  )
++  function_responses = target_response_event.get_function_responses()
+   if not function_responses:
+     return None
+ 
+   function_call_id = function_responses[0].id
+-  if function_call_id is None:
++  if not function_call_id:
+     return None
+-  return find_event_by_function_call_id(events[:-1], function_call_id)
++
++  if events and events[-1].id == target_response_event.id:
++    search_space = events[:-1]
++  else:
++    search_space = events
++
++  return find_event_by_function_call_id(search_space, function_call_id)
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index 55f26166..9b69dad4 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -52,6 +52,7 @@ from .errors.session_not_found_error import SessionNotFoundError
+ from .events.event import Event
+ from .events.event_actions import EventActions
+ from .flows.llm_flows import contents
++from .flows.llm_flows.functions import find_matching_function_call as _find_matching_function_call
+ from .live import _runner_utils as _live_runner_utils
+ from .live.live_request_queue import LiveRequestQueue
+ from .memory.base_memory_service import BaseMemoryService
+@@ -176,6 +177,19 @@ def _can_transfer_between_agents(root: Any) -> bool:
+   return _agent_router.can_transfer_between_agents(root)
+ 
+ 
++def _stamp_event_branch_context(ic: InvocationContext, event: Event) -> None:
++  """Stamps the event with the branch and isolation scope of its matching function call."""
++  if function_call := _find_matching_function_call(
++      ic._get_events(current_invocation=True), event
++  ):
++    event.branch = function_call.branch
++    if (
++        event.isolation_scope is None
++        and function_call.isolation_scope is not None
++    ):
++      event.isolation_scope = function_call.isolation_scope
++
++
+ class Runner:
+   """The Runner class is used to run agents.
+ 
+@@ -701,7 +715,7 @@ class Runner:
+       if active_scope is not None:
+         event.isolation_scope, _ = active_scope
+     _apply_run_config_custom_metadata(event, ic.run_config)
+-    ic.stamp_event_branch_context(event)
++    _stamp_event_branch_context(ic, event)
+     return await self.session_service.append_event(
+         session=ic.session, event=event
+     )
+@@ -735,7 +749,7 @@ class Runner:
+       if active_scope is not None:
+         event.isolation_scope, _ = active_scope
+     _apply_run_config_custom_metadata(event, ic.run_config)
+-    ic.stamp_event_branch_context(event)
++    _stamp_event_branch_context(ic, event)
+     return await self.session_service.append_event(
+         session=ic.session, event=event
+     )
+@@ -1586,7 +1600,7 @@ class Runner:
+           content=new_message,
+       )
+     _apply_run_config_custom_metadata(event, invocation_context.run_config)
+-    invocation_context.stamp_event_branch_context(event)
++    _stamp_event_branch_context(invocation_context, event)
+ 
+     await self.session_service.append_event(
+         session=invocation_context.session, event=event
+diff --git a/tests/unittests/agents/test_invocation_context.py b/tests/unittests/agents/test_invocation_context.py
+index 76ef6214..11420633 100644
+--- a/tests/unittests/agents/test_invocation_context.py
++++ b/tests/unittests/agents/test_invocation_context.py
+@@ -530,212 +530,6 @@ class TestInvocationContextWithAppResumablity:
+     assert 'sub_sub_agent_1' not in invocation_context.end_of_agents
+ 
+ 
+-class TestFindMatchingFunctionCall:
+-  """Test suite for find_matching_function_call."""
+-
+-  @pytest.fixture
+-  def test_invocation_context(self):
+-    """Create a mock invocation context for testing."""
+-
+-    def _create_invocation_context(events):
+-      return InvocationContext(
+-          session_service=Mock(spec=BaseSessionService),
+-          agent=Mock(spec=BaseAgent, name='agent'),
+-          invocation_id='inv_1',
+-          session=Mock(spec=Session, events=events),
+-      )
+-
+-    return _create_invocation_context
+-
+-  def test_find_matching_function_call_found(self, test_invocation_context):
+-    """Tests that a matching function call is found."""
+-    fc = Part.from_function_call(name='some_tool', args={})
+-    fc.function_call.id = 'test_function_call_id'
+-    fc_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=testing_utils.ModelContent([fc]),
+-    )
+-    fr = Part.from_function_response(
+-        name='some_tool', response={'result': 'ok'}
+-    )
+-    fr.function_response.id = 'test_function_call_id'
+-    fr_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=Content(role='user', parts=[fr]),
+-    )
+-    invocation_context = test_invocation_context([fc_event, fr_event])
+-    matching_fc_event = invocation_context._find_matching_function_call(
+-        fr_event
+-    )
+-    assert testing_utils.simplify_content(
+-        matching_fc_event.content
+-    ) == testing_utils.simplify_content(fc_event.content)
+-
+-  def test_find_matching_function_call_not_found(self, test_invocation_context):
+-    """Tests that no matching function call is returned if id doesn't match."""
+-    fc = Part.from_function_call(name='some_tool', args={})
+-    fc.function_call.id = 'another_function_call_id'
+-    fc_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=testing_utils.ModelContent([fc]),
+-    )
+-    fr = Part.from_function_response(
+-        name='some_tool', response={'result': 'ok'}
+-    )
+-    fr.function_response.id = 'test_function_call_id'
+-    fr_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=Content(role='user', parts=[fr]),
+-    )
+-    invocation_context = test_invocation_context([fc_event, fr_event])
+-    match = invocation_context._find_matching_function_call(fr_event)
+-    assert match is None
+-
+-  def test_find_matching_function_call_no_call_events(
+-      self, test_invocation_context
+-  ):
+-    """Tests that no matching function call is returned if there are no call events."""
+-    fr = Part.from_function_response(
+-        name='some_tool', response={'result': 'ok'}
+-    )
+-    fr.function_response.id = 'test_function_call_id'
+-    fr_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=Content(role='user', parts=[fr]),
+-    )
+-    invocation_context = test_invocation_context([fr_event])
+-    match = invocation_context._find_matching_function_call(fr_event)
+-    assert match is None
+-
+-  def test_find_matching_function_call_no_response_in_event(
+-      self, test_invocation_context
+-  ):
+-    """Tests result is None if function_response_event has no function response."""
+-    fr_event_no_fr = Event(
+-        author='agent',
+-        content=Content(role='user', parts=[Part(text='user message')]),
+-    )
+-    fc = Part.from_function_call(name='some_tool', args={})
+-    fc.function_call.id = 'test_function_call_id'
+-    fc_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=testing_utils.ModelContent([fc]),
+-    )
+-    fr = Part.from_function_response(
+-        name='some_tool', response={'result': 'ok'}
+-    )
+-    fr.function_response.id = 'test_function_call_id'
+-    fr_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=Content(role='user', parts=[Part(text='user message')]),
+-    )
+-    invocation_context = test_invocation_context([fc_event, fr_event])
+-    match = invocation_context._find_matching_function_call(fr_event_no_fr)
+-    assert match is None
+-
+-  def test_stamp_event_branch_context_preserves_isolation_scope(
+-      self, test_invocation_context
+-  ):
+-    """Tests stamp_event_branch_context does not overwrite existing isolation_scope with None."""
+-    fc = Part.from_function_call(name='some_tool', args={})
+-    fc.function_call.id = 'test_function_call_id'
+-    fc_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        branch='root@1',
+-        isolation_scope=None,  # Coordinator FC has None scope
+-        content=testing_utils.ModelContent([fc]),
+-    )
+-    fr = Part.from_function_response(
+-        name='some_tool', response={'result': 'ok'}
+-    )
+-    fr.function_response.id = 'test_function_call_id'
+-    fr_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        isolation_scope='task_123',  # Pre-populated active task scope
+-        content=Content(role='user', parts=[fr]),
+-    )
+-    invocation_context = test_invocation_context([fc_event, fr_event])
+-
+-    invocation_context.stamp_event_branch_context(fr_event)
+-    assert fr_event.branch == 'root@1'
+-    assert fr_event.isolation_scope == 'task_123'
+-
+-  def test_stamp_event_branch_context_does_not_overwrite_existing_scope(
+-      self, test_invocation_context
+-  ):
+-    """Tests stamp_event_branch_context does not overwrite existing isolation_scope if set."""
+-    fc = Part.from_function_call(name='some_tool', args={})
+-    fc.function_call.id = 'test_function_call_id'
+-    fc_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        branch='root@1',
+-        isolation_scope='task_456',  # Function call has isolation scope
+-        content=testing_utils.ModelContent([fc]),
+-    )
+-    fr = Part.from_function_response(
+-        name='some_tool', response={'result': 'ok'}
+-    )
+-    fr.function_response.id = 'test_function_call_id'
+-    fr_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        isolation_scope='task_123',  # Pre-populated active task scope
+-        content=Content(role='user', parts=[fr]),
+-    )
+-    invocation_context = test_invocation_context([fc_event, fr_event])
+-
+-    invocation_context.stamp_event_branch_context(fr_event)
+-    assert fr_event.branch == 'root@1'
+-    assert fr_event.isolation_scope == 'task_123'
+-
+-  def test_find_matching_function_call_when_response_is_not_last_event(
+-      self, test_invocation_context
+-  ):
+-    """Tests that matching function call is found even when response is not the last event in history."""
+-    fc = Part.from_function_call(name='some_tool', args={})
+-    fc.function_call.id = 'test_function_call_id'
+-    fc_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=testing_utils.ModelContent([fc]),
+-    )
+-    fr = Part.from_function_response(
+-        name='some_tool', response={'result': 'ok'}
+-    )
+-    fr.function_response.id = 'test_function_call_id'
+-    fr_event = Event(
+-        invocation_id='inv_1',
+-        author='agent',
+-        content=Content(role='user', parts=[fr]),
+-    )
+-    # Add a subsequent event to the history so that fr_event is NOT the last one
+-    subsequent_event = Event(
+-        invocation_id='inv_1',
+-        author='user',
+-        content=Content(role='user', parts=[Part(text='next user message')]),
+-    )
+-    invocation_context = test_invocation_context(
+-        [fc_event, fr_event, subsequent_event]
+-    )
+-
+-    matching_fc_event = invocation_context._find_matching_function_call(
+-        fr_event
+-    )
+-    assert testing_utils.simplify_content(
+-        matching_fc_event.content
+-    ) == testing_utils.simplify_content(fc_event.content)
+-
+-
+ class TestIncrementLlmCallCount:
+   """Test suite for InvocationContext.increment_llm_call_count."""
+ 
+diff --git a/tests/unittests/flows/llm_flows/test_functions_simple.py b/tests/unittests/flows/llm_flows/test_functions_simple.py
+index 2ecd4048..9366fd0b 100644
+--- a/tests/unittests/flows/llm_flows/test_functions_simple.py
++++ b/tests/unittests/flows/llm_flows/test_functions_simple.py
+@@ -415,6 +415,70 @@ def test_find_function_call_event_multiple_function_responses():
+   assert result == call_event1  # First match (func_123)
+ 
+ 
++def test_find_matching_function_call_with_explicit_response_event():
++  """Test when function_response_event is explicitly provided."""
++  function_call = types.FunctionCall(id='func_123', name='test_func', args={})
++  function_response = types.FunctionResponse(
++      id='func_123', name='test_func', response={}
++  )
++
++  call_event = Event(
++      invocation_id='inv1',
++      author='agent1',
++      content=types.Content(
++          role='model', parts=[types.Part(function_call=function_call)]
++      ),
++  )
++  response_event = Event(
++      invocation_id='inv2',
++      author='user',
++      content=types.Content(
++          role='user', parts=[types.Part(function_response=function_response)]
++      ),
++  )
++  subsequent_event = Event(
++      invocation_id='inv3',
++      author='user',
++      content=types.Content(
++          role='user', parts=[types.Part(text='subsequent message')]
++      ),
++  )
++
++  events = [call_event, response_event, subsequent_event]
++
++  result = find_matching_function_call(
++      events, function_response_event=response_event
++  )
++  assert result == call_event
++
++
++def test_find_matching_function_call_empty_response_id_returns_none():
++  """Test that an empty function response ID returns None without searching."""
++  function_call = types.FunctionCall(id='', name='test_func', args={})
++  function_response = types.FunctionResponse(
++      id='', name='test_func', response={}
++  )
++
++  call_event = Event(
++      invocation_id='inv1',
++      author='agent1',
++      content=types.Content(
++          role='model', parts=[types.Part(function_call=function_call)]
++      ),
++  )
++  response_event = Event(
++      invocation_id='inv2',
++      author='user',
++      content=types.Content(
++          role='user', parts=[types.Part(function_response=function_response)]
++      ),
++  )
++
++  events = [call_event, response_event]
++  result = find_matching_function_call(events)
++  assert result is None
++
++
+ @pytest.mark.asyncio
+ async def test_function_call_args_not_modified():
+   """Test that function_call.args is not modified when making a copy."""
+diff --git a/tests/unittests/test_runners.py b/tests/unittests/test_runners.py
+index 7e8f70fd..bda53f81 100644
+--- a/tests/unittests/test_runners.py
++++ b/tests/unittests/test_runners.py
+@@ -3131,9 +3131,9 @@ async def test_append_user_event_leaves_root_context_branch_alone():
+ 
+   # Stamping is what puts a child branch on the event; the root must not follow.
+   with mock.patch.object(
+-      InvocationContext,
+-      "stamp_event_branch_context",
+-      lambda self, event: setattr(event, "branch", "coordinator@1.tool@2"),
++      runners,
++      "_stamp_event_branch_context",
++      lambda ic, event: setattr(event, "branch", "coordinator@1.tool@2"),
+   ):
+     event = await runner._append_user_event(
+         ic, types.Content(parts=[types.Part.from_text(text="hi")])
+@@ -4310,5 +4310,73 @@ def test_run_sync_early_break_executes_after_run_plugin():
+   assert after_run_called is True
+ 
+ 
++def test_stamp_event_branch_context_preserves_isolation_scope():
++  """Tests _stamp_event_branch_context does not overwrite existing isolation_scope with None."""
++  fc = types.Part.from_function_call(name="some_tool", args={})
++  fc.function_call.id = "test_function_call_id"
++  fc_event = Event(
++      invocation_id="inv_1",
++      author="agent",
++      branch="root@1",
++      isolation_scope=None,  # Coordinator FC has None scope
++      content=testing_utils.ModelContent([fc]),
++  )
++  fr = types.Part.from_function_response(
++      name="some_tool", response={"result": "ok"}
++  )
++  fr.function_response.id = "test_function_call_id"
++  fr_event = Event(
++      invocation_id="inv_1",
++      author="agent",
++      isolation_scope="task_123",  # Pre-populated active task scope
++      content=types.Content(role="user", parts=[fr]),
++  )
++  session = mock.Mock(spec=Session, events=[fc_event, fr_event])
++  ic = InvocationContext(
++      session_service=mock.Mock(spec=BaseSessionService),
++      agent=mock.Mock(spec=BaseAgent, name="agent"),
++      invocation_id="inv_1",
++      session=session,
++  )
++
++  runners._stamp_event_branch_context(ic, fr_event)
++  assert fr_event.branch == "root@1"
++  assert fr_event.isolation_scope == "task_123"
++
++
++def test_stamp_event_branch_context_does_not_overwrite_existing_scope():
++  """Tests _stamp_event_branch_context does not overwrite existing isolation_scope if set."""
++  fc = types.Part.from_function_call(name="some_tool", args={})
++  fc.function_call.id = "test_function_call_id"
++  fc_event = Event(
++      invocation_id="inv_1",
++      author="agent",
++      branch="root@1",
++      isolation_scope="task_456",  # Function call has isolation scope
++      content=testing_utils.ModelContent([fc]),
++  )
++  fr = types.Part.from_function_response(
++      name="some_tool", response={"result": "ok"}
++  )
++  fr.function_response.id = "test_function_call_id"
++  fr_event = Event(
++      invocation_id="inv_1",
++      author="agent",
++      isolation_scope="task_123",  # Pre-populated active task scope
++      content=types.Content(role="user", parts=[fr]),
++  )
++  session = mock.Mock(spec=Session, events=[fc_event, fr_event])
++  ic = InvocationContext(
++      session_service=mock.Mock(spec=BaseSessionService),
++      agent=mock.Mock(spec=BaseAgent, name="agent"),
++      invocation_id="inv_1",
++      session=session,
++  )
++
++  runners._stamp_event_branch_context(ic, fr_event)
++  assert fr_event.branch == "root@1"
++  assert fr_event.isolation_scope == "task_123"
++
++
+ if __name__ == "__main__":
+   pytest.main([__file__])

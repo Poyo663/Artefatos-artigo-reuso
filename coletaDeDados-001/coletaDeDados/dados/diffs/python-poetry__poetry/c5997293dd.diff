@@ -1,0 +1,373 @@
+diff --git a/src/poetry/packages/locker.py b/src/poetry/packages/locker.py
+index 6fa395ee..63201ab6 100644
+--- a/src/poetry/packages/locker.py
++++ b/src/poetry/packages/locker.py
+@@ -601,7 +601,13 @@ class Locker:
+                 ):
+                     if not marker.is_any():
+                         data["markers"][group] = str(marker)
+-        data["files"] = sorted(package.files, key=lambda x: x["file"])
++        data["files"] = sorted(
++            [
++                {k: v for k, v in f.items() if k in {"file", "hash"}}
++                for f in package.files
++            ],
++            key=lambda x: x["file"],
++        )
+ 
+         if dependencies:
+             data["dependencies"] = table()
+diff --git a/src/poetry/repositories/http_repository.py b/src/poetry/repositories/http_repository.py
+index 56437a59..ae0cdd81 100644
+--- a/src/poetry/repositories/http_repository.py
++++ b/src/poetry/repositories/http_repository.py
+@@ -371,7 +371,13 @@ class HTTPRepository(CachedRepository):
+                     level="warning",
+                 )
+             else:
+-                files.append({"file": link.filename, "hash": file_hash})
++                files.append(
++                    {
++                        "file": link.filename,
++                        "hash": file_hash,
++                        "url": link.url_without_fragment,
++                    }
++                )
+ 
+         if not files:
+             raise PackageNotFoundError(
+diff --git a/src/poetry/repositories/pypi_repository.py b/src/poetry/repositories/pypi_repository.py
+index 327e24f6..f3146c7a 100644
+--- a/src/poetry/repositories/pypi_repository.py
++++ b/src/poetry/repositories/pypi_repository.py
+@@ -178,6 +178,7 @@ class PyPiRepository(HTTPRepository):
+                     {
+                         "file": file_info["filename"],
+                         "hash": "sha256:" + file_info["digests"]["sha256"],
++                        "url": file_info["url"],
+                     }
+                 )
+         data.files = files
+diff --git a/tests/packages/test_locker.py b/tests/packages/test_locker.py
+index 8d28acd0..cce6f2b8 100644
+--- a/tests/packages/test_locker.py
++++ b/tests/packages/test_locker.py
+@@ -701,7 +701,7 @@ demo = [
+             package.files = []
+ 
+ 
+-def test_lock_packages_with_null_description(
++def test_locker_dumps_packages_with_null_description(
+     locker: Locker, root: ProjectPackage, transitive_info: TransitivePackageInfo
+ ) -> None:
+     package_a = get_package("A", "1.0.0")
+@@ -733,6 +733,46 @@ content-hash = "115cf985d932e9bf5f540555bbdd75decbb62cac81e399375fc19f6277f8c1d8
+     assert content == expected
+ 
+ 
++def test_locker_does_not_dump_file_urls(
++    locker: Locker, root: ProjectPackage, transitive_info: TransitivePackageInfo
++) -> None:
++    package_a = get_package("A", "1.0")
++    package_a.files = [
++        {
++            "file": "a-1.0.whl",
++            "hash": "sha256:abcdef1234567890",
++            "url": "https://example.org/a-1.0.whl",
++        },
++    ]
++
++    locker.set_lock_data(root, {package_a: transitive_info})
++
++    with locker.lock.open(encoding="utf-8") as f:
++        content = f.read()
++
++    expected = f"""\
++# {GENERATED_COMMENT}
++
++[[package]]
++name = "A"
++version = "1.0"
++description = ""
++optional = false
++python-versions = "*"
++groups = ["main"]
++files = [
++    {{file = "a-1.0.whl", hash = "sha256:abcdef1234567890"}},
++]
++
++[metadata]
++lock-version = "2.1"
++python-versions = "*"
++content-hash = "115cf985d932e9bf5f540555bbdd75decbb62cac81e399375fc19f6277f8c1d8"
++"""
++
++    assert content == expected
++
++
+ def test_lock_file_should_not_have_mixed_types(
+     locker: Locker, root: ProjectPackage, transitive_info: TransitivePackageInfo
+ ) -> None:
+diff --git a/tests/repositories/fixtures/legacy.py b/tests/repositories/fixtures/legacy.py
+index f35a0eab..baaf7e7b 100644
+--- a/tests/repositories/fixtures/legacy.py
++++ b/tests/repositories/fixtures/legacy.py
+@@ -19,6 +19,8 @@ from tests.helpers import FIXTURE_PATH_REPOSITORIES_PYPI
+ 
+ 
+ if TYPE_CHECKING:
++    from collections.abc import Callable
++
+     from packaging.utils import NormalizedName
+     from pytest import FixtureRequest
+     from pytest_mock import MockerFixture
+@@ -219,3 +221,23 @@ def legacy_repository_partial_yank(
+     specialized_legacy_repository_mocker: SpecializedLegacyRepositoryMocker,
+ ) -> LegacyRepository:
+     return specialized_legacy_repository_mocker("-partial-yank")
++
++
++@pytest.fixture
++def get_legacy_dist_url(legacy_repository_directory: Path) -> Callable[[str], str]:
++    def get_url(name: str) -> str:
++        package_name = name.split("-", 1)[0]
++        path = legacy_repository_directory / f"{package_name}.html"
++        if not path.exists():
++            raise RuntimeError(
++                f"Fixture for {package_name}.html not found in legacy fixtures"
++            )
++        content = path.read_text(encoding="utf-8")
++        match = re.search(rf'<a href="(?P<url>[^"]+{re.escape(name)}[^"]*)"', content)
++        if not match:
++            raise RuntimeError(
++                f"No URL for {name} found in legacy fixture {package_name}.html"
++            )
++        return match.group("url").split("#", 1)[0]
++
++    return get_url
+diff --git a/tests/repositories/fixtures/pypi.py b/tests/repositories/fixtures/pypi.py
+index 23af6b35..24a04ede 100644
+--- a/tests/repositories/fixtures/pypi.py
++++ b/tests/repositories/fixtures/pypi.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import json
+ import re
+ 
+ from typing import TYPE_CHECKING
+@@ -8,12 +9,16 @@ from urllib.parse import urlparse
+ import pytest
+ import responses
+ 
++from packaging.utils import parse_sdist_filename
++from packaging.utils import parse_wheel_filename
++
+ from poetry.repositories.pypi_repository import PyPiRepository
+ from tests.helpers import FIXTURE_PATH_DISTRIBUTIONS
+ from tests.helpers import FIXTURE_PATH_REPOSITORIES_PYPI
+ 
+ 
+ if TYPE_CHECKING:
++    from collections.abc import Callable
+     from pathlib import Path
+ 
+     from requests import PreparedRequest
+@@ -157,3 +162,32 @@ def pypi_repository(
+     )
+ 
+     return PyPiRepository(disable_cache=True, fallback=False)
++
++
++@pytest.fixture
++def get_pypi_dist_url(package_json_locations: list[Path]) -> Callable[[str], str]:
++    def get_url(name: str) -> str:
++        if name.endswith(".whl"):
++            package_name, version, _build, _tags = parse_wheel_filename(name)
++        else:
++            package_name, version = parse_sdist_filename(name)
++        path = package_json_locations[0] / package_name
++        if not path.exists():
++            raise RuntimeError(
++                f"Fixture for {package_name} not found in pypi.org json fixtures"
++            )
++        path /= f"{version}.json"
++        if not path.exists():
++            raise RuntimeError(
++                f"Fixture for {package_name} {version} not found in pypi.org json fixtures"
++            )
++        with path.open("rb") as f:
++            content = json.load(f)
++        for url in content["urls"]:
++            if url["filename"] == name:
++                url = url["url"]
++                assert isinstance(url, str)
++                return url
++        raise RuntimeError(f"No URL in pypi.org json fixture of {name} {version}")
++
++    return get_url
+diff --git a/tests/repositories/test_legacy_repository.py b/tests/repositories/test_legacy_repository.py
+index bc012f60..038b13e7 100644
+--- a/tests/repositories/test_legacy_repository.py
++++ b/tests/repositories/test_legacy_repository.py
+@@ -21,6 +21,8 @@ from poetry.repositories.legacy_repository import LegacyRepository
+ 
+ 
+ if TYPE_CHECKING:
++    from collections.abc import Callable
++
+     import responses
+ 
+     from pytest import MonkeyPatch
+@@ -92,6 +94,7 @@ def test_page_invalid_version_link(legacy_repository: LegacyRepository) -> None:
+ 
+ def test_page_filters_out_invalid_package_names(
+     legacy_repository_with_extra_packages: LegacyRepository,
++    get_legacy_dist_url: Callable[[str], str],
+     dist_hash_getter: DistributionHashGetter,
+ ) -> None:
+     repo = legacy_repository_with_extra_packages
+@@ -104,7 +107,8 @@ def test_page_filters_out_invalid_package_names(
+     assert package.files == [
+         {
+             "file": filename,
+-            "hash": (f"sha256:{dist_hash_getter(filename).sha256}"),
++            "hash": f"sha256:{dist_hash_getter(filename).sha256}",
++            "url": get_legacy_dist_url(filename),
+         }
+         for filename in [
+             f"{package.name}-{package.version}-py2.py3-none-any.whl",
+@@ -306,6 +310,28 @@ def test_get_package_information_includes_python_requires(
+     assert package.python_versions == ">=2.6, <3"
+ 
+ 
++def test_get_package_information_includes_files(
++    legacy_repository: LegacyRepository,
++    dist_hash_getter: DistributionHashGetter,
++    get_legacy_dist_url: Callable[[str], str],
++) -> None:
++    repo = legacy_repository
++
++    package = repo.package("futures", Version.parse("3.2.0"))
++
++    assert package.files == [
++        {
++            "file": filename,
++            "hash": f"sha256:{dist_hash_getter(filename).sha256}",
++            "url": get_legacy_dist_url(filename),
++        }
++        for filename in [
++            f"{package.name}-{package.version}-py2-none-any.whl",
++            f"{package.name}-{package.version}.tar.gz",
++        ]
++    ]
++
++
+ def test_get_package_information_sets_appropriate_python_versions_if_wheels_only(
+     legacy_repository: LegacyRepository,
+ ) -> None:
+@@ -401,7 +427,9 @@ def test_get_package_with_dist_and_universal_py3_wheel(
+ 
+ 
+ def test_get_package_retrieves_non_sha256_hashes(
+-    legacy_repository: LegacyRepository, dist_hash_getter: DistributionHashGetter
++    legacy_repository: LegacyRepository,
++    dist_hash_getter: DistributionHashGetter,
++    get_legacy_dist_url: Callable[[str], str],
+ ) -> None:
+     repo = legacy_repository
+ 
+@@ -410,7 +438,8 @@ def test_get_package_retrieves_non_sha256_hashes(
+     expected = [
+         {
+             "file": filename,
+-            "hash": (f"sha256:{dist_hash_getter(filename).sha256}"),
++            "hash": f"sha256:{dist_hash_getter(filename).sha256}",
++            "url": get_legacy_dist_url(filename),
+         }
+         for filename in [
+             f"{package.name}-{package.version}-py3-none-any.whl",
+@@ -422,7 +451,9 @@ def test_get_package_retrieves_non_sha256_hashes(
+ 
+ 
+ def test_get_package_retrieves_non_sha256_hashes_mismatching_known_hash(
+-    legacy_repository: LegacyRepository, dist_hash_getter: DistributionHashGetter
++    legacy_repository: LegacyRepository,
++    dist_hash_getter: DistributionHashGetter,
++    get_legacy_dist_url: Callable[[str], str],
+ ) -> None:
+     repo = legacy_repository
+ 
+@@ -434,14 +465,17 @@ def test_get_package_retrieves_non_sha256_hashes_mismatching_known_hash(
+             # in the links provided by the legacy repository, this file only has a md5 hash,
+             # the sha256 is generated on the fly
+             "hash": f"sha256:{dist_hash_getter('ipython-5.7.0-py2-none-any.whl').sha256}",
++            "url": get_legacy_dist_url("ipython-5.7.0-py2-none-any.whl"),
+         },
+         {
+             "file": "ipython-5.7.0-py3-none-any.whl",
+             "hash": f"sha256:{dist_hash_getter('ipython-5.7.0-py3-none-any.whl').sha256}",
++            "url": get_legacy_dist_url("ipython-5.7.0-py3-none-any.whl"),
+         },
+         {
+             "file": "ipython-5.7.0.tar.gz",
+             "hash": f"sha256:{dist_hash_getter('ipython-5.7.0.tar.gz').sha256}",
++            "url": get_legacy_dist_url("ipython-5.7.0.tar.gz"),
+         },
+     ]
+ 
+@@ -449,7 +483,9 @@ def test_get_package_retrieves_non_sha256_hashes_mismatching_known_hash(
+ 
+ 
+ def test_get_package_retrieves_packages_with_no_hashes(
+-    legacy_repository: LegacyRepository, dist_hash_getter: DistributionHashGetter
++    legacy_repository: LegacyRepository,
++    dist_hash_getter: DistributionHashGetter,
++    get_legacy_dist_url: Callable[[str], str],
+ ) -> None:
+     repo = legacy_repository
+ 
+@@ -458,7 +494,8 @@ def test_get_package_retrieves_packages_with_no_hashes(
+     assert [
+         {
+             "file": filename,
+-            "hash": (f"sha256:{dist_hash_getter(filename).sha256}"),
++            "hash": f"sha256:{dist_hash_getter(filename).sha256}",
++            "url": get_legacy_dist_url(filename),
+         }
+         for filename in [
+             f"{package.name}-{package.version}.tar.gz",
+diff --git a/tests/repositories/test_pypi_repository.py b/tests/repositories/test_pypi_repository.py
+index eb006d7c..7d3fa3a0 100644
+--- a/tests/repositories/test_pypi_repository.py
++++ b/tests/repositories/test_pypi_repository.py
+@@ -16,6 +16,8 @@ from poetry.repositories.pypi_repository import PyPiRepository
+ 
+ 
+ if TYPE_CHECKING:
++    from collections.abc import Callable
++
+     from pytest_mock import MockerFixture
+ 
+     from tests.types import DistributionHashGetter
+@@ -82,7 +84,9 @@ def test_find_packages_yanked(
+ 
+ 
+ def test_package(
+-    pypi_repository: PyPiRepository, dist_hash_getter: DistributionHashGetter
++    pypi_repository: PyPiRepository,
++    dist_hash_getter: DistributionHashGetter,
++    get_pypi_dist_url: Callable[[str], str],
+ ) -> None:
+     repo = pypi_repository
+ 
+@@ -97,7 +101,8 @@ def test_package(
+     assert package.files == [
+         {
+             "file": filename,
+-            "hash": (f"sha256:{dist_hash_getter(filename).sha256}"),
++            "hash": f"sha256:{dist_hash_getter(filename).sha256}",
++            "url": get_pypi_dist_url(filename),
+         }
+         for filename in [
+             f"{package.name}-{package.version}-py2.py3-none-any.whl",

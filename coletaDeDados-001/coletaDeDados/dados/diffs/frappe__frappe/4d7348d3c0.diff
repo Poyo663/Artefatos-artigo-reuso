@@ -1,0 +1,142 @@
+diff --git a/frappe/__init__.py b/frappe/__init__.py
+index 2ea28ccb35..9af24d8c6c 100644
+--- a/frappe/__init__.py
++++ b/frappe/__init__.py
+@@ -76,7 +76,8 @@ if TYPE_CHECKING:  # pragma: no cover
+ 	from frappe.types.lazytranslatedstring import _LazyTranslate
+ 	from frappe.utils.redis_wrapper import ClientCache, RedisWrapper
+ 
+-controllers: dict[str, "Document"] = {}
++controllers: dict[str, type] = {}
++lazy_controllers: dict[str, type] = {}
+ local = Local()
+ cache: Optional["RedisWrapper"] = None
+ client_cache: Optional["ClientCache"] = None
+diff --git a/frappe/cache_manager.py b/frappe/cache_manager.py
+index 6535a21eee..ed68b2b518 100644
+--- a/frappe/cache_manager.py
++++ b/frappe/cache_manager.py
+@@ -176,11 +176,15 @@ def _clear_doctype_cache_from_redis(doctype: str | None = None):
+ def clear_controller_cache(doctype=None, *, site=None):
+ 	if not doctype:
+ 		frappe.controllers.pop(site or frappe.local.site, None)
++		frappe.lazy_controllers.pop(site or frappe.local.site, None)
+ 		return
+ 
+ 	if site_controllers := frappe.controllers.get(site or frappe.local.site):
+ 		site_controllers.pop(doctype, None)
+ 
++	if lazy_site_controllers := frappe.lazy_controllers.get(site or frappe.local.site):
++		lazy_site_controllers.pop(doctype, None)
++
+ 
+ def get_doctype_map(doctype, name, filters=None, order_by=None):
+ 	return frappe.client_cache.get_value(
+diff --git a/frappe/model/document.py b/frappe/model/document.py
+index 515c1666b8..6b621ac65a 100644
+--- a/frappe/model/document.py
++++ b/frappe/model/document.py
+@@ -295,22 +295,7 @@ class Document(BaseDocument):
+ 					for_update=self.flags.for_update,
+ 				)
+ 			else:
+-				for_update = ""
+-				if self.flags.for_update and frappe.db.db_type != "sqlite":
+-					for_update = "FOR UPDATE"
+-				# Fast pass for all other doctypes - using raw SQL
+-				children = frappe.db.sql(
+-					"""SELECT * FROM {table_name}
+-					WHERE `parent`= %(parent)s
+-						AND `parenttype`= %(parenttype)s
+-						AND `parentfield`= %(parentfield)s
+-					ORDER BY `idx` ASC {for_update}""".format(
+-						table_name=get_table_name(child_doctype, wrap_in_backticks=True),
+-						for_update=for_update,
+-					),
+-					{"parent": str(self.name), "parenttype": self.doctype, "parentfield": fieldname},
+-					as_dict=True,
+-				)
++				children = self._load_child_table_from_db(fieldname, child_doctype)
+ 
+ 			if children is None:
+ 				children = []
+@@ -319,6 +304,24 @@ class Document(BaseDocument):
+ 
+ 		return self
+ 
++	def _load_child_table_from_db(self, fieldname, child_doctype):
++		for_update = ""
++		if self.flags.for_update and frappe.db.db_type != "sqlite":
++			for_update = "FOR UPDATE"
++		# Fast pass for all other doctypes - using raw SQL
++		return frappe.db.sql(
++			"""SELECT * FROM {table_name}
++			WHERE `parent`= %(parent)s
++				AND `parenttype`= %(parenttype)s
++				AND `parentfield`= %(parentfield)s
++			ORDER BY `idx` ASC {for_update}""".format(
++				table_name=get_table_name(child_doctype, wrap_in_backticks=True),
++				for_update=for_update,
++			),
++			{"parent": str(self.name), "parenttype": self.doctype, "parentfield": fieldname},
++			as_dict=True,
++		)
++
+ 	def reload(self) -> "Self":
+ 		"""Reload document from database"""
+ 		return self.load_from_db()
+@@ -1946,7 +1949,7 @@ def unlock_document(doctype: str, name: str):
+ 
+ 
+ def get_lazy_controller(doctype):
+-	lazy_controllers = frappe.controllers.setdefault(f"lazy|{frappe.local.site}", {})
++	lazy_controllers = frappe.lazy_controllers.setdefault(frappe.local.site, {})
+ 	if doctype not in lazy_controllers:
+ 		original_controller = get_controller(doctype)
+ 
+@@ -1996,20 +1999,10 @@ class LazyChildTable:
+ 		self.doctype = doctype
+ 
+ 	def __get__(self, doc: Document, objtype=None):
+-		# TODO: review cached_property magic
+-		children = frappe.db.sql(
+-			"""SELECT * FROM {table_name}
+-			WHERE `parent`= %(parent)s
+-				AND `parenttype`= %(parenttype)s
+-				AND `parentfield`= %(parentfield)s
+-			ORDER BY `idx` ASC""".format(
+-				table_name=get_table_name(self.doctype, wrap_in_backticks=True),
+-			),
+-			{"parent": str(doc.name), "parenttype": doc.doctype, "parentfield": self.fieldname},
+-			as_dict=True,
+-		)
+-
+-		# Update __dict__ and convert to Document objects
++		# Note: avoid any high level access here, can cause recursion
++		children = doc._load_child_table_from_db(self.fieldname, self.doctype) or []
++		assert self.fieldname not in doc.__dict__, "Descriptor should not override existing values"
+ 		doc.__dict__[self.fieldname] = []
+-		doc.extend(self.fieldname, children or [])
+-		return doc.__dict__[self.fieldname]  # Note: avoid any high level access here
++		# Update __dict__ and convert to Document objects
++		doc.extend(self.fieldname, children)
++		return doc.__dict__[self.fieldname]
+diff --git a/frappe/tests/test_document.py b/frappe/tests/test_document.py
+index 78d0e4f7a8..5402ec8372 100644
+--- a/frappe/tests/test_document.py
++++ b/frappe/tests/test_document.py
+@@ -550,12 +550,14 @@ class TestDocument(IntegrationTestCase):
+ 			guest_role_repeat_access = guest.roles[0]
+ 		self.assertIs(guest_role, guest_role_repeat_access)
+ 
++		# Same object after first access
+ 		with self.assertQueryCount(0):
+ 			self.assertIs(guest.roles, guest.get("roles"))
+ 
+ 		# things accessing __dict__ by default should be updated too
+ 		self.assertTrue(frappe.get_lazy_doc("User", "Guest").get("roles"))
+ 
++	def test_lazy_doc_efficient_saves(self):
+ 		# Only touched tables and self should be updated
+ 		guest = frappe.get_lazy_doc("User", "Guest")
+ 		with self.assertQueryCount(1):

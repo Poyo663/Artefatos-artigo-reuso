@@ -1,0 +1,447 @@
+diff --git a/flow/harness/src/flow_harness/agent/loop.py b/flow/harness/src/flow_harness/agent/loop.py
+index 88a3b7824f..2709966978 100644
+--- a/flow/harness/src/flow_harness/agent/loop.py
++++ b/flow/harness/src/flow_harness/agent/loop.py
+@@ -31,6 +31,7 @@ import json
+ import uuid
+ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+ from dataclasses import dataclass, replace
++from functools import partial
+ from typing import TYPE_CHECKING, Any
+ 
+ from flow_harness.agent.client_tools import call_client
+@@ -70,7 +71,7 @@ from flow_harness.model.credentials import CredentialStore
+ from flow_harness.model.reasoning import reasoning_params
+ from flow_harness.session.config import SessionConfig
+ from flow_harness.session.transcript import PendingApproval
+-from flow_harness.tools import Tool, ToolContext
++from flow_harness.tools import SubagentOutcome, Tool, ToolContext
+ 
+ if TYPE_CHECKING:
+ 	from flow_harness.extensions import ExtensionRuntime
+@@ -121,6 +122,7 @@ class LoopInputs:
+ 	after_tool_call: AfterHook | None = None
+ 	resolve_attachment: Callable[[str], bytes] | None = None
+ 	store_image: Callable[[str, bytes], Awaitable[AttachmentContent]] | None = None
++	run_subagent: Callable[[LoopInputs, str, str, str | None], Awaitable[SubagentOutcome]] | None = None
+ 	server_tools: dict[str, Tool] | None = None
+ 	extension_runtime: ExtensionRuntime | None = None
+ 
+@@ -671,6 +673,8 @@ def _tool_context(inputs: LoopInputs) -> ToolContext:
+ 		read_only_roots=inputs.read_only_roots,
+ 		abort=inputs.abort,
+ 		store_image=inputs.store_image,
++		# the runner needs this run's inputs; a tool only names the call, task and agent
++		run_subagent=partial(inputs.run_subagent, inputs) if inputs.run_subagent is not None else None,
+ 	)
+ 
+ 
+diff --git a/flow/harness/src/flow_harness/session/config.py b/flow/harness/src/flow_harness/session/config.py
+index f52e0890cf..8ba6d0abd9 100644
+--- a/flow/harness/src/flow_harness/session/config.py
++++ b/flow/harness/src/flow_harness/session/config.py
+@@ -3,6 +3,8 @@ importing the session lifecycle (which imports the loop)."""
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Iterable
++
+ from pydantic import BaseModel, ConfigDict, Field, model_validator
+ 
+ from flow_harness.events import ReasoningEffort
+@@ -141,3 +143,11 @@ class SubagentConfig(BaseModel):
+ 	reasoning_effort: ReasoningEffort | None = None
+ 	system_prompt: str | None = None
+ 	tools: list[str] | None = None
++
++
++GENERAL_SUBAGENT = SubagentConfig(name=GENERAL_AGENT, description="a copy of you with a fresh context")
++
++
++def known_agents(subagents: Iterable[SubagentConfig]) -> dict[str, SubagentConfig]:
++	"""The agents a session offers, by name, the general one first."""
++	return {item.name: item for item in (GENERAL_SUBAGENT, *subagents)}
+diff --git a/flow/harness/src/flow_harness/session/session.py b/flow/harness/src/flow_harness/session/session.py
+index 2a05b4bdb9..ae022208da 100644
+--- a/flow/harness/src/flow_harness/session/session.py
++++ b/flow/harness/src/flow_harness/session/session.py
+@@ -21,9 +21,8 @@ import asyncio
+ import uuid
+ from collections import deque
+ from collections.abc import AsyncGenerator, AsyncIterator, Callable
+-from dataclasses import dataclass, field, replace
++from dataclasses import dataclass, field
+ from enum import StrEnum
+-from functools import partial
+ from typing import TYPE_CHECKING, Literal
+ 
+ from flow_harness import config as server_config
+@@ -79,7 +78,6 @@ from flow_harness.session.skills import (
+ from flow_harness.session.subagents import CANCELLED, SubagentRunner
+ from flow_harness.session.transcript import PendingApproval, Transcript
+ from flow_harness.tools import Tool
+-from flow_harness.tools.builtins.subagent import bind_subagent, subagent
+ 
+ if TYPE_CHECKING:
+ 	from flow_harness.extensions import ExtensionRuntime
+@@ -545,7 +543,7 @@ class Session:
+ 		"""Prepare a fresh operation's inputs — including its own abort signal, so a
+ 		late abort of the previous run cannot leak into this one."""
+ 		self.abort_signal = asyncio.Event()
+-		inputs = loop.LoopInputs(
++		return loop.LoopInputs(
+ 			config=self.config,
+ 			messages=self.transcript.messages,
+ 			credential_store=self.credential_store,
+@@ -565,14 +563,10 @@ class Session:
+ 			after_tool_call=after_tool_call,
+ 			resolve_attachment=self.attachment_store.read if self.attachment_store is not None else None,
+ 			store_image=self._store_tool_image if self.attachment_store is not None else None,
++			run_subagent=self._subagent_runner.run,
+ 			server_tools=self.server_tools,
+ 			extension_runtime=self.extension_runtime,
+ 		)
+-		tools = inputs.server_tools
+-		if tools is not None and tools.get(subagent.name) is subagent:  # the builtin, bound to this run
+-			bound = bind_subagent(partial(self._subagent_runner.run, inputs), self.config.subagents)
+-			inputs = replace(inputs, server_tools={**tools, subagent.name: bound})
+-		return inputs
+ 
+ 	async def _store_tool_image(self, name: str, data: bytes) -> AttachmentContent:
+ 		"""Store a tool's image and claim it at once: the result referencing it is
+diff --git a/flow/harness/src/flow_harness/session/store.py b/flow/harness/src/flow_harness/session/store.py
+index 0dd1abbb0b..c27cc9dda5 100644
+--- a/flow/harness/src/flow_harness/session/store.py
++++ b/flow/harness/src/flow_harness/session/store.py
+@@ -11,7 +11,7 @@ import os
+ import re
+ import uuid
+ from collections.abc import Callable, Collection, Iterator
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from functools import partial
+ from pathlib import Path
+ from tempfile import mkstemp
+@@ -35,6 +35,7 @@ from flow_harness.session.skills import (
+ 	sorted_skills,
+ )
+ from flow_harness.tools import Tool, select_tools
++from flow_harness.tools.builtins.subagent import describe_agents, subagent
+ 
+ # client-provided session ids land in on-disk filenames — keep them to a safe slug so a
+ # value like "../../etc/x" can't escape the sessions dir (arbitrary file write)
+@@ -247,6 +248,8 @@ class SessionStore:
+ 
+ 	def _compose_tools(self, config: SessionConfig) -> dict[str, Tool]:
+ 		selected = select_tools(config.tools)
++		if subagent.name in selected:  # its description lists the session's agents
++			selected[subagent.name] = replace(subagent, description=describe_agents(config.subagents))
+ 		composed = self.extension_runtime.compose_tools(selected, config.extension_tools)
+ 		if self.tool_allowlist is None:
+ 			return composed
+diff --git a/flow/harness/src/flow_harness/session/subagents.py b/flow/harness/src/flow_harness/session/subagents.py
+index 823759c928..d1195cbe24 100644
+--- a/flow/harness/src/flow_harness/session/subagents.py
++++ b/flow/harness/src/flow_harness/session/subagents.py
+@@ -18,11 +18,11 @@ from flow_harness.events import (
+ 	UserMessage,
+ )
+ from flow_harness.model.cancellation import ModelCancelled, await_with_cancellation
+-from flow_harness.session.config import SessionConfig, SubagentConfig
++from flow_harness.session.config import GENERAL_AGENT, SessionConfig, SubagentConfig, known_agents
+ from flow_harness.session.prompt import strip_tool_from_prompt
+ from flow_harness.session.transcript import PendingApproval, Transcript
+-from flow_harness.tools import Tool
+-from flow_harness.tools.builtins.subagent import SubagentOutcome, subagent
++from flow_harness.tools import SubagentOutcome, Tool
++from flow_harness.tools.builtins.subagent import subagent
+ 
+ CANCELLED = json.dumps({"status": "cancelled", "message": "User cancelled this pending tool call."})
+ 
+@@ -53,12 +53,15 @@ class SubagentRunner:
+ 		self._pauses: dict[int | None, _Pause] = {}  # by approval seq, while a child waits on it
+ 
+ 	async def run(
+-		self, inputs: loop.LoopInputs, call_id: str, task: str, agent: SubagentConfig
++		self, inputs: loop.LoopInputs, call_id: str, task: str, agent: str | None
+ 	) -> SubagentOutcome:
+ 		"""Run `agent` through `task` as the sub-agent named by its call, in the run of `inputs`."""
++		config = _agent(inputs.config, agent)
+ 		child = Transcript(call_id)
+ 		async with self._slots:
+-			return await self._drive(_child_inputs(inputs, child, agent, self._compose_tools), child, task)
++			return await self._drive(
++				_child_inputs(inputs, child, config, self._compose_tools), child, task, config.name
++			)
+ 
+ 	def pending(self, approval_seq: int | None) -> PendingApproval | None:
+ 		"""The batch a child waits on under `approval_seq`, if any."""
+@@ -77,7 +80,9 @@ class SubagentRunner:
+ 			pause.answers.set_result(None)
+ 		return bool(pauses)
+ 
+-	async def _drive(self, inputs: loop.LoopInputs, child: Transcript, task: str) -> SubagentOutcome:
++	async def _drive(
++		self, inputs: loop.LoopInputs, child: Transcript, task: str, agent: str
++	) -> SubagentOutcome:
+ 		"""Commit the child's events and report how it went; when its loop raises instead, settle it here."""
+ 		text = ""
+ 		end_reason: str = "done"
+@@ -101,7 +106,7 @@ class SubagentRunner:
+ 		except Exception as failure:
+ 			self._settle(child, reason="error", error=failure)
+ 			end_reason, error = "error", f"{type(failure).__name__}: {failure}"
+-		return SubagentOutcome(end_reason=end_reason, text=text, error=error)
++		return SubagentOutcome(agent=agent, end_reason=end_reason, text=text, error=error)
+ 
+ 	async def _turns(self, inputs: loop.LoopInputs, child: Transcript, task: str) -> AsyncIterator[AnyEvent]:
+ 		"""The child's run, continued past each approval pause a human answers."""
+@@ -172,8 +177,18 @@ def _child_inputs(
+ 		context_message_count=child.context_message_count,
+ 		next_steering=None,
+ 		server_tools={name: tool for name, tool in tools.items() if name != subagent.name},
++		run_subagent=None,  # nothing inside a child can delegate
+ 		model=None if own_model else inputs.model,
+ 		model_name=agent.model or inputs.model_name,
+ 		credential_id=None if own_model else inputs.credential_id,
+ 		reasoning_effort=agent.reasoning_effort or inputs.reasoning_effort,
+ 	)
++
++
++def _agent(config: SessionConfig, name: str | None) -> SubagentConfig:
++	"""The agent to run as: `name` from the session's list, or general when unnamed."""
++	known = known_agents(config.subagents)
++	agent = known.get(name or GENERAL_AGENT)
++	if agent is None:
++		raise ValueError(f"unknown agent {name!r}; available: {', '.join(known)}")
++	return agent
+diff --git a/flow/harness/src/flow_harness/tools/__init__.py b/flow/harness/src/flow_harness/tools/__init__.py
+index a081330bac..d40aec4f8a 100644
+--- a/flow/harness/src/flow_harness/tools/__init__.py
++++ b/flow/harness/src/flow_harness/tools/__init__.py
+@@ -2,7 +2,7 @@ from collections.abc import Iterable
+ 
+ from flow_harness.tools.builtins import BUILTIN_ALIASES, BUILTIN_TOOLS
+ from flow_harness.tools.bundled import BUNDLED_TOOLS
+-from flow_harness.tools.tool import Tool, ToolContext, ToolResult, build_schema, tool
++from flow_harness.tools.tool import SubagentOutcome, Tool, ToolContext, ToolResult, build_schema, tool
+ 
+ 
+ def select_tools(names: Iterable[str]) -> dict[str, Tool]:
+@@ -15,6 +15,7 @@ __all__ = [
+ 	"BUILTIN_ALIASES",
+ 	"BUILTIN_TOOLS",
+ 	"BUNDLED_TOOLS",
++	"SubagentOutcome",
+ 	"Tool",
+ 	"ToolContext",
+ 	"ToolResult",
+diff --git a/flow/harness/src/flow_harness/tools/builtins/subagent.py b/flow/harness/src/flow_harness/tools/builtins/subagent.py
+index 54eca0b17c..231a180efb 100644
+--- a/flow/harness/src/flow_harness/tools/builtins/subagent.py
++++ b/flow/harness/src/flow_harness/tools/builtins/subagent.py
+@@ -2,25 +2,14 @@
+ 
+ from __future__ import annotations
+ 
+-from collections.abc import Awaitable, Callable, Iterable
+-from dataclasses import dataclass, replace
++from collections.abc import Iterable
+ from typing import Annotated
+ 
+-from flow_harness.session.config import GENERAL_AGENT, SubagentConfig
++from flow_harness.session.config import SubagentConfig, known_agents
+ from flow_harness.tools.builtins.common import truncate
+-from flow_harness.tools.tool import Tool, ToolContext, ToolResult, tool
++from flow_harness.tools.tool import SubagentOutcome, ToolContext, ToolResult, tool
+ 
+ _FAILED = frozenset({"error", "aborted", "max_turns", "budget", "cancelled", "denied"})
+-_GENERAL = SubagentConfig(name=GENERAL_AGENT, description="a copy of you with a fresh context")
+-
+-
+-@dataclass
+-class SubagentOutcome:
+-	"""How a sub-agent run ended, for the tool to report."""
+-
+-	end_reason: str
+-	text: str
+-	error: str | None = None
+ 
+ 
+ @tool(
+@@ -44,33 +33,25 @@ async def subagent(
+ 	handful of tool calls yourself. Calls made in the same reply run at the same time.
+ 	Sub-agents cannot delegate further.
+ 	"""
+-	# the session binds its runner with `bind_subagent`; unbound, the tool cannot run
+-	return ToolResult(content="[sub-agents are not available here]", is_error=True)
++	if ctx.run_subagent is None:
++		return ToolResult(content="[sub-agents are not available here]", is_error=True)
++	try:
++		outcome = await ctx.run_subagent(ctx.tool_call_id, task, agent)
++	except ValueError as error:  # an agent the session does not have
++		return ToolResult(content=f"[{error}]", is_error=True)
++	return _report(outcome)
+ 
+ 
+-def bind_subagent(
+-	run: Callable[[str, str, SubagentConfig], Awaitable[SubagentOutcome]], subagents: Iterable[SubagentConfig]
+-) -> Tool:
+-	"""The tool wired to a session's runner, with the session's agents listed in its description."""
+-	known = {item.name: item for item in (_GENERAL, *subagents)}
++def describe_agents(subagents: Iterable[SubagentConfig]) -> str:
++	"""The tool's description with the session's agents listed, for the model to pick from."""
+ 	lines = [
+ 		f"- {item.name}: {item.description}" if item.description else f"- {item.name}"
+-		for item in known.values()
++		for item in known_agents(subagents).values()
+ 	]
+-
+-	async def bound(task: str, description: str, agent: str | None = None, *, ctx: ToolContext) -> ToolResult:
+-		subagent_config = known.get(agent or GENERAL_AGENT)
+-		if subagent_config is None:
+-			return ToolResult(
+-				content=f"[unknown agent {agent!r}; available: {', '.join(known)}]", is_error=True
+-			)
+-		return _report(await run(ctx.tool_call_id, task, subagent_config), subagent_config.name)
+-
+-	description = subagent.description + "\n\nAvailable agents:\n" + "\n".join(lines)
+-	return replace(subagent, func=bound, description=description)
++	return subagent.description + "\n\nAvailable agents:\n" + "\n".join(lines)
+ 
+ 
+-def _report(outcome: SubagentOutcome, agent: str) -> ToolResult:
++def _report(outcome: SubagentOutcome) -> ToolResult:
+ 	body, trunc = truncate(outcome.text, keep="head")
+ 	parts = [body or "[the sub-agent gave no answer]"]
+ 	failed = outcome.end_reason in _FAILED
+@@ -84,5 +65,5 @@ def _report(outcome: SubagentOutcome, agent: str) -> ToolResult:
+ 	return ToolResult(
+ 		content="\n\n".join(parts),
+ 		is_error=failed,
+-		details={"agent": agent, "end_reason": outcome.end_reason, "truncation": trunc},
++		details={"agent": outcome.agent, "end_reason": outcome.end_reason, "truncation": trunc},
+ 	)
+diff --git a/flow/harness/src/flow_harness/tools/tool.py b/flow/harness/src/flow_harness/tools/tool.py
+index 5fa93d9580..7141b8213f 100644
+--- a/flow/harness/src/flow_harness/tools/tool.py
++++ b/flow/harness/src/flow_harness/tools/tool.py
+@@ -81,6 +81,8 @@ class ToolContext:
+ 	timeout: float = 120.0
+ 	# stores image bytes beside the session log; None when the caller has no attachment store
+ 	store_image: Callable[[str, bytes], Awaitable[AttachmentContent]] | None = None
++	# runs a sub-agent in this run, given the call id, task and agent name; None where none can run
++	run_subagent: Callable[[str, str, str | None], Awaitable[SubagentOutcome]] | None = None
+ 	# the call being executed, set per dispatch
+ 	tool_call_id: str = ""
+ 
+@@ -97,6 +99,17 @@ class ToolResult:
+ 	attachments: list[AttachmentContent] = field(default_factory=list)
+ 
+ 
++@dataclass
++class SubagentOutcome:
++	"""What `ToolContext.run_subagent` reports back: how the child's run ended, and the
++	agent it ran as."""
++
++	agent: str
++	end_reason: str
++	text: str
++	error: str | None = None
++
++
+ @dataclass
+ class Tool:
+ 	name: str
+diff --git a/flow/harness/tests/test_subagent.py b/flow/harness/tests/test_subagent.py
+index 1d3fa843a9..14f6151c30 100644
+--- a/flow/harness/tests/test_subagent.py
++++ b/flow/harness/tests/test_subagent.py
+@@ -23,7 +23,7 @@ from flow_harness.session.session import ResumeError, SessionConflict
+ from flow_harness.session.store import PolicyError, SessionStore
+ from flow_harness.session.subagents import _child_inputs
+ from flow_harness.session.transcript import Transcript
+-from flow_harness.tools import select_tools
++from flow_harness.tools import ToolContext, ToolResult, select_tools, tool
+ from flow_harness.tools.builtins.subagent import subagent
+ 
+ 
+@@ -134,40 +134,6 @@ async def test_a_subagent_answers_from_a_fresh_context(tmp_path):
+ 	assert _of(events, "run_ended")[-1]["reason"] == "done"
+ 
+ 
+-async def test_the_tool_stays_bound_when_the_session_tools_are_recomposed(tmp_path):
+-	events: list[dict] = []
+-	store = SessionStore(str(tmp_path / "data"), event_sink=lambda _sid, ev: events.append(ev))
+-	session = store.create(SessionConfig(cwd=str(tmp_path)))
+-	session.server_tools = store.resolve_tools(
+-		session.config
+-	)  # what a config patch or an extension reload does
+-	model = ScriptedModel(
+-		{
+-			"go": [AssistantMessage(content=[_spawn("c1", "count")]), AssistantMessage(content="done")],
+-			"count": [AssistantMessage(content="three")],
+-		}
+-	)
+-
+-	await _run(session, "go", model)
+-
+-	assert _of(events, "tool_result")[0]["content"] == "three"
+-
+-
+-async def test_an_extension_tool_named_subagent_is_left_alone(tmp_path):
+-	session, events = _session(tmp_path)
+-	assert session.server_tools is not None
+-	session.server_tools["subagent"] = replace(subagent, description="an extension's own")
+-	model = ScriptedModel(
+-		{"go": [AssistantMessage(content=[_spawn("c1", "x")]), AssistantMessage(content="done")]}
+-	)
+-
+-	await _run(session, "go", model)
+-
+-	# the extension's tool ran as it is; nothing was bound over it and no child started
+-	assert "not available" in _of(events, "tool_result")[0]["content"]
+-	assert not [e for e in events if e.get("subagent_id")]
+-
+-
+ async def test_a_named_agent_runs_with_its_own_prompt_and_tools(tmp_path):
+ 	agents = [
+ 		SubagentConfig(
+@@ -318,6 +284,37 @@ async def test_a_subagent_cannot_start_subagents(tmp_path):
+ 	assert "gave up" in _of(events, "tool_result")[0]["content"]
+ 
+ 
++async def test_a_child_has_no_runner_so_nothing_inside_it_can_delegate(tmp_path):
++	@tool
++	async def delegate(*, ctx: ToolContext) -> ToolResult:
++		return ToolResult(content="runner: " + ("absent" if ctx.run_subagent is None else "present"))
++
++	session, events = _session(tmp_path)
++	assert session.server_tools is not None
++	session.server_tools["delegate"] = (
++		delegate  # what an extension tool would be, in the session and its children
++	)
++	model = ScriptedModel(
++		{
++			"go": [
++				AssistantMessage(content=[ToolCall(id="p1", name="delegate", arguments={})]),
++				AssistantMessage(content=[_spawn("c1", "try it")]),
++				AssistantMessage(content="done"),
++			],
++			"try it": [
++				AssistantMessage(content=[ToolCall(id="c2", name="delegate", arguments={})]),
++				AssistantMessage(content="tried"),
++			],
++		}
++	)
++
++	await _run(session, "go", model)
++
++	assert _of(events, "tool_result")[0]["content"] == "runner: present"
++	assert _of(events, "tool_result", subagent="c1")[0]["content"] == "runner: absent"
++	assert {e["subagent_id"] for e in events if e.get("subagent_id")} == {"c1"}
++
++
+ async def test_subagents_called_in_one_turn_run_together(tmp_path):
+ 	session, events = _session(tmp_path)
+ 	model = ScriptedModel(

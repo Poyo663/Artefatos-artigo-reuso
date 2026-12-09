@@ -1,0 +1,638 @@
+diff --git a/openlibrary/core/layout.py b/openlibrary/core/layout.py
+index 15fbdfc8a..1913fe38a 100644
+--- a/openlibrary/core/layout.py
++++ b/openlibrary/core/layout.py
+@@ -6,9 +6,16 @@ environment (loaders, globals, filters, i18n) stays easy to reason about
+ in isolation. Templates remain pure: Python prepares data, Jinja renders it.
+ """
+ 
++from __future__ import annotations
++
+ from collections.abc import Callable
+ from dataclasses import asdict, dataclass
+-from typing import Any, TypeVar
++from typing import TYPE_CHECKING, Any, TypeVar
++
++from openlibrary.accounts import get_current_user
++
++if TYPE_CHECKING:
++    from openlibrary.core.models import User
+ 
+ T = TypeVar("T")
+ 
+@@ -52,6 +59,93 @@ def _extract_stats_details() -> list[Any]:
+         return []
+ 
+ 
++def can_show_librarian_tools(path: str, user: User) -> bool:
++    """Check whether librarian environment tools should be active for the current path and user."""
++    if not (path and any(path.startswith(prefix) for prefix in ("/works/OL", "/authors/OL", "/books/OL", "/search"))):
++        return False
++    if not user:
++        return False
++    return user.is_librarian_or_higher()
++
++
++def _extract_body_classes() -> list[str]:
++    from infogami.utils.context import context as _ctx
++
++    bodyclass = list(_ctx.get("bodyclass", [])) if isinstance(_ctx.get("bodyclass"), (list, tuple)) else []
++    show_ol_shell = _ctx.get("show_ol_shell", True)
++    path = getattr(_ctx, "path", "") or _ctx.get("path", "")
++
++    if show_ol_shell and can_show_librarian_tools(path, get_current_user()):
++        bodyclass.append("show-librarian-tools")
++
++    return bodyclass
++
++
++def _extract_body_attrs() -> list[str]:
++    """Extract body attributes from the request context."""
++    from infogami.utils.context import context as _ctx
++
++    bodyattrs = list(_ctx.get("bodyattrs", [])) if isinstance(_ctx.get("bodyattrs"), (list, tuple)) else []
++    return bodyattrs
++
++
++def _extract_donate_script_url() -> str:
++    from openlibrary.plugins.upstream.utils import get_ia_host
++
++    ia_host = get_ia_host(allow_dev=True)
++    if ia_host != "archive.org":
++        return f"https://{ia_host}/includes/donate.js"
++    return "/cdn/archive.org/donate.js"
++
++
++def _extract_flash_messages() -> list[dict[str, str]]:
++    try:
++        from infogami.utils.flash import get_flash_messages
++
++        messages = get_flash_messages() or []
++        result: list[dict[str, str]] = []
++        for m in messages:
++            if isinstance(m, dict):
++                result.append({"type": str(m.get("type", "")), "message": str(m.get("message", ""))})
++            elif hasattr(m, "type") and hasattr(m, "message"):
++                result.append({"type": str(getattr(m, "type", "")), "message": str(getattr(m, "message", ""))})
++        return result
++    except Exception:  # noqa: BLE001
++        return []
++
++
++@dataclass(frozen=True)
++class AnnouncementBanner:
++    """Configuration for a dismissible announcement banner."""
++
++    content: str
++    cookie_name: str
++    cookie_duration_days: int = 30
++
++
++def _extract_announcement_banner() -> AnnouncementBanner | None:
++    announcement = ""
++    cookie_name = ""
++    cookie_duration_days = 30
++    if not (announcement and cookie_name):
++        return None
++
++    try:
++        import web
++
++        cookie_val = web.cookies().get(cookie_name)
++        if cookie_val == "1":
++            return None
++    except Exception:  # noqa: BLE001
++        pass
++
++    return AnnouncementBanner(
++        content=announcement,
++        cookie_name=cookie_name,
++        cookie_duration_days=cookie_duration_days,
++    )
++
++
+ @dataclass(frozen=True)
+ class LayoutContext:
+     """Precomputed data for the site layout. Strictly data, immutable.
+@@ -71,6 +165,32 @@ class LayoutContext:
+     lang: str
+     stats_summary: dict[str, Any]
+     stats_details: list[Any]
++    body_classes: list[str]
++    body_attrs: list[str]
++    donate_script_url: str
++    flash_messages: list[dict[str, str]]
++    announcement_banner: AnnouncementBanner | None = None
++
++    @property
++    def donate_script_src(self) -> str:
++        """Backward-compatibility alias for donate_script_url."""
++        return self.donate_script_url
++
++    @property
++    def body_class(self) -> str:
++        """Backward-compatibility property returning joined body classes."""
++        return " ".join(self.body_classes)
++
++    @property
++    def active_ui_lang(self) -> dict[str, str]:
++        """Resolve active language metadata from request language and supported languages."""
++        for lang_info in self.supported_languages:
++            if lang_info.get("code") == self.lang:
++                return lang_info
++        for lang_info in self.supported_languages:
++            if lang_info.get("code") == "en":
++                return lang_info
++        return {"code": "en", "localized": "English", "native": "English"}
+ 
+     @classmethod
+     def build(cls) -> LayoutContext:
+@@ -86,11 +206,16 @@ class LayoutContext:
+             is_debug=_safe(lambda: bool(query_param("debug")), False),
+             is_bot=_safe(lambda: req_context.get().is_bot, False),
+             total_time_ms=_safe(_extract_total_time_ms, 0.0),
+-            supported_languages=_safe(lambda: list(get_supported_languages().values()), []),
++            supported_languages=list(get_supported_languages().values()),
+             git_rev_hash=_safe(get_git_revision_short_hash, ""),
+             lang=_safe(get_request_lang, "en"),
+             stats_summary=_safe(_extract_stats_summary, {}),
+             stats_details=_safe(_extract_stats_details, []),
++            body_classes=_extract_body_classes(),
++            body_attrs=_extract_body_attrs(),
++            donate_script_url=_safe(_extract_donate_script_url, "/cdn/archive.org/donate.js"),
++            flash_messages=_extract_flash_messages(),
++            announcement_banner=_safe(_extract_announcement_banner, None),
+         )
+ 
+     def to_dict(self) -> dict[str, Any]:
+diff --git a/openlibrary/i18n/messages.pot b/openlibrary/i18n/messages.pot
+index 32460a499..8521dd877 100644
+--- a/openlibrary/i18n/messages.pot
++++ b/openlibrary/i18n/messages.pot
+@@ -650,6 +650,10 @@ msgstr ""
+ msgid "Next"
+ msgstr ""
+ 
++#: site.html.jinja
++msgid "It looks like you're offline."
++msgstr ""
++
+ #: status.html
+ msgid "Open Library server status"
+ msgstr ""
+@@ -4470,7 +4474,7 @@ msgstr ""
+ msgid "Terms of Service"
+ msgstr ""
+ 
+-#: lib/nav_foot.html.jinja site/alert.html
++#: lib/nav_foot.html.jinja site/alert.html.jinja
+ msgid "Donate"
+ msgstr ""
+ 
+@@ -4610,7 +4614,7 @@ msgstr ""
+ msgid "Open Library on GitHub"
+ msgstr ""
+ 
+-#: lib/nav_foot.html.jinja site/alert.html
++#: lib/nav_foot.html.jinja site/alert.html.jinja
+ msgid "Change Website Language"
+ msgstr ""
+ 
+@@ -5930,14 +5934,10 @@ msgstr ""
+ msgid "Less"
+ msgstr ""
+ 
+-#: site/alert.html
++#: site/alert.html.jinja
+ msgid "Internet Archive logo"
+ msgstr ""
+ 
+-#: site/body.html
+-msgid "It looks like you're offline."
+-msgstr ""
+-
+ #: site/head.html
+ msgid "Open Library is an open, editable library catalog, building towards a web page for every book ever published. Read, borrow, and discover more than 3M books for free."
+ msgstr ""
+diff --git a/openlibrary/templates/site.html.jinja b/openlibrary/templates/site.html.jinja
+index 5dc2a17c4..51a7ca09e 100644
+--- a/openlibrary/templates/site.html.jinja
++++ b/openlibrary/templates/site.html.jinja
+@@ -3,22 +3,50 @@
+ <!DOCTYPE html>
+ <html lang="{{ layout.lang }}">
+     {{ render_templetor_template("site/head", title=page.title) }}
+-    {{ render_templetor_template("site/body", page) }}
+-    {% if layout.show_ol_shell %}
+-        <div class="clearfix"></div>
+-        {% include "lib/nav_foot.html.jinja" %}
+-    {% endif %}
+-    {% if layout.is_debug %}
+-        {% include "site/stats.html.jinja" %}
+-    {% endif %}
+-    {% if not layout.is_bot %}
+-        <script src="/cdn/archive.org/athena.js" type="text/javascript"></script>
+-    {% endif %}
+-    <script src="{{ static_url('build/js/all.js') }}" type="module"></script>
+-    <script src="{{ static_url('build/components/production/ol-components.js') }}"
+-            type="module"></script>
+-    <div class="analytics-stats-time-calculator"
+-         data-time="{{ layout.total_time_ms }}"></div>
+-</body>
++    <body class="{{ layout.body_class }}"
++          {% for attr in layout.body_attrs %} {{ attr }}{% endfor %}>
++        <script>
++            // Provide a signal that JS will load
++            document.body.className += ' client-js';
++        </script>
++        <span id="top"></span>
++        <div id="offline-info">{{ _("It looks like you're offline.") }}</div>
++        {% if layout.show_ol_shell %}
++            {% include "site/alert.html.jinja" %}
++            {{ render_templetor_template('lib/nav_head', None) }}
++        {% endif %}
++        <main{% if layout.show_ol_shell %} id="test-body-mobile"{% endif %}>
++            {% if layout.show_ol_shell %}
++                {% if layout.flash_messages %}
++                    <div class="flash-messages">
++                        {% for flash in layout.flash_messages %}
++                            <div class="{{ flash['type'] }}"><span>{{ flash['message'] }}</span></div>
++                        {% endfor %}
++                    </div>
++                {% endif %}
++                {% if layout.announcement_banner %}
++                    {% include "site/banner.html.jinja" %}
++                {% endif %}
++            {% endif %}
++            {% block content %}
++                {{ page | safe }}
++            {% endblock %}
++        </main>
++        {% if layout.show_ol_shell %}
++            <div class="clearfix"></div>
++            {% include "lib/nav_foot.html.jinja" %}
++        {% endif %}
++        {% if layout.is_debug %}
++            {% include "site/stats.html.jinja" %}
++        {% endif %}
++        {% if not layout.is_bot %}
++            <script src="/cdn/archive.org/athena.js" type="text/javascript"></script>
++        {% endif %}
++        <script src="{{ static_url('build/js/all.js') }}" type="module"></script>
++        <script src="{{ static_url('build/components/production/ol-components.js') }}"
++                type="module"></script>
++        <div class="analytics-stats-time-calculator"
++             data-time="{{ layout.total_time_ms }}"></div>
++    </body>
+ </html>
+ {# djlint:on H016,H030 #}
+diff --git a/openlibrary/templates/site/alert.html b/openlibrary/templates/site/alert.html
+deleted file mode 100644
+index 97d48fc2c..000000000
+--- a/openlibrary/templates/site/alert.html
++++ /dev/null
+@@ -1,28 +0,0 @@
+-$if not is_bot():
+-  $:render_template('site/donation_banner')
+-
+-$ lang = get_lang() or 'en'
+-$ supported_languages = get_supported_languages()
+-$ active_ui_lang = supported_languages.get(lang) or supported_languages.get('en')
+-
+-<div id="topNotice">
+-  <div class="page-banner page-banner-black page-banner-center">
+-    <div class="iaBar">
+-        <a class="iaLogo" href="https://archive.org"><img alt="$_('Internet Archive logo')" src="/static/images/ia-logo.svg" width="160"></a>
+-        $# detect-missing-i18n-skip-line
+-        <a class="ghost-btn iabar-mobile" href="https://archive.org/donate/?platform=ol&origin=olwww-TopNavDonateButton" data-ol-link-track="IABar|DonateButton">$_('Donate') <span class="heart" aria-hidden="true">♥</span></a>
+-        <div class="language-component header-dropdown iabar-mobile">
+-        <details>
+-          <summary>
+-            <span>$active_ui_lang['localized']</span>
+-            $:macros.icon("globe", size="sm", label=_('Change Website Language'))
+-          </summary>
+-          <div class="language-dropdown-component">
+-            $ layout = storage(supported_languages=list(supported_languages.values()))
+-            $:render_jinja_template('languages/language_list.html.jinja', classes="dropdown-menu", layout=layout)
+-          </div>
+-        </details>
+-      </div>
+-    </div>
+-  </div>
+-</div>
+diff --git a/openlibrary/templates/site/alert.html.jinja b/openlibrary/templates/site/alert.html.jinja
+new file mode 100644
+index 000000000..bec824cd6
+--- /dev/null
++++ b/openlibrary/templates/site/alert.html.jinja
+@@ -0,0 +1,32 @@
++{% if not layout.is_bot %}
++    <div id="donato"></div>
++    <script src="{{ layout.donate_script_url }}" data-platform="ol"></script>
++{% endif %}
++<div id="topNotice">
++    <div class="page-banner page-banner-black page-banner-center">
++        <div class="iaBar">
++            <a class="iaLogo" href="https://archive.org">
++                <img alt="{{ _('Internet Archive logo') }}"
++                     src="{{ static_url('images/ia-logo.svg') }}"
++                     width="160">
++            </a>
++            {# detect-missing-i18n-skip-line #}
++            <a class="ghost-btn iabar-mobile"
++               href="https://archive.org/donate/?platform=ol&amp;origin=olwww-TopNavDonateButton"
++               data-ol-link-track="IABar|DonateButton">{{ _("Donate") }} <span class="heart" aria-hidden="true">♥</span></a>
++            <div class="language-component header-dropdown iabar-mobile">
++                <details>
++                    <summary>
++                        <span>{{ layout.active_ui_lang['localized'] }}</span>
++                        {{ icon("globe", size="sm", label=_("Change Website Language")) }}
++                    </summary>
++                    <div class="language-dropdown-component">
++                        {% with classes="dropdown-menu" %}
++                            {% include "languages/language_list.html.jinja" %}
++                        {% endwith %}
++                    </div>
++                </details>
++            </div>
++        </div>
++    </div>
++</div>
+diff --git a/openlibrary/templates/site/banner.html b/openlibrary/templates/site/banner.html
+deleted file mode 100644
+index f68a9125f..000000000
+--- a/openlibrary/templates/site/banner.html
++++ /dev/null
+@@ -1,20 +0,0 @@
+-$def with (announcement, cookie_name, cookie_duration_days=30)
+-
+-$# Renders a dismissible banner element containing the given announcement.
+-$# If the patron has dismissed the banner in the past, the banner will not
+-$# be rendered.
+-$#
+-$# announcement (str) -- Rendered content that will be displayed in the banner
+-$# cookie_name (str) -- identifier for the banner. If the user dismisses the banner, a cookie with this name is set
+-$# cookie_duration_days (int) -- TTL before cookie expires in days
+-
+-$ cookie_val = cookies().get(cookie_name)
+-
+-$# Show banner if the cookie is completely missing, OR if it exists but is not '1'
+-$ show_banner = cookie_val != '1'
+-
+-$if show_banner:
+-    <div data-cookie-name="$cookie_name" data-cookie-duration-days="$cookie_duration_days" class="page-banner--dismissable">
+-        <span class="page-banner--dismissable-content">$:announcement</span>
+-        <div class="page-banner--dismissable-close"></div>
+-    </div>
+diff --git a/openlibrary/templates/site/banner.html.jinja b/openlibrary/templates/site/banner.html.jinja
+new file mode 100644
+index 000000000..3ba21c834
+--- /dev/null
++++ b/openlibrary/templates/site/banner.html.jinja
+@@ -0,0 +1,8 @@
++{% if layout.announcement_banner %}
++    <div data-cookie-name="{{ layout.announcement_banner.cookie_name }}"
++         data-cookie-duration-days="{{ layout.announcement_banner.cookie_duration_days }}"
++         class="page-banner--dismissable">
++        <span class="page-banner--dismissable-content">{{ layout.announcement_banner.content | safe }}</span>
++        <div class="page-banner--dismissable-close"></div>
++    </div>
++{% endif %}
+diff --git a/openlibrary/templates/site/body.html b/openlibrary/templates/site/body.html
+deleted file mode 100644
+index 6e7025095..000000000
+--- a/openlibrary/templates/site/body.html
++++ /dev/null
+@@ -1,40 +0,0 @@
+-$def with (page)
+-
+-$ bodyclass = ctx.get('bodyclass', [])
+-$ show_ol_shell = ctx.get('show_ol_shell', True)
+-$ bodyattrs = ctx.get('bodyattrs', [])
+-
+-$if show_ol_shell and (ctx.path.startswith('/works/OL') or ctx.path.startswith('/authors/OL') or ctx.path.startswith('/books/OL') or ctx.path.startswith('/search')):
+-  $if ctx.user and ((ctx.user.is_librarian() or ctx.user.is_admin())):
+-    $bodyclass.append('show-librarian-tools')
+-    $bodyattrs.append('data-username="%s"' % ctx.user.key.split('/')[-1])
+-
+-<body class="$(' '.join(bodyclass))" $:(' '.join(bodyattrs))>
+-  <script>
+-      // Provide a signal that JS will load
+-      document.body.className += ' client-js';
+-  </script>
+-  <span id="top"></span>
+-  <div id="offline-info">$_("It looks like you're offline.")</div>
+-  $# on form pages e.g. manage-covers, add-cover we do not display the header
+-  $# this is consistent with version 1.
+-  $if show_ol_shell:
+-    $:render_template("site/alert")
+-    $:render_template("lib/nav_head", None)
+-  $# don't render test-body-mobile for iframes
+-  <main $:('id="test-body-mobile"' if show_ol_shell else '')>
+-    $if show_ol_shell:
+-      $#print errors (hidden by default as styles are loaded via JS)
+-      <div class="flash-messages">
+-      $for flash in get_flash_messages():
+-        <div class="$flash.type"><span>$flash.message</span></div>
+-      </div>
+-      $# Announcement banner will only be rendered if announcement and storage_key variables are set.
+-      $# Be sure to escape any single quotes inside of the announcement HTML string.
+-      $ announcement = ''
+-      $# Include date in cookie name to avoid name collisions (something like '{prefix}{YY}{MM}{DD}' would work well)
+-      $ cookie_name = ''
+-      $if announcement and cookie_name:
+-        $:render_template('site/banner', announcement, cookie_name, cookie_duration_days=30)
+-    $:page
+-  </main>
+diff --git a/openlibrary/templates/site/donation_banner.html b/openlibrary/templates/site/donation_banner.html
+deleted file mode 100644
+index fa15162fd..000000000
+--- a/openlibrary/templates/site/donation_banner.html
++++ /dev/null
+@@ -1,13 +0,0 @@
+-$ ia_host = get_ia_host(allow_dev=True)
+-
+-$# The following allows archive.org staff to test banners without
+-$# needing to reload openlibrary services
+-$# Note donate.js also reads the ?ymd=YYYYMMDD parameter and the
+-$# `variant` parameter.
+-$if ia_host != "archive.org":
+-    $ script_src = "https://%s/includes/donate.js" % ia_host
+-$else:
+-    $ script_src = "/cdn/archive.org/donate.js"
+-
+-<div id="donato"></div>
+-<script src="$script_src" data-platform="ol"></script>
+diff --git a/openlibrary/tests/core/test_jinja.py b/openlibrary/tests/core/test_jinja.py
+index 5df7c639c..0bba82e20 100644
+--- a/openlibrary/tests/core/test_jinja.py
++++ b/openlibrary/tests/core/test_jinja.py
+@@ -85,13 +85,9 @@ def _create_validation_env() -> jinja2.Environment:
+ 
+     # Stubbed: this env only validates template structure, without infogami's
+     # runtime template disk-loading or template globals.
+-    # For layouts/base.html.jinja the head/body fragments are rendered via
+-    # render_templetor_template. Return minimal valid HTML so base's
+-    # opening/closing tags stay balanced when rendered in isolation.
++    # For layouts/site.html.jinja the head and nav fragments are rendered via
++    # render_templetor_template.
+     def _stub_render_templetor(name, *a, **kw):
+-        if name == "site/body":
+-            # base provides </body></html>, body fragment provides <body><main>
+-            return "<body><main>stub</main>"
+         return ""
+ 
+     env.globals["render_templetor_template"] = _stub_render_templetor
+@@ -159,6 +155,13 @@ def test_site_layout_template_uses_jinja_template(monkeypatch):
+         assert isinstance(layout.lang, str)
+         assert isinstance(layout.stats_summary, dict)
+         assert isinstance(layout.stats_details, list)
++        assert isinstance(layout.body_classes, list)
++        assert isinstance(layout.body_attrs, list)
++        assert isinstance(layout.body_class, str)
++        assert isinstance(layout.active_ui_lang, dict)
++        assert isinstance(layout.donate_script_url, str)
++        assert isinstance(layout.flash_messages, list)
++        assert layout.announcement_banner is None or hasattr(layout.announcement_banner, "content")
+         # No flat layout keys should leak into root context
+         for key in (
+             "show_ol_shell",
+@@ -170,6 +173,11 @@ def test_site_layout_template_uses_jinja_template(monkeypatch):
+             "lang",
+             "stats_summary",
+             "stats_details",
++            "body_classes",
++            "body_attrs",
++            "donate_script_url",
++            "flash_messages",
++            "announcement_banner",
+         ):
+             assert key not in kwargs
+         return rendered
+diff --git a/openlibrary/tests/core/test_layout.py b/openlibrary/tests/core/test_layout.py
+index 089e1a9c1..01431065e 100644
+--- a/openlibrary/tests/core/test_layout.py
++++ b/openlibrary/tests/core/test_layout.py
+@@ -5,11 +5,22 @@ import re
+ 
+ import pytest
+ 
+-from openlibrary.core.layout import LayoutContext
++import infogami.utils.flash as flash_module
++from infogami.utils.context import context as infogami_ctx
++from openlibrary.core.layout import AnnouncementBanner, LayoutContext, can_show_librarian_tools
++
++
++@pytest.fixture(autouse=True)
++def _patch_get_current_user(monkeypatch):
++    """Default get_current_user to None for layout tests so LayoutContext.build() is safe."""
++    monkeypatch.setattr("openlibrary.core.layout.get_current_user", lambda: None)
++
+ 
+ TEMPLATES_DIR = pathlib.Path(__file__).resolve().parents[3] / "openlibrary" / "templates"
+ LAYOUT_TEMPLATES = [
+     TEMPLATES_DIR / "site.html.jinja",
++    TEMPLATES_DIR / "site" / "alert.html.jinja",
++    TEMPLATES_DIR / "site" / "banner.html.jinja",
+     TEMPLATES_DIR / "lib" / "nav_foot.html.jinja",
+     TEMPLATES_DIR / "languages" / "language_list.html.jinja",
+     TEMPLATES_DIR / "site" / "stats.html.jinja",
+@@ -68,6 +79,98 @@ def test_layout_context_is_frozen():
+         lang="en",
+         stats_summary={},
+         stats_details=[],
++        body_classes=[],
++        body_attrs=[],
++        donate_script_url="",
++        flash_messages=[],
++        announcement_banner=None,
+     )
+     with pytest.raises((AttributeError, TypeError)):
+         layout.lang = "fr"  # type: ignore[misc]
++
++
++def test_can_show_librarian_tools():
++    """Librarian tools should only activate for privileged users on specific catalog paths."""
++
++    class LibrarianUser:
++        def is_librarian_or_higher(self):
++            return True
++
++    class NormalUser:
++        def is_librarian_or_higher(self):
++            return False
++
++    assert can_show_librarian_tools("/works/OL12345W", LibrarianUser())
++    assert can_show_librarian_tools("/authors/OL12345A", LibrarianUser())
++    assert can_show_librarian_tools("/books/OL12345M", LibrarianUser())
++    assert can_show_librarian_tools("/search", LibrarianUser())
++    assert not can_show_librarian_tools("/about", LibrarianUser())
++    assert not can_show_librarian_tools("/works/OL12345W", NormalUser())
++    assert not can_show_librarian_tools("/works/OL12345W", None)
++
++
++def test_layout_build_body_classes_and_librarian_tools(monkeypatch, request_context_fixture):
++    """LayoutContext should include 'show-librarian-tools' for librarians on catalog paths."""
++    request_context_fixture(lang="en")
++
++    class MockUser:
++        key = "/people/librarian_bob"
++
++        def is_librarian_or_higher(self):
++            return True
++
++    mock_user = MockUser()
++    infogami_ctx["bodyclass"] = ["custom-class"]
++    infogami_ctx["bodyattrs"] = ["itemscope"]
++    infogami_ctx["show_ol_shell"] = True
++    infogami_ctx["path"] = "/works/OL12345W"
++    infogami_ctx["user"] = mock_user
++    monkeypatch.setattr("openlibrary.core.layout.get_current_user", lambda: mock_user)
++
++    layout = LayoutContext.build()
++    assert "custom-class" in layout.body_classes
++    assert "show-librarian-tools" in layout.body_classes
++    assert "custom-class" in layout.body_class
++    assert "show-librarian-tools" in layout.body_class
++    assert "itemscope" in layout.body_attrs
++
++    # Reset
++    infogami_ctx.clear()
++
++
++def test_layout_build_active_ui_lang(request_context_fixture):
++    """LayoutContext should resolve active_ui_lang property from request language."""
++    request_context_fixture(lang="es")
++    layout = LayoutContext.build()
++    assert layout.active_ui_lang["code"] == "es"
++    assert layout.active_ui_lang["native"] == "Español"
++
++
++def test_layout_build_donate_script_url(monkeypatch, request_context_fixture):
++    """LayoutContext should set donate_script_url and backward-compatible donate_script_src."""
++    request_context_fixture(lang="en")
++    layout = LayoutContext.build()
++    assert layout.donate_script_url == "/cdn/archive.org/donate.js"
++    assert layout.donate_script_src == "/cdn/archive.org/donate.js"
++
++
++def test_layout_build_flash_messages(monkeypatch, request_context_fixture):
++    """LayoutContext should extract and format flash messages into pure dicts."""
++    request_context_fixture(lang="en")
++    monkeypatch.setattr(
++        flash_module,
++        "get_flash_messages",
++        lambda: [{"type": "error", "message": "Invalid password"}],
++    )
++    layout = LayoutContext.build()
++    assert layout.flash_messages == [{"type": "error", "message": "Invalid password"}]
++
++
++def test_announcement_banner_structure():
++    """AnnouncementBanner should be a frozen data object."""
++    banner = AnnouncementBanner(content="Maintenance scheduled", cookie_name="maint_2026", cookie_duration_days=7)
++    assert banner.content == "Maintenance scheduled"
++    assert banner.cookie_name == "maint_2026"
++    assert banner.cookie_duration_days == 7
++    with pytest.raises((AttributeError, TypeError)):
++        banner.content = "New content"  # type: ignore[misc]

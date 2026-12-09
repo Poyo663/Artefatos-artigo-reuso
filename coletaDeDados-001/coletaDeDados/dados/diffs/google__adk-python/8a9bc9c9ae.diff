@@ -1,0 +1,994 @@
+diff --git a/src/google/adk/events/_interrupts.py b/src/google/adk/events/_interrupts.py
+index 67e1d552..89a3ef20 100644
+--- a/src/google/adk/events/_interrupts.py
++++ b/src/google/adk/events/_interrupts.py
+@@ -72,6 +72,11 @@ def extract_event_interrupt_ids(event: Event) -> set[str]:
+   return interrupt_ids
+ 
+ 
++def is_interrupt_event(event: Event) -> bool:
++  """Returns True if `event` represents an interrupt pause."""
++  return bool(extract_event_interrupt_ids(event))
++
++
+ def index_open_interrupts(events: Sequence[Event]) -> dict[str, OpenInterrupt]:
+   """Indexes interrupts in `events` that have not yet been answered.
+ 
+diff --git a/src/google/adk/workflow/utils/_rehydration_utils.py b/src/google/adk/workflow/utils/_rehydration_utils.py
+index 4cd40309..2c241676 100644
+--- a/src/google/adk/workflow/utils/_rehydration_utils.py
++++ b/src/google/adk/workflow/utils/_rehydration_utils.py
+@@ -28,6 +28,8 @@ from pydantic import TypeAdapter
+ from pydantic import ValidationError
+ 
+ from ...events._branch_path import _BranchPath
++from ...events._interrupts import extract_event_interrupt_ids
++from ...events._interrupts import is_interrupt_event
+ from ...events._node_path_builder import _NodePathBuilder
+ from ...events.event import Event
+ from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+@@ -418,8 +420,6 @@ def _reconstruct_node_states(
+         child.error_code = event.error_code
+ 
+     # 6. Extract interrupts and their schemas
+-    from ...events._interrupts import extract_event_interrupt_ids
+-
+     interrupt_ids_to_process = extract_event_interrupt_ids(event)
+ 
+     if interrupt_ids_to_process:
+@@ -455,17 +455,9 @@ def is_terminal_event(event: Event) -> bool:
+     return True
+   if event.actions and event.actions.route is not None:
+     return True
+-  if event.long_running_tool_ids:
+-    return True
+   if event.error_code is not None:
+     return True
+-
+-  from ._workflow_hitl_utils import has_auth_request_function_call
+-  from ._workflow_hitl_utils import has_request_input_function_call
+-
+-  if has_request_input_function_call(event) or has_auth_request_function_call(
+-      event
+-  ):
++  if is_interrupt_event(event):
+     return True
+ 
+   return False
+diff --git a/src/google/adk/workflow/utils/_replay_manager.py b/src/google/adk/workflow/utils/_replay_manager.py
+index f58e18c3..09a573a8 100644
+--- a/src/google/adk/workflow/utils/_replay_manager.py
++++ b/src/google/adk/workflow/utils/_replay_manager.py
+@@ -20,6 +20,7 @@ import logging
+ 
+ from ...agents.context import Context
+ from ...events._branch_path import _BranchPath
++from ...events._interrupts import is_interrupt_event
+ from ...events._node_path_builder import _NodePathBuilder
+ from ...events._rewind_events import _apply_rewinds
+ from ...events.event import Event
+@@ -27,21 +28,10 @@ from ._rehydration_utils import _ChildScanState
+ from ._rehydration_utils import _reconstruct_node_states
+ from ._rehydration_utils import is_terminal_event
+ from ._replay_sequence_barrier import ReplaySequenceBarrier
+-from ._workflow_hitl_utils import has_auth_request_function_call
+-from ._workflow_hitl_utils import has_request_input_function_call
+ 
+ logger = logging.getLogger("google_adk." + __name__)
+ 
+ 
+-def _is_interrupt_event(event: Event) -> bool:
+-  """Determines if an event represents an interrupt."""
+-  if event.long_running_tool_ids:
+-    return True
+-  return has_request_input_function_call(
+-      event
+-  ) or has_auth_request_function_call(event)
+-
+-
+ class ReplayManager:
+   """Unifies rehydration, replay interception, and sequence barrier synchronization across static and dynamic nodes."""
+ 
+@@ -294,7 +284,7 @@ class ReplayManager:
+               and event.node_info.output_for
+               and str(child_path) in event.node_info.output_for
+           )
+-          or _is_interrupt_event(event)
++          or is_interrupt_event(event)
+       )
+       if not is_child_event:
+         continue
+@@ -309,7 +299,7 @@ class ReplayManager:
+           sequence.remove(segment)
+         sequence.append(segment)
+         # Only non-interrupt terminal outcomes mark the child completed.
+-        if not _is_interrupt_event(event) and (
++        if not is_interrupt_event(event) and (
+             event.output is not None
+             or (
+                 event.node_info
+diff --git a/src/google/adk/workflow/utils/_workflow_hitl_utils.py b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+index 641559e1..e55fcd44 100644
+--- a/src/google/adk/workflow/utils/_workflow_hitl_utils.py
++++ b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+@@ -92,27 +92,6 @@ def create_request_input_event(request_input: RequestInput) -> Event:
+   )
+ 
+ 
+-def has_request_input_function_call(event: Event) -> bool:
+-  """Checks if an event contains a `request_input` function call."""
+-  if not (event.content and event.content.parts):
+-    return False
+-  return any(
+-      p.function_call
+-      and p.function_call.name == REQUEST_INPUT_FUNCTION_CALL_NAME
+-      for p in event.content.parts
+-  )
+-
+-
+-def has_auth_request_function_call(event: Event) -> bool:
+-  """Checks if an event contains an `adk_request_credential` function call."""
+-  if not (event.content and event.content.parts):
+-    return False
+-  return any(
+-      p.function_call and p.function_call.name == REQUEST_EUC_FUNCTION_CALL_NAME
+-      for p in event.content.parts
+-  )
+-
+-
+ def create_request_input_response(
+     interrupt_id: str,
+     response: Mapping[str, Any],
+@@ -136,23 +115,6 @@ def create_request_input_response(
+   )
+ 
+ 
+-def get_request_input_interrupt_ids(event: Event) -> list[str]:
+-  """Extracts interrupt_ids from an event containing `request_input` function
+-  calls.
+-  """
+-  interrupt_ids: list[str] = []
+-  if not event.content or not event.content.parts:
+-    return interrupt_ids
+-  for part in event.content.parts:
+-    if (
+-        part.function_call
+-        and part.function_call.name == REQUEST_INPUT_FUNCTION_CALL_NAME
+-        and part.function_call.id is not None
+-    ):
+-      interrupt_ids.append(part.function_call.id)
+-  return interrupt_ids
+-
+-
+ # ---------------------------------------------------------------------------
+ # Auth credential utilities
+ # ---------------------------------------------------------------------------
+diff --git a/tests/unittests/events/test_interrupts.py b/tests/unittests/events/test_interrupts.py
+index 073a5394..8b196097 100644
+--- a/tests/unittests/events/test_interrupts.py
++++ b/tests/unittests/events/test_interrupts.py
+@@ -18,10 +18,11 @@ from __future__ import annotations
+ 
+ from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events._interrupts import index_open_interrupts
++from google.adk.events._interrupts import is_interrupt_event
+ from google.adk.events.event import Event
+-from google.adk.flows.llm_flows.tools._functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+-from google.adk.flows.llm_flows.tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME
+-from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
++from google.adk.utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
++from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
++from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.genai import types
+ 
+ 
+@@ -111,6 +112,39 @@ class TestExtractEventInterruptIds:
+     assert extract_event_interrupt_ids(ev) == {'fc-cred'}
+ 
+ 
++class TestIsInterruptEvent:
++  """Tests `is_interrupt_event`."""
++
++  def test_true_when_long_running_tool_ids_present(self):
++    assert (
++        is_interrupt_event(Event(author='agent', long_running_tool_ids={'x'}))
++        is True
++    )
++
++  def test_true_for_legacy_request_input_and_credential_calls(self):
++    req_ev = _fc_event(
++        author='node',
++        call_id='fc-1',
++        call_name=REQUEST_INPUT_FUNCTION_CALL_NAME,
++    )
++    cred_ev = _fc_event(
++        author='node',
++        call_id='fc-2',
++        call_name=REQUEST_EUC_FUNCTION_CALL_NAME,
++    )
++    assert is_interrupt_event(req_ev) is True
++    assert is_interrupt_event(cred_ev) is True
++
++  def test_false_for_non_interrupt_events(self):
++    assert is_interrupt_event(Event(author='node')) is False
++    regular_fc = _fc_event(
++        author='node',
++        call_id='fc-3',
++        call_name='other_tool',
++    )
++    assert is_interrupt_event(regular_fc) is False
++
++
+ class TestIndexOpenInterrupts:
+   """Tests `index_open_interrupts`."""
+ 
+diff --git a/tests/unittests/flows/llm_flows/core/test_resume_matrix.py b/tests/unittests/flows/llm_flows/core/test_resume_matrix.py
+index 7d094299..c06dd168 100644
+--- a/tests/unittests/flows/llm_flows/core/test_resume_matrix.py
++++ b/tests/unittests/flows/llm_flows/core/test_resume_matrix.py
+@@ -27,6 +27,7 @@ from typing import Any
+ from google.adk.agents.llm_agent import LlmAgent
+ from google.adk.apps.app import App
+ from google.adk.apps.app import ResumabilityConfig
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events.event import Event
+ from google.adk.events.request_input import RequestInput
+ from google.adk.flows.llm_flows.tools._functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+@@ -34,11 +35,10 @@ from google.adk.tools._node_tool import NodeTool
+ from google.adk.tools.function_tool import FunctionTool
+ from google.adk.tools.long_running_tool import LongRunningFunctionTool
+ from google.adk.tools.tool_context import ToolContext
++from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.adk.workflow._base_node import START
+ from google.adk.workflow._workflow import Workflow
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.genai import types
+ from pydantic import BaseModel
+ import pytest
+@@ -317,7 +317,7 @@ def _build_turn2_reply(
+         )
+     ]
+     assert len(req_events) == 1
+-    interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++    [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+     part = create_request_input_response(interrupt_id, {"value": "approved"})
+     return testing_utils.UserContent(part)
+ 
+diff --git a/tests/unittests/tools/test_function_tool.py b/tests/unittests/tools/test_function_tool.py
+index 624948c2..556b6f47 100644
+--- a/tests/unittests/tools/test_function_tool.py
++++ b/tests/unittests/tools/test_function_tool.py
+@@ -1642,12 +1642,12 @@ async def test_generator_tool_pauses_on_request_input_and_resumes(
+   from google.adk.agents.llm_agent import Agent
+   from google.adk.apps.app import App
+   from google.adk.apps.app import ResumabilityConfig
++  from google.adk.events._interrupts import extract_event_interrupt_ids
+   from google.adk.events.event import Event
+   from google.adk.events.request_input import RequestInput
+   from google.adk.models.llm_response import LlmResponse
++  from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+   from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-  from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-  from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+   from google.genai import types
+ 
+   from .. import testing_utils
+@@ -1699,7 +1699,7 @@ async def test_generator_tool_pauses_on_request_input_and_resumes(
+           for p in (e.content.parts if e.content and e.content.parts else [])
+       )
+   ]
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   invocation_id = req_events[0].invocation_id
+   resume_part = create_request_input_response(interrupt_id, {"text": "APAC"})
+   events2 = await runner.run_async(
+@@ -1784,12 +1784,12 @@ async def test_generator_tool_repeated_calls_isolate_node_path_and_hitl_state():
+   from google.adk.agents.llm_agent import Agent
+   from google.adk.apps.app import App
+   from google.adk.apps.app import ResumabilityConfig
++  from google.adk.events._interrupts import extract_event_interrupt_ids
+   from google.adk.events.event import Event
+   from google.adk.events.request_input import RequestInput
+   from google.adk.models.llm_response import LlmResponse
++  from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+   from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-  from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-  from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+   from google.genai import types
+ 
+   from .. import testing_utils
+@@ -1846,7 +1846,7 @@ async def test_generator_tool_repeated_calls_isolate_node_path_and_hitl_state():
+           for p in (e.content.parts if e.content and e.content.parts else [])
+       )
+   )
+-  interrupt_id1 = get_request_input_interrupt_ids(req_event1)[0]
++  [interrupt_id1] = extract_event_interrupt_ids(req_event1)
+   invocation_id = req_event1.invocation_id
+ 
+   # Step 2: Resume first call ("APAC"); model then calls ask_and_analyze("marketing"),
+@@ -1866,7 +1866,7 @@ async def test_generator_tool_repeated_calls_isolate_node_path_and_hitl_state():
+           for p in (e.content.parts if e.content and e.content.parts else [])
+       )
+   )
+-  interrupt_id2 = get_request_input_interrupt_ids(req_event2)[0]
++  [interrupt_id2] = extract_event_interrupt_ids(req_event2)
+ 
+   # Step 3: Resume second call ("EMEA") and complete.
+   events3 = await runner.run_async(
+diff --git a/tests/unittests/workflow/test_function_node.py b/tests/unittests/workflow/test_function_node.py
+index 2462a9c0..a9dc909a 100644
+--- a/tests/unittests/workflow/test_function_node.py
++++ b/tests/unittests/workflow/test_function_node.py
+@@ -29,6 +29,7 @@ from unittest import mock
+ from google.adk.agents.context import Context
+ from google.adk.apps.app import App
+ from google.adk.apps.app import ResumabilityConfig
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events._node_path_builder import _NodePathBuilder
+ from google.adk.events.event import Event
+ from google.adk.events.event import Event as AdkEvent
+@@ -42,7 +43,6 @@ from google.adk.workflow._function_node import _sync_to_async_gen
+ from google.adk.workflow._node_status import NodeStatus
+ from google.adk.workflow._workflow import Workflow
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+ from google.genai import types
+ from pydantic import BaseModel
+ import pytest
+@@ -476,7 +476,7 @@ async def test_function_node_hitl(request: pytest.FixtureRequest):
+   # Then: It should yield a RequestInput event with a valid ID
+   req_events = get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   invocation_id = events1[0].invocation_id
+ 
+   # Verify that the FunctionCall object actually has the id set
+@@ -1708,7 +1708,7 @@ class TestAuthConfig:
+     assert review_req is not None
+ 
+     # Turn 3: answer review_node -> auth_fn_node must NOT run a second time.
+-    review_id = get_request_input_interrupt_ids(review_req)[0]
++    [review_id] = extract_event_interrupt_ids(review_req)
+     await runner.run_async(
+         new_message=testing_utils.UserContent(
+             create_request_input_response(review_id, {'approved': True})
+diff --git a/tests/unittests/workflow/test_node_tool.py b/tests/unittests/workflow/test_node_tool.py
+index cfab6430..e58b989b 100644
+--- a/tests/unittests/workflow/test_node_tool.py
++++ b/tests/unittests/workflow/test_node_tool.py
+@@ -21,12 +21,14 @@ from google.adk.agents.context import Context
+ from google.adk.agents.llm_agent import LlmAgent
+ from google.adk.apps.app import App
+ from google.adk.apps.app import ResumabilityConfig
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events.event import Event
+ from google.adk.events.request_input import RequestInput
+ from google.adk.flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+ from google.adk.tools._node_tool import NodeTool
+ from google.adk.tools.function_tool import FunctionTool
+ from google.adk.tools.long_running_tool import LongRunningFunctionTool
++from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.adk.workflow import JoinNode
+ from google.adk.workflow import node
+ from google.adk.workflow import START
+@@ -35,8 +37,6 @@ from google.adk.workflow._function_node import FunctionNode
+ from google.adk.workflow._node_status import NodeStatus
+ from google.adk.workflow._workflow import Workflow
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.genai import types
+ from pydantic import BaseModel
+ from pydantic import Field
+@@ -153,7 +153,7 @@ async def test_workflow_as_tool_hitl_resume(request: pytest.FixtureRequest):
+   args = request_input_event.content.parts[0].function_call.args
+   assert args['message'] == 'What is your name and age?'
+ 
+-  interrupt_id = get_request_input_interrupt_ids(request_input_event)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request_input_event)
+   invocation_id = request_input_event.invocation_id
+ 
+   # Turn 2: Resume with the user input resolving the interrupt.
+@@ -251,7 +251,7 @@ async def test_workflow_as_tool_hitl_resume_non_resumable_app(
+   args = request_input_event.content.parts[0].function_call.args
+   assert args['message'] == 'What is your name and age?'
+ 
+-  interrupt_id = get_request_input_interrupt_ids(request_input_event)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request_input_event)
+   invocation_id = request_input_event.invocation_id
+ 
+   # Turn 2: Resume with the user input resolving the interrupt.
+@@ -643,7 +643,7 @@ async def test_workflow_tool_with_dynamic_node_hitl_resume(
+       events1, REQUEST_INPUT_FUNCTION_CALL_NAME
+   )
+   assert request_input_event is not None
+-  interrupt_id = get_request_input_interrupt_ids(request_input_event)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request_input_event)
+   invocation_id = request_input_event.invocation_id
+ 
+   # Turn 2: Resume with the user input response.
+@@ -759,7 +759,7 @@ async def test_workflow_as_tool_nested_hitl(request: pytest.FixtureRequest):
+   args = request_input_event.content.parts[0].function_call.args
+   assert args['message'] == 'Give me some input:'
+ 
+-  interrupt_id = get_request_input_interrupt_ids(request_input_event)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request_input_event)
+   invocation_id = request_input_event.invocation_id
+ 
+   # Turn 2: Resume
+@@ -880,7 +880,7 @@ async def test_workflow_as_tool_nested_multi_hitl(
+       events1, REQUEST_INPUT_FUNCTION_CALL_NAME
+   )
+   assert request_input_event1 is not None
+-  interrupt_id1 = get_request_input_interrupt_ids(request_input_event1)[0]
++  [interrupt_id1] = extract_event_interrupt_ids(request_input_event1)
+   invocation_id = request_input_event1.invocation_id
+ 
+   # Turn 2: Resume first HITL -> triggers second HITL
+@@ -894,7 +894,7 @@ async def test_workflow_as_tool_nested_multi_hitl(
+       events2, REQUEST_INPUT_FUNCTION_CALL_NAME
+   )
+   assert request_input_event2 is not None
+-  interrupt_id2 = get_request_input_interrupt_ids(request_input_event2)[0]
++  [interrupt_id2] = extract_event_interrupt_ids(request_input_event2)
+   assert interrupt_id1 != interrupt_id2
+ 
+   # Turn 3: Resume second HITL -> finishes
+@@ -2150,11 +2150,10 @@ async def test_node_tool_repeated_calls_do_not_share_resume_input(
+   req1 = workflow_testing_utils.find_function_call_event(
+       events1, REQUEST_INPUT_FUNCTION_CALL_NAME
+   )
++  [req1_interrupt_id] = extract_event_interrupt_ids(req1)
+   events2 = await runner.run_async(
+       new_message=testing_utils.UserContent(
+-          create_request_input_response(
+-              get_request_input_interrupt_ids(req1)[0], {'text': 'APAC'}
+-          )
++          create_request_input_response(req1_interrupt_id, {'text': 'APAC'})
+       ),
+       invocation_id=req1.invocation_id,
+   )
+diff --git a/tests/unittests/workflow/test_tool_node.py b/tests/unittests/workflow/test_tool_node.py
+index 0e4cc1c8..dbf67d6f 100644
+--- a/tests/unittests/workflow/test_tool_node.py
++++ b/tests/unittests/workflow/test_tool_node.py
+@@ -20,6 +20,7 @@ from typing import Any
+ 
+ from google.adk.agents.context import Context
+ from google.adk.apps.app import ResumabilityConfig
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events.event import Event
+ from google.adk.events.request_input import RequestInput
+ from google.adk.platform import uuid as platform_uuid
+@@ -28,14 +29,13 @@ from google.adk.tools.base_tool import BaseTool
+ from google.adk.tools.bash_tool import ExecuteBashTool
+ from google.adk.tools.function_tool import FunctionTool
+ from google.adk.tools.tool_confirmation import ToolConfirmation
++from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.adk.workflow import node
+ from google.adk.workflow import START
+ from google.adk.workflow._errors import WorkflowDataError
+ from google.adk.workflow._tool_node import _ToolNode as ToolNode
+ from google.adk.workflow._workflow import Workflow
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.genai import types
+ from pydantic import BaseModel
+ import pytest
+@@ -668,7 +668,7 @@ class _ConfirmationWorkflow:
+ 
+   async def answer(self, request: Event, response: dict[str, Any]) -> None:
+     """Resumes the workflow with the user's answer to the request."""
+-    interrupt_id = get_request_input_interrupt_ids(request)[0]
++    [interrupt_id] = extract_event_interrupt_ids(request)
+     await self.runner.run_async(
+         new_message=testing_utils.UserContent(
+             create_request_input_response(interrupt_id, response)
+@@ -889,7 +889,7 @@ async def _answer(
+ 
+   Returns the next input request the workflow paused on, if any.
+   """
+-  interrupt_id = get_request_input_interrupt_ids(request)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request)
+   events = await runner.run_async(
+       new_message=testing_utils.UserContent(
+           create_request_input_response(interrupt_id, response)
+@@ -1438,7 +1438,7 @@ async def test_tool_node_non_function_tool_no_output_fast_forwards_on_resume(
+   assert request is not None
+ 
+   # Turn 2: resume pause_node. Tool should fast-forward and NOT re-execute.
+-  interrupt_id = get_request_input_interrupt_ids(request)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request)
+   await runner.run_async(
+       new_message=testing_utils.UserContent(
+           create_request_input_response(interrupt_id, {"status": "ok"})
+diff --git a/tests/unittests/workflow/test_workflow_failures.py b/tests/unittests/workflow/test_workflow_failures.py
+index 53a6080e..80df60ad 100644
+--- a/tests/unittests/workflow/test_workflow_failures.py
++++ b/tests/unittests/workflow/test_workflow_failures.py
+@@ -25,6 +25,7 @@ from google.adk.agents.context import Context
+ from google.adk.agents.invocation_context import InvocationContext
+ from google.adk.apps.app import App
+ from google.adk.apps.app import ResumabilityConfig
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events.event import Event
+ from google.adk.plugins.base_plugin import BasePlugin
+ # Added for the moved test
+@@ -41,7 +42,6 @@ from google.adk.workflow._node_status import NodeStatus
+ from google.adk.workflow._retry_config import RetryConfig
+ from google.adk.workflow._workflow import Workflow
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+ from google.genai import types
+ from pydantic import ConfigDict
+ from pydantic import Field
+@@ -1658,7 +1658,7 @@ async def test_retried_node_not_rerun_on_resume(
+   assert flaky_in_graph.tracker['iteration_count'] == 2
+ 
+   req_events = get_request_input_events(events)
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   user_input = create_request_input_response(interrupt_id, {'ok': True})
+   await runner.run_async(
+       new_message=testing_utils.UserContent(user_input),
+diff --git a/tests/unittests/workflow/test_workflow_hitl.py b/tests/unittests/workflow/test_workflow_hitl.py
+index fc2989c4..7d0cbd0d 100644
+--- a/tests/unittests/workflow/test_workflow_hitl.py
++++ b/tests/unittests/workflow/test_workflow_hitl.py
+@@ -26,6 +26,7 @@ from google.adk.agents.llm_agent import LlmAgent
+ from google.adk.apps.app import App
+ from google.adk.apps.app import ResumabilityConfig
+ from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events.event import Event
+ from google.adk.events.request_input import RequestInput
+ from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
+@@ -42,7 +43,6 @@ from google.adk.workflow._node_status import NodeStatus
+ from google.adk.workflow._workflow import Workflow
+ from google.adk.workflow.utils._rehydration_utils import _wrap_response
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+ from google.genai import types
+ from pydantic import BaseModel
+ from pydantic import ConfigDict
+@@ -420,7 +420,7 @@ async def test_workflow_request_input_resume(
+       'title': 'UserDetails',
+       'type': 'object',
+   }
+-  interrupt_id = get_request_input_interrupt_ids(request_input_event)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request_input_event)
+   invocation_id = request_input_event.invocation_id
+ 
+   simplified_events1 = (
+@@ -664,7 +664,7 @@ async def test_workflow_rerun_on_resume(
+   )
+   req_events = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id1 = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id1] = extract_event_interrupt_ids(req_events[0])
+   invocation_id = events1[0].invocation_id
+ 
+   if resumable:
+@@ -798,7 +798,7 @@ async def test_workflow_rerun_with_multiple_inputs(
+   )
+   req_events1 = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events1) == 1
+-  interrupt_id1 = get_request_input_interrupt_ids(req_events1[0])[0]
++  [interrupt_id1] = extract_event_interrupt_ids(req_events1[0])
+   assert interrupt_id1 == 'req1'
+   invocation_id = events1[0].invocation_id
+   if resumable:
+@@ -831,7 +831,7 @@ async def test_workflow_rerun_with_multiple_inputs(
+   )
+   req_events2 = workflow_testing_utils.get_request_input_events(events2)
+   assert len(req_events2) == 1
+-  interrupt_id2 = get_request_input_interrupt_ids(req_events2[0])[0]
++  [interrupt_id2] = extract_event_interrupt_ids(req_events2[0])
+   assert interrupt_id2 == 'req2'
+ 
+   expected_events2 = [
+@@ -1020,7 +1020,7 @@ async def test_rerun_with_multiple_hitl_and_outputs(
+   )
+   req_events1 = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events1) == 1
+-  assert get_request_input_interrupt_ids(req_events1[0])[0] == 'req1'
++  assert extract_event_interrupt_ids(req_events1[0]) == {'req1'}
+   invocation_id = events1[0].invocation_id
+ 
+   # Run 2: provide input1, node requests input2.
+@@ -1036,7 +1036,7 @@ async def test_rerun_with_multiple_hitl_and_outputs(
+   )
+   req_events2 = workflow_testing_utils.get_request_input_events(events2)
+   assert len(req_events2) == 1
+-  assert get_request_input_interrupt_ids(req_events2[0])[0] == 'req2'
++  assert extract_event_interrupt_ids(req_events2[0]) == {'req2'}
+ 
+   # Run 3: provide input2, node yields final output and completes.
+   await collect_events(
+@@ -1146,7 +1146,7 @@ async def test_rerun_on_resume_waits_for_all_interrupts(
+   assert len(req_events1) == 2
+   interrupt_ids = []
+   for e in req_events1:
+-    interrupt_ids.extend(get_request_input_interrupt_ids(e))
++    interrupt_ids.extend(extract_event_interrupt_ids(e))
+   assert set(interrupt_ids) == {'req1', 'req2'}
+   invocation_id = events1[0].invocation_id
+ 
+@@ -1189,7 +1189,7 @@ async def test_rerun_on_resume_waits_for_all_interrupts(
+     assert len(req_events2) == 0
+   else:
+     assert len(req_events2) == 1
+-    assert get_request_input_interrupt_ids(req_events2[0]) == ['req2']
++    assert extract_event_interrupt_ids(req_events2[0]) == {'req2'}
+ 
+   # Run 3: provide req2 — now all interrupts resolved, node should rerun.
+   events3 = await runner.run_async(
+@@ -1261,7 +1261,7 @@ async def test_wrapped_response_unwrapped_for_node(
+   events1 = await runner.run_async(testing_utils.get_user_content('go'))
+   req_events = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   invocation_id = events1[0].invocation_id
+ 
+   # Resume with a wrapped response (simulates adk web after rewrapping).
+@@ -1307,7 +1307,7 @@ async def test_dict_response_not_unwrapped(
+   events1 = await runner.run_async(testing_utils.get_user_content('go'))
+   req_events = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   invocation_id = events1[0].invocation_id
+ 
+   # Resume with a raw dict (programmatic API or adk web with JSON dict input).
+@@ -1701,7 +1701,7 @@ async def test_resume_preserves_node_input(
+   invocation_id = events1[0].invocation_id
+   req_events = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+ 
+   # First run should have received NodeA's output.
+   assert len(node_b.captured_inputs) == 1
+@@ -1750,7 +1750,7 @@ async def test_resume_preserves_input_from_start(
+   invocation_id = events1[0].invocation_id
+   req_events = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+ 
+   # First run: triggered_by should be START.
+   assert len(node_a.captured_inputs) == 1
+@@ -1806,7 +1806,7 @@ async def test_resume_fan_in_both_predecessors_completed(
+   # C should have been triggered twice (once per predecessor).
+   req_events = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events) >= 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+ 
+   # First run: C's input should come from one of its predecessors.
+   assert len(node_c.captured_inputs) >= 1
+@@ -1883,7 +1883,7 @@ async def test_resume_loop_receives_latest_input(
+   invocation_id = events1[0].invocation_id
+   req_events = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+ 
+   # First iteration: triggered by START.
+   assert len(node_a.captured_inputs) == 1
+@@ -2080,9 +2080,7 @@ async def test_parallel_nodes_trigger_same_hitl_node(
+   req_events1 = workflow_testing_utils.get_request_input_events(events1)
+   assert len(req_events1) == 1
+ 
+-  from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-
+-  interrupt_id_1 = get_request_input_interrupt_ids(req_events1[0])[0]
++  [interrupt_id_1] = extract_event_interrupt_ids(req_events1[0])
+   # The first trigger for node_c would be from node_a
+   assert interrupt_id_1 == 'req_c_from_a'
+ 
+@@ -2100,7 +2098,7 @@ async def test_parallel_nodes_trigger_same_hitl_node(
+ 
+   req_events2 = workflow_testing_utils.get_request_input_events(events2)
+   assert len(req_events2) == 1
+-  interrupt_id_2 = get_request_input_interrupt_ids(req_events2[0])[0]
++  [interrupt_id_2] = extract_event_interrupt_ids(req_events2[0])
+   assert interrupt_id_2 == 'req_c_from_b'
+ 
+   outputs2 = workflow_testing_utils.get_outputs(events2)
+@@ -2122,7 +2120,6 @@ async def test_trigger_buffer_insertion_order_deterministic(
+     request: pytest.FixtureRequest,
+ ):
+   """Tests that trigger buffer processes triggers in arrival order."""
+-  from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+   from google.genai import types
+ 
+   @node(rerun_on_resume=True)
+@@ -2178,7 +2175,7 @@ async def test_trigger_buffer_insertion_order_deterministic(
+ 
+   interrupt_ids = []
+   for e in req_events1:
+-    interrupt_ids.extend(get_request_input_interrupt_ids(e))
++    interrupt_ids.extend(extract_event_interrupt_ids(e))
+ 
+   id_d = next(id for id in interrupt_ids if 'req_d' in id)
+   id_e = next(id for id in interrupt_ids if 'req_e' in id)
+@@ -2206,8 +2203,8 @@ async def test_trigger_buffer_insertion_order_deterministic(
+   req_events2 = workflow_testing_utils.get_request_input_events(events2)
+   # Both interrupts are returned sequentially because yielding an interrupt frees the concurrency slot.
+   assert len(req_events2) == 2
+-  interrupt_id_2_first = get_request_input_interrupt_ids(req_events2[0])[0]
+-  interrupt_id_2_second = get_request_input_interrupt_ids(req_events2[1])[0]
++  [interrupt_id_2_first] = extract_event_interrupt_ids(req_events2[0])
++  [interrupt_id_2_second] = extract_event_interrupt_ids(req_events2[1])
+   # We assert that the FIRST trigger (for from_a) was processed FIRST!
+   assert interrupt_id_2_first == 'req_d_from_a'
+   assert interrupt_id_2_second == 'req_e_from_b'
+@@ -2303,7 +2300,7 @@ async def test_request_input_resume_after_earlier_invocation_completed(
+       events2, REQUEST_INPUT_FUNCTION_CALL_NAME
+   )
+   assert request_input_event is not None
+-  interrupt_id = get_request_input_interrupt_ids(request_input_event)[0]
++  [interrupt_id] = extract_event_interrupt_ids(request_input_event)
+   invocation_id = request_input_event.invocation_id
+ 
+   # Resuming must reach the pending node instead of timing out on `finish`.
+diff --git a/tests/unittests/workflow/test_workflow_nested.py b/tests/unittests/workflow/test_workflow_nested.py
+index 0fab07bf..8a78375e 100644
+--- a/tests/unittests/workflow/test_workflow_nested.py
++++ b/tests/unittests/workflow/test_workflow_nested.py
+@@ -20,6 +20,7 @@ import uuid
+ from google.adk.agents.context import Context
+ from google.adk.agents.llm_agent import LlmAgent
+ from google.adk.apps.app import App
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events.event import Event
+ from google.adk.events.request_input import RequestInput
+ from google.adk.runners import Runner
+@@ -32,8 +33,6 @@ from google.adk.workflow import Workflow
+ from google.adk.workflow._base_node import START
+ from google.adk.workflow._node_status import NodeStatus
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-from google.adk.workflow.utils._workflow_hitl_utils import has_request_input_function_call
+ from google.genai import types
+ from pydantic import ConfigDict
+ from pydantic import Field
+@@ -42,6 +41,7 @@ from typing_extensions import override
+ 
+ from .. import testing_utils
+ from .workflow_testing_utils import find_function_call_event
++from .workflow_testing_utils import get_request_input_events
+ from .workflow_testing_utils import InputCapturingNode
+ from .workflow_testing_utils import RequestInputNode
+ from .workflow_testing_utils import simplify_events_with_node
+@@ -422,9 +422,9 @@ async def test_nested_workflow_with_request_input_event_hitl(
+   events1 = await runner.run_async(user_event)
+ 
+   # Then: It should yield a RequestInput event
+-  req_events = [e for e in events1 if has_request_input_function_call(e)]
++  req_events = get_request_input_events(events1)
+   assert req_events
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   assert interrupt_id == 'request_input'
+ 
+   simplified_events1 = simplify_events_with_node(events1)
+@@ -502,9 +502,9 @@ async def test_nested_agent_with_request_input_piped_to_next_node(
+   user_event = testing_utils.get_user_content('start workflow')
+   events1 = await runner.run_async(user_event)
+ 
+-  req_events = [e for e in events1 if has_request_input_function_call(e)]
++  req_events = get_request_input_events(events1)
+   assert req_events
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   assert interrupt_id
+   hitl_response_payload = {'response': 'user input for hitl'}
+   hitl_response = types.Content(
+diff --git a/tests/unittests/workflow/test_workflow_parallel_worker.py b/tests/unittests/workflow/test_workflow_parallel_worker.py
+index 7ce6bc05..f4892115 100644
+--- a/tests/unittests/workflow/test_workflow_parallel_worker.py
++++ b/tests/unittests/workflow/test_workflow_parallel_worker.py
+@@ -21,6 +21,7 @@ from typing import AsyncGenerator
+ from google.adk.agents.context import Context
+ from google.adk.apps.app import App
+ from google.adk.apps.app import ResumabilityConfig
++from google.adk.events._interrupts import extract_event_interrupt_ids
+ from google.adk.events.event import Event
+ from google.adk.events.request_input import RequestInput
+ from google.adk.workflow import BaseNode
+@@ -29,8 +30,6 @@ from google.adk.workflow._node import node
+ from google.adk.workflow._node_status import NodeStatus
+ from google.adk.workflow._parallel_worker import _ParallelWorker as ParallelWorker
+ from google.adk.workflow._workflow import Workflow
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+-from google.adk.workflow.utils._workflow_hitl_utils import has_request_input_function_call
+ from google.genai import types
+ from pydantic import BaseModel
+ from pydantic import ConfigDict
+@@ -39,6 +38,7 @@ import pytest
+ from typing_extensions import override
+ 
+ from . import testing_utils
++from .workflow_testing_utils import get_request_input_events
+ from .workflow_testing_utils import simplify_events_with_node
+ 
+ # Upper bound on any wait between workers that are supposed to be running
+@@ -508,9 +508,9 @@ async def test_parallel_worker_pauses_for_human_input(
+   events1 = await runner.run_async(testing_utils.get_user_content('start'))
+ 
+   # Then item1 should complete and item2 should interrupt
+-  req_events = [e for e in events1 if has_request_input_function_call(e)]
++  req_events = get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id] = extract_event_interrupt_ids(req_events[0])
+   assert interrupt_id == 'req_item2'
+   invocation_id = events1[0].invocation_id
+ 
+@@ -951,9 +951,9 @@ async def test_parallel_worker_hitl_respects_parallel_workers_limits(
+   events1 = await run_task
+   events.extend(events1)
+ 
+-  req_events = [e for e in events1 if has_request_input_function_call(e)]
++  req_events = get_request_input_events(events1)
+   assert len(req_events) == 1
+-  interrupt_id_2 = get_request_input_interrupt_ids(req_events[0])[0]
++  [interrupt_id_2] = extract_event_interrupt_ids(req_events[0])
+   assert interrupt_id_2 == 'req_item2'
+   invocation_id_1 = events1[0].invocation_id
+ 
+@@ -999,9 +999,9 @@ async def test_parallel_worker_hitl_respects_parallel_workers_limits(
+   events2 = await run_task_2
+   events.extend(events2)
+ 
+-  req_events_2 = [e for e in events2 if has_request_input_function_call(e)]
++  req_events_2 = get_request_input_events(events2)
+   assert len(req_events_2) == 1
+-  interrupt_id_3 = get_request_input_interrupt_ids(req_events_2[0])[0]
++  [interrupt_id_3] = extract_event_interrupt_ids(req_events_2[0])
+   assert interrupt_id_3 == 'req_item3'
+   invocation_id_2 = events2[0].invocation_id
+ 
+diff --git a/tests/unittests/workflow/utils/test_workflow_hitl_utils.py b/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
+index cf33479e..a146d546 100644
+--- a/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
++++ b/tests/unittests/workflow/utils/test_workflow_hitl_utils.py
+@@ -30,9 +30,7 @@ from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+ from google.adk.workflow.utils._workflow_hitl_utils import create_auth_request_event
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_event
+ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
+-from google.adk.workflow.utils._workflow_hitl_utils import get_request_input_interrupt_ids
+ from google.adk.workflow.utils._workflow_hitl_utils import has_auth_credential
+-from google.adk.workflow.utils._workflow_hitl_utils import has_request_input_function_call
+ from google.adk.workflow.utils._workflow_hitl_utils import process_auth_resume
+ from google.genai import types
+ import pytest
+@@ -83,35 +81,6 @@ class TestCreateRequestInputEvent:
+     assert schema["properties"]["approved"]["type"] == "boolean"
+ 
+ 
+-# --- has_request_input_function_call ---
+-
+-
+-class TestHasRequestInputFunctionCall:
+-
+-  def test_true_for_request_input_event(self):
+-    event = create_request_input_event(
+-        RequestInput(interrupt_id="id-1", message="test")
+-    )
+-    assert has_request_input_function_call(event) is True
+-
+-  def test_false_for_empty_event(self):
+-    assert has_request_input_function_call(Event()) is False
+-
+-  def test_false_for_non_request_input(self):
+-    from google.genai import types
+-
+-    event = Event(
+-        content=types.Content(
+-            parts=[
+-                types.Part(
+-                    function_call=types.FunctionCall(name="other_tool", args={})
+-                )
+-            ]
+-        )
+-    )
+-    assert has_request_input_function_call(event) is False
+-
+-
+ # --- create_request_input_response ---
+ 
+ 
+@@ -124,37 +93,6 @@ class TestCreateRequestInputResponse:
+     assert part.function_response.response == {"approved": True}
+ 
+ 
+-# --- get_request_input_interrupt_ids ---
+-
+-
+-class TestGetRequestInputInterruptIds:
+-
+-  def test_extracts_ids(self):
+-    event = create_request_input_event(
+-        RequestInput(interrupt_id="id-1", message="test")
+-    )
+-    assert get_request_input_interrupt_ids(event) == ["id-1"]
+-
+-  def test_empty_for_no_function_calls(self):
+-    assert get_request_input_interrupt_ids(Event()) == []
+-
+-  def test_empty_for_non_request_input(self):
+-    from google.genai import types
+-
+-    event = Event(
+-        content=types.Content(
+-            parts=[
+-                types.Part(
+-                    function_call=types.FunctionCall(
+-                        name="other_tool", args={}, id="id-1"
+-                    )
+-                )
+-            ]
+-        )
+-    )
+-    assert get_request_input_interrupt_ids(event) == []
+-
+-
+ # --- create_auth_request_event ---
+ 
+ 
+diff --git a/tests/unittests/workflow/workflow_testing_utils.py b/tests/unittests/workflow/workflow_testing_utils.py
+index 49082253..cd408bb2 100644
+--- a/tests/unittests/workflow/workflow_testing_utils.py
++++ b/tests/unittests/workflow/workflow_testing_utils.py
+@@ -31,10 +31,10 @@ from google.adk.events.event import Event
+ from google.adk.events.request_input import RequestInput
+ from google.adk.runners import Runner
+ from google.adk.sessions.in_memory_session_service import InMemorySessionService
++from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
++from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from google.adk.workflow import BaseNode
+ from google.adk.workflow._graph import RouteValue
+-from google.adk.workflow.utils._workflow_hitl_utils import has_auth_request_function_call
+-from google.adk.workflow.utils._workflow_hitl_utils import has_request_input_function_call
+ from google.genai import types
+ from pydantic import ConfigDict
+ from pydantic import Field
+@@ -326,12 +326,28 @@ def simplify_events_with_node_and_agent_state(
+ 
+ def get_request_input_events(events: list[Any]) -> list[Any]:
+   """Returns a list of request input events from the given list of events."""
+-  return [e for e in events if has_request_input_function_call(e)]
++  return [
++      e
++      for e in events
++      if isinstance(e, Event)
++      and any(
++          fc.name == REQUEST_INPUT_FUNCTION_CALL_NAME
++          for fc in e.get_function_calls()
++      )
++  ]
+ 
+ 
+ def get_auth_request_events(events: list[Any]) -> list[Any]:
+   """Returns a list of auth credential request events from the given list."""
+-  return [e for e in events if has_auth_request_function_call(e)]
++  return [
++      e
++      for e in events
++      if isinstance(e, Event)
++      and any(
++          fc.name == REQUEST_EUC_FUNCTION_CALL_NAME
++          for fc in e.get_function_calls()
++      )
++  ]
+ 
+ 
+ def get_output_events(events: list[Any], output: Any = None) -> list[Any]:

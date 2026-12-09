@@ -1,0 +1,2397 @@
+diff --git a/src/google/adk/workflow/_graph.py b/src/google/adk/workflow/_graph.py
+index 641e3bda..56c54590 100644
+--- a/src/google/adk/workflow/_graph.py
++++ b/src/google/adk/workflow/_graph.py
+@@ -16,15 +16,12 @@
+ 
+ from __future__ import annotations
+ 
+-from collections import Counter
+ from collections.abc import Callable
+ import logging
+ 
+ logger = logging.getLogger("google_adk." + __name__)
+-from collections.abc import Set
+ from typing import Annotated
+ from typing import Any
+-from typing import get_args
+ from typing import Literal
+ from typing import TypeAlias
+ 
+@@ -36,7 +33,6 @@ from pydantic import SerializeAsAny
+ 
+ from ..tools.base_tool import BaseTool
+ from ._base_node import BaseNode
+-from ._base_node import START
+ 
+ RouteValue: TypeAlias = bool | int | str
+ """Type alias for valid routing values used in conditional graph edges."""
+@@ -91,205 +87,9 @@ EdgeItem: TypeAlias = Edge | tuple[ChainElement, ...]
+ 
+ Can be an explicit Edge object, or a tuple representing a chain of elements.
+ """
+-from .utils._workflow_graph_utils import build_node
+-from .utils._workflow_graph_utils import is_node_like
+-
+ DEFAULT_ROUTE = "__DEFAULT__"
+ 
+-
+-def _expand_routing_map(
+-    from_element: ChainElement,
+-    routing_map: RoutingMap,
+-) -> list[tuple[ChainElement, NodeLike | tuple[NodeLike, ...], RouteValue]]:
+-  """Expands a routing map into individual (from, to, route) triples.
+-
+-  Args:
+-    from_element: The source node(s). Can be a single NodeLike or a
+-      tuple of NodeLike for fan-in.
+-    routing_map: A dict mapping route values to destination nodes.
+-      Values can be a single NodeLike or a tuple of NodeLike for
+-      fan-out.
+-
+-  Returns:
+-    A list of (from_element, target, route) triples where target can
+-    be a single NodeLike or a tuple for fan-out.
+-
+-  Raises:
+-    ValueError: If the routing map is empty, has non-RouteValue keys,
+-      or has non-NodeLike values.
+-  """
+-  if not routing_map:
+-    raise ValueError(
+-        "Routing map must not be empty. Provide at least one route -> node"
+-        " mapping."
+-    )
+-
+-  route_value_types = get_args(RouteValue)
+-  expanded: list[
+-      tuple[ChainElement, NodeLike | tuple[NodeLike, ...], RouteValue]
+-  ] = []
+-
+-  for route_key, target in routing_map.items():
+-    if not isinstance(route_key, route_value_types):
+-      raise ValueError(
+-          f"Invalid routing map key: {route_key!r} (type"
+-          f" {type(route_key).__name__}). Keys must be RouteValue"
+-          " (str, int, or bool)."
+-      )
+-    if isinstance(target, tuple):
+-      for node in target:
+-        if not is_node_like(node):
+-          raise ValueError(
+-              f"Invalid node in fan-out tuple for route {route_key!r}:"
+-              f" {node!r} (type {type(node).__name__})."
+-              " Values must be NodeLike (BaseNode, BaseAgent, BaseTool,"
+-              " callable, or 'START')."
+-          )
+-    elif not is_node_like(target):
+-      raise ValueError(
+-          f"Invalid routing map value for route {route_key!r}:"
+-          f" {target!r} (type {type(target).__name__})."
+-          " Values must be NodeLike (BaseNode, BaseAgent, BaseTool,"
+-          " callable, or 'START')."
+-      )
+-    expanded.append((from_element, target, route_key))
+-
+-  return expanded
+-
+-
+-def _nodes_from_routing_map(
+-    routing_map: RoutingMap,
+-) -> list[NodeLike]:
+-  """Extracts all target nodes from a routing map, flattening fan-out tuples.
+-
+-  Args:
+-    routing_map: A dict mapping route values to destination nodes.
+-
+-  Returns:
+-    A flat list of all NodeLike targets referenced in the map.
+-  """
+-  nodes: list[NodeLike] = []
+-  for target in routing_map.values():
+-    if isinstance(target, tuple):
+-      nodes.extend(target)
+-    else:
+-      nodes.append(target)
+-  return nodes
+-
+-
+-def _flatten_element(
+-    element: NodeLike | tuple[NodeLike, ...] | RoutingMap,
+-) -> list[NodeLike]:
+-  """Flattens a chain element into a list of individual nodes.
+-
+-  - A single NodeLike is wrapped in a list.
+-  - A tuple of NodeLike is converted to a list.
+-  - A RoutingMap (dict) has its target nodes extracted and flattened.
+-  """
+-  if isinstance(element, dict):
+-    return _nodes_from_routing_map(element)
+-  if isinstance(element, tuple):
+-    return list(element)
+-  return [element]
+-
+-
+-def _get_or_build_node(
+-    node_like: NodeLike, node_map: dict[int, BaseNode]
+-) -> BaseNode:
+-  """Gets a node from the map or builds it if not present."""
+-  if node_like == "START":
+-    return START
+-
+-  node_id = id(node_like)
+-  if node_id in node_map:
+-    return node_map[node_id]
+-
+-  if isinstance(node_like, BaseNode):
+-    wrapped = build_node(node_like)
+-    if wrapped is not node_like:
+-      node_map[node_id] = wrapped
+-      return wrapped
+-    return node_like
+-
+-  node = build_node(node_like)
+-  node_map[node_id] = node
+-  return node
+-
+-
+-def _process_explicit_edge(
+-    edge: Edge, node_map: dict[int, BaseNode], graph_edges: list[Edge]
+-) -> None:
+-  """Processes an explicit Edge object."""
+-  graph_edges.append(
+-      Edge(
+-          from_node=_get_or_build_node(edge.from_node, node_map),
+-          to_node=_get_or_build_node(edge.to_node, node_map),
+-          route=edge.route,
+-      )
+-  )
+-
+-
+-def _process_chain(
+-    chain: tuple[Any, ...],
+-    node_map: dict[int, BaseNode],
+-    graph_edges: list[Edge],
+-) -> None:
+-  """Processes a chain of elements (tuple)."""
+-  for i in range(len(chain) - 1):
+-    from_el = chain[i]
+-    to_el = chain[i + 1]
+-
+-    if isinstance(to_el, dict):
+-      _process_routing_map_edge(from_el, to_el, node_map, graph_edges)
+-    else:
+-      _process_unconditional_edge(from_el, to_el, node_map, graph_edges)
+-
+-
+-def _process_routing_map_edge(
+-    from_el: Any,
+-    to_el: RoutingMap,
+-    node_map: dict[int, BaseNode],
+-    graph_edges: list[Edge],
+-) -> None:
+-  """Processes edges where the destination is a routing map."""
+-  if isinstance(from_el, dict):
+-    raise ValueError(
+-        "Consecutive routing maps are not allowed in a chain."
+-        " Split them into separate edge items."
+-    )
+-
+-  # A routing map (dict) in a chain behaves like a fan-out tuple
+-  # but with conditioned incoming edges.
+-  for exp_from, exp_to, route in _expand_routing_map(from_el, to_el):
+-    for from_node in _flatten_element(exp_from):
+-      for to_node in _flatten_element(exp_to):
+-        graph_edges.append(
+-            Edge(
+-                from_node=_get_or_build_node(from_node, node_map),
+-                to_node=_get_or_build_node(to_node, node_map),
+-                route=route,
+-            )
+-        )
+-
+-
+-def _process_unconditional_edge(
+-    from_el: Any,
+-    to_el: Any,
+-    node_map: dict[int, BaseNode],
+-    graph_edges: list[Edge],
+-) -> None:
+-  """Processes unconditional edges between elements."""
+-  # _flatten_element handles dicts (fan-in from routing map values)
+-  # and tuples (fan-in/out).
+-  for from_node in _flatten_element(from_el):
+-    for to_node in _flatten_element(to_el):
+-      graph_edges.append(
+-          Edge(
+-              from_node=_get_or_build_node(from_node, node_map),
+-              to_node=_get_or_build_node(to_node, node_map),
+-              route=None,
+-          )
+-      )
++# --- Graph ---
+ 
+ 
+ class Graph(BaseModel):
+@@ -311,18 +111,9 @@ class Graph(BaseModel):
+   @classmethod
+   def from_edge_items(cls, edge_items: list[EdgeItem]) -> Graph:
+     """Creates a Graph from a list of edge items."""
+-    node_map: dict[int, BaseNode] = {}
+-    graph_edges: list[Edge] = []
+-
+-    for item in edge_items:
+-      if isinstance(item, Edge):
+-        _process_explicit_edge(item, node_map, graph_edges)
+-      elif isinstance(item, tuple):
+-        _process_chain(item, node_map, graph_edges)
+-      else:
+-        raise ValueError(f"Invalid edge type: {type(item)}")
++    from .utils._graph_parser import parse_edge_items
+ 
+-    return Graph(edges=graph_edges)
++    return Graph(edges=parse_edge_items(edge_items))
+ 
+   def model_post_init(self, context: Any) -> None:
+     """Populates nodes from edges."""
+@@ -391,182 +182,8 @@ class Graph(BaseModel):
+ 
+     return next_pending_nodes
+ 
+-  def _detect_unconditional_cycles(self, node_names: Set[str]) -> None:
+-    """Detects unconditional cycles in the graph.
+-
+-    Edges with route=None are always followed, so a cycle consisting
+-    entirely of such edges would loop forever. Conditional edges
+-    (with a route) are allowed to form cycles (loop patterns).
+-    """
+-    unconditional_adj: dict[str, list[str]] = {name: [] for name in node_names}
+-    for edge in self.edges:
+-      if edge.route is None:
+-        unconditional_adj[edge.from_node.name].append(edge.to_node.name)
+-
+-    in_stack: set[str] = set()
+-    done: set[str] = set()
+-
+-    def _dfs(node: str, path: list[str]) -> None:
+-      in_stack.add(node)
+-      path.append(node)
+-      for neighbor in unconditional_adj[node]:
+-        if neighbor in in_stack:
+-          cycle_start = path.index(neighbor)
+-          cycle = path[cycle_start:] + [neighbor]
+-          raise ValueError(
+-              "Graph validation failed. Unconditional cycle detected:"
+-              f" {' -> '.join(cycle)}. Cycles must include at"
+-              " least one conditional (routed) edge to avoid"
+-              " infinite loops."
+-          )
+-        if neighbor not in done:
+-          _dfs(neighbor, path)
+-      path.pop()
+-      in_stack.remove(node)
+-      done.add(node)
+-
+-    for name in node_names:
+-      if name not in done:
+-        _dfs(name, [])
+-
+-  def _validate_duplicate_node_names(self) -> set[str]:
+-    """Checks for duplicate node names."""
+-    names = [node.name for node in self.nodes]
+-    duplicates = sorted(
+-        name for name, count in Counter(names).items() if count > 1
+-    )
+-
+-    if duplicates:
+-      raise ValueError(
+-          "Graph validation failed. Duplicate node names found:"
+-          f" {duplicates}. This means multiple distinct node objects"
+-          " have the same name. If you intended to reuse the same node, ensure"
+-          " you pass the exact same object instance. If you intended to have"
+-          " distinct nodes, ensure they have unique names."
+-      )
+-    return set(names)
+-
+-  def _validate_start_node(self, node_names: set[str]) -> None:
+-    """Checks for existence of START node."""
+-    if START.name not in node_names:
+-      raise ValueError(
+-          "Graph validation failed. START node (name: "
+-          f"'{START.name}') not found in graph nodes."
+-      )
+-
+-  def _validate_connectivity(self, node_names: set[str]) -> None:
+-    """Checks connectivity and reachability from START."""
+-    to_nodes: set[str] = set()
+-    adj: dict[str, set[str]] = {name: set() for name in node_names}
+-    for edge in self.edges:
+-      adj[edge.from_node.name].add(edge.to_node.name)
+-      to_nodes.add(edge.to_node.name)
+-
+-    reachable: set[str] = set()
+-    stack = [START.name]
+-    while stack:
+-      node = stack.pop()
+-      if node in reachable:
+-        continue
+-      reachable.add(node)
+-      stack.extend(adj[node] - reachable)
+-
+-    unreachable_nodes = node_names - reachable
+-    if unreachable_nodes:
+-      raise ValueError(
+-          "Graph validation failed. The following nodes are unreachable"
+-          f" from START: {sorted(unreachable_nodes)}"
+-      )
+-    if START.name in to_nodes:
+-      raise ValueError(
+-          "Graph validation failed. START node must not have incoming edges."
+-      )
+-
+-  def _validate_duplicate_edges(self) -> None:
+-    """Checks for duplicate edges."""
+-    seen_edges = set()
+-    for edge in self.edges:
+-      edge_tuple = (edge.from_node.name, edge.to_node.name)
+-      if edge_tuple in seen_edges:
+-        raise ValueError(
+-            "Graph validation failed. Duplicate edge found: from="
+-            f"{edge.from_node.name}, to={edge.to_node.name}"
+-        )
+-      seen_edges.add(edge_tuple)
+-
+-  def _validate_default_routes(self) -> None:
+-    """Checks constraints on DEFAULT_ROUTE."""
+-    default_route_edges: dict[str, str] = {}
+-    for edge in self.edges:
+-      if isinstance(edge.route, list) and DEFAULT_ROUTE in edge.route:
+-        raise ValueError(
+-            "Graph validation failed. DEFAULT_ROUTE cannot be combined"
+-            " with other routes in a list (edge from="
+-            f"{edge.from_node.name}, to={edge.to_node.name})."
+-            " Use a separate edge for DEFAULT_ROUTE."
+-        )
+-      if edge.route == DEFAULT_ROUTE:
+-        from_node_name = edge.from_node.name
+-        if from_node_name in default_route_edges:
+-          raise ValueError(
+-              "Graph validation failed. Multiple DEFAULT_ROUTE edges found"
+-              f" from node {from_node_name} to"
+-              f" {default_route_edges[from_node_name]} and"
+-              f" {edge.to_node.name}"
+-          )
+-        default_route_edges[from_node_name] = edge.to_node.name
+-
+-  def _validate_static_schemas(self) -> None:
+-    """Validates static schemas on edges."""
+-    for edge in self.edges:
+-      from_node = edge.from_node
+-      to_node = edge.to_node
+-      if from_node.output_schema and to_node.input_schema:
+-        if from_node.output_schema != to_node.input_schema:
+-          raise ValueError(
+-              "Graph validation failed. Schema mismatch on edge"
+-              f" {from_node.name} -> {to_node.name}."
+-              f" Output schema {from_node.output_schema} does not match"
+-              f" input schema {to_node.input_schema}."
+-          )
+-
+-  def _validate_chat_agent_wiring(self) -> None:
+-    """Validates that chat-mode agents do not have incoming edges from non-START nodes."""
+-    from ..agents.llm_agent import LlmAgent
+-
+-    for edge in self.edges:
+-      to_node = edge.to_node
+-      if (
+-          isinstance(to_node, LlmAgent)
+-          and getattr(to_node, "mode", None) == "chat"
+-      ):
+-        if edge.from_node.name != START.name:
+-          raise ValueError(
+-              f"The agent '{to_node.name}' has been added to the workflow with"
+-              f" mode='chat' following node '{edge.from_node.name}'. This is"
+-              " not supported because chat-mode agents rely on conversational"
+-              " history (session events) and cannot consume direct node inputs"
+-              " from preceding nodes. Please change the agent's mode to"
+-              " 'single_turn'"
+-          )
+-
+-  def _compute_terminal_nodes(self) -> None:
+-    """Computes terminal nodes (no outgoing edges)."""
+-    from_names = {edge.from_node.name for edge in self.edges}
+-    self._terminal_node_names = {
+-        n.name
+-        for n in self.nodes
+-        if n.name != START.name and n.name not in from_names
+-    }
+-
+   def validate_graph(self) -> None:
+     """Validates the workflow graph."""
+-    node_names = self._validate_duplicate_node_names()
+-    self._validate_start_node(node_names)
+-    self._validate_connectivity(node_names)
+-    self._validate_duplicate_edges()
+-    self._validate_default_routes()
+-    self._detect_unconditional_cycles(node_names)
+-    self._validate_static_schemas()
+-    self._validate_chat_agent_wiring()
+-    self._compute_terminal_nodes()
++    from .utils._graph_validation import validate_graph
++
++    self._terminal_node_names = validate_graph(self.nodes, self.edges)
+diff --git a/src/google/adk/workflow/utils/_graph_parser.py b/src/google/adk/workflow/utils/_graph_parser.py
+new file mode 100644
+index 000000000..45dddb66b
+--- /dev/null
++++ b/src/google/adk/workflow/utils/_graph_parser.py
+@@ -0,0 +1,210 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Utility functions for parsing workflow edges and chains."""
++
++from __future__ import annotations
++
++from typing import Any
++from typing import get_args
++
++from .._base_node import BaseNode
++from .._base_node import START
++from .._graph import ChainElement
++from .._graph import Edge
++from .._graph import EdgeItem
++from .._graph import NodeLike
++from .._graph import RouteValue
++from .._graph import RoutingMap
++from ._workflow_graph_utils import build_node
++from ._workflow_graph_utils import is_node_like
++
++
++def _expand_routing_map(
++    from_element: ChainElement,
++    routing_map: RoutingMap,
++) -> list[tuple[ChainElement, NodeLike | tuple[NodeLike, ...], RouteValue]]:
++  """Expands a routing map into individual (from, to, route) triples."""
++  if not routing_map:
++    raise ValueError(
++        "Routing map must not be empty. Provide at least one route -> node"
++        " mapping."
++    )
++
++  route_value_types = get_args(RouteValue)
++  expanded: list[
++      tuple[ChainElement, NodeLike | tuple[NodeLike, ...], RouteValue]
++  ] = []
++
++  for route_key, target in routing_map.items():
++    if not isinstance(route_key, route_value_types):
++      raise ValueError(
++          f"Invalid routing map key: {route_key!r} (type"
++          f" {type(route_key).__name__}). Keys must be RouteValue"
++          " (str, int, or bool)."
++      )
++    if isinstance(target, tuple):
++      for node in target:
++        if not is_node_like(node):
++          raise ValueError(
++              f"Invalid node in fan-out tuple for route {route_key!r}:"
++              f" {node!r} (type {type(node).__name__})."
++              " Values must be NodeLike (BaseNode, BaseAgent, BaseTool,"
++              " callable, or 'START')."
++          )
++    elif not is_node_like(target):
++      raise ValueError(
++          f"Invalid routing map value for route {route_key!r}:"
++          f" {target!r} (type {type(target).__name__})."
++          " Values must be NodeLike (BaseNode, BaseAgent, BaseTool,"
++          " callable, or 'START')."
++      )
++    expanded.append((from_element, target, route_key))
++
++  return expanded
++
++
++def _nodes_from_routing_map(
++    routing_map: RoutingMap,
++) -> list[NodeLike]:
++  """Extracts all target nodes from a routing map, flattening fan-out tuples."""
++  nodes: list[NodeLike] = []
++  for target in routing_map.values():
++    if isinstance(target, tuple):
++      nodes.extend(target)
++    else:
++      nodes.append(target)
++  return nodes
++
++
++def _flatten_element(
++    element: NodeLike | tuple[NodeLike, ...] | RoutingMap,
++) -> list[NodeLike]:
++  """Flattens a chain element into a list of individual nodes."""
++  if isinstance(element, dict):
++    return _nodes_from_routing_map(element)
++  if isinstance(element, tuple):
++    return list(element)
++  return [element]
++
++
++def _get_or_build_node(
++    node_like: NodeLike, node_map: dict[int, BaseNode]
++) -> BaseNode:
++  """Gets a node from the map or builds it if not present."""
++  if node_like == "START":
++    return START
++
++  node_id = id(node_like)
++  if node_id in node_map:
++    return node_map[node_id]
++
++  if isinstance(node_like, BaseNode):
++    wrapped = build_node(node_like)
++    if wrapped is not node_like:
++      node_map[node_id] = wrapped
++      return wrapped
++    return node_like
++
++  node = build_node(node_like)
++  node_map[node_id] = node
++  return node
++
++
++def _process_explicit_edge(
++    edge: Edge, node_map: dict[int, BaseNode], graph_edges: list[Edge]
++) -> None:
++  """Processes an explicit Edge object."""
++  graph_edges.append(
++      Edge(
++          from_node=_get_or_build_node(edge.from_node, node_map),
++          to_node=_get_or_build_node(edge.to_node, node_map),
++          route=edge.route,
++      )
++  )
++
++
++def _process_routing_map_edge(
++    from_el: Any,
++    to_el: RoutingMap,
++    node_map: dict[int, BaseNode],
++    graph_edges: list[Edge],
++) -> None:
++  """Processes edges where the destination is a routing map."""
++  if isinstance(from_el, dict):
++    raise ValueError(
++        "Consecutive routing maps are not allowed in a chain."
++        " Split them into separate edge items."
++    )
++
++  for exp_from, exp_to, route in _expand_routing_map(from_el, to_el):
++    for from_node in _flatten_element(exp_from):
++      for to_node in _flatten_element(exp_to):
++        graph_edges.append(
++            Edge(
++                from_node=_get_or_build_node(from_node, node_map),
++                to_node=_get_or_build_node(to_node, node_map),
++                route=route,
++            )
++        )
++
++
++def _process_unconditional_edge(
++    from_el: Any,
++    to_el: Any,
++    node_map: dict[int, BaseNode],
++    graph_edges: list[Edge],
++) -> None:
++  """Processes unconditional edges between elements."""
++  for from_node in _flatten_element(from_el):
++    for to_node in _flatten_element(to_el):
++      graph_edges.append(
++          Edge(
++              from_node=_get_or_build_node(from_node, node_map),
++              to_node=_get_or_build_node(to_node, node_map),
++              route=None,
++          )
++      )
++
++
++def _process_chain(
++    chain: tuple[Any, ...],
++    node_map: dict[int, BaseNode],
++    graph_edges: list[Edge],
++) -> None:
++  """Processes a chain of elements (tuple)."""
++  for i in range(len(chain) - 1):
++    from_el = chain[i]
++    to_el = chain[i + 1]
++
++    if isinstance(to_el, dict):
++      _process_routing_map_edge(from_el, to_el, node_map, graph_edges)
++    else:
++      _process_unconditional_edge(from_el, to_el, node_map, graph_edges)
++
++
++def parse_edge_items(edge_items: list[EdgeItem]) -> list[Edge]:
++  """Parses a list of edge items into a flat list of Edge objects."""
++  node_map: dict[int, BaseNode] = {}
++  graph_edges: list[Edge] = []
++
++  for item in edge_items:
++    if isinstance(item, Edge):
++      _process_explicit_edge(item, node_map, graph_edges)
++    elif isinstance(item, tuple):
++      _process_chain(item, node_map, graph_edges)
++    else:
++      raise ValueError(f"Invalid edge type: {type(item)}")
++
++  return graph_edges
+diff --git a/src/google/adk/workflow/utils/_graph_validation.py b/src/google/adk/workflow/utils/_graph_validation.py
+new file mode 100644
+index 000000000..03962f07c
+--- /dev/null
++++ b/src/google/adk/workflow/utils/_graph_validation.py
+@@ -0,0 +1,211 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Utility functions for validating workflow graphs."""
++
++from __future__ import annotations
++
++from collections import Counter
++
++from .._base_node import BaseNode
++from .._base_node import START
++from .._graph import DEFAULT_ROUTE
++from .._graph import Edge
++
++
++def _detect_unconditional_cycles(
++    edges: list[Edge], node_names: Set[str]
++) -> None:
++  """Detects unconditional cycles in the graph."""
++  unconditional_adj: dict[str, list[str]] = {name: [] for name in node_names}
++  for edge in edges:
++    if edge.route is None:
++      unconditional_adj[edge.from_node.name].append(edge.to_node.name)
++
++  in_stack: set[str] = set()
++  done: set[str] = set()
++
++  def _dfs(node: str, path: list[str]) -> None:
++    in_stack.add(node)
++    path.append(node)
++    for neighbor in unconditional_adj[node]:
++      if neighbor in in_stack:
++        cycle_start = path.index(neighbor)
++        cycle = path[cycle_start:] + [neighbor]
++        raise ValueError(
++            "Graph validation failed. Unconditional cycle detected:"
++            f" {' -> '.join(cycle)}. Cycles must include at"
++            " least one conditional (routed) edge to avoid"
++            " infinite loops."
++        )
++      if neighbor not in done:
++        _dfs(neighbor, path)
++    path.pop()
++    in_stack.remove(node)
++    done.add(node)
++
++  for name in node_names:
++    if name not in done:
++      _dfs(name, [])
++
++
++def _validate_duplicate_node_names(nodes: list[BaseNode]) -> set[str]:
++  """Checks for duplicate node names."""
++  names = [node.name for node in nodes]
++  duplicates = sorted(
++      name for name, count in Counter(names).items() if count > 1
++  )
++
++  if duplicates:
++    raise ValueError(
++        "Graph validation failed. Duplicate node names found:"
++        f" {duplicates}. This means multiple distinct node objects"
++        " have the same name. If you intended to reuse the same node, ensure"
++        " you pass the exact same object instance. If you intended to have"
++        " distinct nodes, ensure they have unique names."
++    )
++  return set(names)
++
++
++def _validate_start_node(node_names: set[str]) -> None:
++  """Checks for existence of START node."""
++  if START.name not in node_names:
++    raise ValueError(
++        "Graph validation failed. START node (name: "
++        f"'{START.name}') not found in graph nodes."
++    )
++
++
++def _validate_connectivity(edges: list[Edge], node_names: set[str]) -> None:
++  """Checks connectivity and reachability from START."""
++  to_nodes: set[str] = set()
++  adj: dict[str, set[str]] = {name: set() for name in node_names}
++  for edge in edges:
++    adj[edge.from_node.name].add(edge.to_node.name)
++    to_nodes.add(edge.to_node.name)
++
++  reachable: set[str] = set()
++  stack = [START.name]
++  while stack:
++    node = stack.pop()
++    if node in reachable:
++      continue
++    reachable.add(node)
++    stack.extend(adj[node] - reachable)
++
++  unreachable_nodes = node_names - reachable
++  if unreachable_nodes:
++    raise ValueError(
++        "Graph validation failed. The following nodes are unreachable"
++        f" from START: {sorted(unreachable_nodes)}"
++    )
++  if START.name in to_nodes:
++    raise ValueError(
++        "Graph validation failed. START node must not have incoming edges."
++    )
++
++
++def _validate_duplicate_edges(edges: list[Edge]) -> None:
++  """Checks for duplicate edges."""
++  seen_edges = set()
++  for edge in edges:
++    edge_tuple = (edge.from_node.name, edge.to_node.name)
++    if edge_tuple in seen_edges:
++      raise ValueError(
++          "Graph validation failed. Duplicate edge found: from="
++          f"{edge.from_node.name}, to={edge.to_node.name}"
++      )
++    seen_edges.add(edge_tuple)
++
++
++def _validate_default_routes(edges: list[Edge]) -> None:
++  """Checks constraints on DEFAULT_ROUTE."""
++  default_route_edges: dict[str, str] = {}
++  for edge in edges:
++    if isinstance(edge.route, list) and DEFAULT_ROUTE in edge.route:
++      raise ValueError(
++          "Graph validation failed. DEFAULT_ROUTE cannot be combined"
++          " with other routes in a list (edge from="
++          f"{edge.from_node.name}, to={edge.to_node.name})."
++          " Use a separate edge for DEFAULT_ROUTE."
++      )
++    if edge.route == DEFAULT_ROUTE:
++      from_node_name = edge.from_node.name
++      if from_node_name in default_route_edges:
++        raise ValueError(
++            "Graph validation failed. Multiple DEFAULT_ROUTE edges found"
++            f" from node {from_node_name} to"
++            f" {default_route_edges[from_node_name]} and"
++            f" {edge.to_node.name}"
++        )
++      default_route_edges[from_node_name] = edge.to_node.name
++
++
++def _validate_static_schemas(edges: list[Edge]) -> None:
++  """Validates static schemas on edges."""
++  for edge in edges:
++    from_node = edge.from_node
++    to_node = edge.to_node
++    if from_node.output_schema and to_node.input_schema:
++      if from_node.output_schema != to_node.input_schema:
++        raise ValueError(
++            "Graph validation failed. Schema mismatch on edge"
++            f" {from_node.name} -> {to_node.name}."
++            f" Output schema {from_node.output_schema} does not match"
++            f" input schema {to_node.input_schema}."
++        )
++
++
++def _validate_chat_agent_wiring(edges: list[Edge]) -> None:
++  """Validates that chat-mode agents do not have incoming edges from non-START nodes."""
++  from ...agents.llm_agent import LlmAgent
++
++  for edge in edges:
++    to_node = edge.to_node
++    if (
++        isinstance(to_node, LlmAgent)
++        and getattr(to_node, "mode", None) == "chat"
++    ):
++      if edge.from_node.name != START.name:
++        raise ValueError(
++            f"The agent '{to_node.name}' has been added to the workflow with"
++            f" mode='chat' following node '{edge.from_node.name}'. This is"
++            " not supported because chat-mode agents rely on conversational"
++            " history (session events) and cannot consume direct node inputs"
++            " from preceding nodes. Please change the agent's mode to"
++            " 'single_turn'"
++        )
++
++
++def _compute_terminal_nodes(
++    nodes: list[BaseNode], edges: list[Edge]
++) -> set[str]:
++  """Computes terminal nodes (no outgoing edges)."""
++  from_names = {edge.from_node.name for edge in edges}
++  return {
++      n.name for n in nodes if n.name != START.name and n.name not in from_names
++  }
++
++
++def validate_graph(nodes: list[BaseNode], edges: list[Edge]) -> set[str]:
++  """Validates the workflow graph and returns terminal node names."""
++  node_names = _validate_duplicate_node_names(nodes)
++  _validate_start_node(node_names)
++  _validate_connectivity(edges, node_names)
++  _validate_duplicate_edges(edges)
++  _validate_default_routes(edges)
++  _detect_unconditional_cycles(edges, node_names)
++  _validate_static_schemas(edges)
++  _validate_chat_agent_wiring(edges)
++  return _compute_terminal_nodes(nodes, edges)
+diff --git a/tests/unittests/workflow/test_graph.py b/tests/unittests/workflow/test_graph.py
+index 31b21aa5c..9eb735517 100644
+--- a/tests/unittests/workflow/test_graph.py
++++ b/tests/unittests/workflow/test_graph.py
+@@ -12,17 +12,14 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-"""Tests for Graph validation."""
++"""Tests for Graph validation and routing."""
+ 
+ import logging
+ 
+ from google.adk.workflow import Edge
+-from google.adk.workflow import FunctionNode
+ from google.adk.workflow import START
+ from google.adk.workflow._graph import DEFAULT_ROUTE
+ from google.adk.workflow._graph import Graph
+-from pydantic import BaseModel
+-import pytest
+ 
+ from .workflow_testing_utils import TestingNode
+ 
+@@ -38,709 +35,6 @@ def test_valid_graph() -> None:
+   graph.validate_graph()  # Should not raise
+ 
+ 
+-def test_missing_start_node() -> None:
+-  """Tests that a graph missing the START node fails validation."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  graph = Graph(
+-      edges=[Edge(from_node=node_a, to_node=node_b)],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=(
+-          r"Graph validation failed\. START node \(name: '__START__'\) not"
+-          r' found in graph nodes\.'
+-      ),
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_unreachable_node() -> None:
+-  """Tests that a graph with an unreachable node fails validation."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')  # Unreachable
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_b, to_node=node_a),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=(
+-          r'Graph validation failed\. The following nodes are unreachable'
+-          r" from START: \['NodeB'\]"
+-      ),
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_disconnected_routed_subgraph_is_unreachable() -> None:
+-  """Tests that a disconnected subgraph with routed edges fails validation.
+-
+-  Even though B and C each appear as a to_node in some edge, neither is
+-  reachable from START.  The old "has incoming edge" heuristic would let
+-  this pass; true reachability from START catches it.
+-  """
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_b, to_node=node_c, route='x'),
+-          Edge(from_node=node_c, to_node=node_b, route='y'),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=(
+-          r'Graph validation failed\. The following nodes are unreachable'
+-          r" from START: \['NodeB', 'NodeC'\]"
+-      ),
+-  ):
+-    graph.validate_graph()
+-
+-
+-@pytest.mark.parametrize(
+-    'routes',
+-    [
+-        (None, None),
+-        ('route1', 'route1'),
+-        ('route1', 'route2'),
+-        ('route1', None),
+-    ],
+-)
+-def test_duplicate_edges_fail_validation(
+-    routes: tuple[str | None, str | None],
+-) -> None:
+-  """Tests that duplicate edges fail validation, regardless of routes."""
+-  node_a = TestingNode(name='NodeA')
+-  graph = Graph(
+-      edges=[
+-          Edge(
+-              from_node=START,
+-              to_node=node_a,
+-              route=routes[0],
+-          ),
+-          Edge(
+-              from_node=START,
+-              to_node=node_a,
+-              route=routes[1],
+-          ),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=(
+-          r'Graph validation failed\. Duplicate edge found: from=__START__,'
+-          r' to=NodeA'
+-      ),
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_start_node_with_incoming_edge() -> None:
+-  """Tests graph with incoming edge to START node fails validation."""
+-  node_a = TestingNode(name='NodeA')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=node_a, to_node=START),
+-          Edge(from_node=START, to_node=node_a),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=(
+-          r'Graph validation failed\. START node must not have incoming edges\.'
+-      ),
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_multiple_default_routes_fail_validation() -> None:
+-  """Tests that multiple DEFAULT_ROUTE edges from a node fail validation."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b, route=DEFAULT_ROUTE),
+-          Edge(from_node=node_a, to_node=node_c, route=DEFAULT_ROUTE),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=(
+-          r'Graph validation failed\. Multiple DEFAULT_ROUTE edges found from'
+-          r' node NodeA to NodeB and NodeC'
+-      ),
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_single_default_route_passes_validation() -> None:
+-  """Tests that a single DEFAULT_ROUTE edge from a node passes validation."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b, route=DEFAULT_ROUTE),
+-          Edge(from_node=node_a, to_node=node_c, route='another_route'),
+-      ],
+-  )
+-  graph.validate_graph()  # Should not raise
+-
+-
+-def test_duplicate_node_names_fail_validation() -> None:
+-  """Tests that duplicate nodes raise error."""
+-
+-  node_a1 = TestingNode(name='NodeA')
+-  node_a2 = TestingNode(name='NodeA')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a1),
+-          Edge(from_node=node_a1, to_node=node_a2),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=(
+-          r"Graph validation failed\. Duplicate node names found: \['NodeA'\]\."
+-          r' This means multiple distinct node objects have the same name\. If'
+-          r' you intended to reuse the same node, ensure you pass the exact'
+-          r' same object instance\. If you intended to have distinct nodes,'
+-          r' ensure they have unique names\.'
+-      ),
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_from_edge_items_with_node_reuse_passes_validation() -> None:
+-  """Tests that node reuse with from_edge_items passes validation.
+-
+-  The same my_node_func instance is used in the graph multiple times, and
+-  the workflow graph should recognize it as the same instance and not throw
+-  an error during validation.
+-  """
+-
+-  def my_node_func() -> None:
+-    pass
+-
+-  node_b = TestingNode(name='NodeB')
+-  graph = Graph.from_edge_items([
+-      (START, my_node_func),
+-      (my_node_func, node_b),
+-  ])
+-  graph.validate_graph()  # Should not raise duplicate name error
+-
+-  node_names = {n.name for n in graph.nodes}
+-  assert node_names == {'__START__', 'my_node_func', 'NodeB'}
+-  assert len(graph.nodes) == 3
+-  # Check that my_node_func was wrapped and deduplicated.
+-  func_node = next(n for n in graph.nodes if n.name == 'my_node_func')
+-  assert isinstance(func_node, FunctionNode)
+-
+-
+-def test_unconditional_cycle_fails_validation() -> None:
+-  """Tests that a cycle of unconditional edges (route=None) fails."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b),
+-          Edge(from_node=node_b, to_node=node_a),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Graph validation failed\. Unconditional cycle detected:',
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_unconditional_self_loop_fails_validation() -> None:
+-  """Tests that an unconditional self-loop (A -> A) fails."""
+-  node_a = TestingNode(name='NodeA')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_a),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Graph validation failed\. Unconditional cycle detected:',
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_longer_unconditional_cycle_fails_validation() -> None:
+-  """Tests that a longer unconditional cycle (A -> B -> C -> A) fails."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b),
+-          Edge(from_node=node_b, to_node=node_c),
+-          Edge(from_node=node_c, to_node=node_a),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Graph validation failed\. Unconditional cycle detected:',
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_conditional_cycle_passes_validation() -> None:
+-  """Tests that a cycle with a routed edge (loop pattern) passes."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b),
+-          Edge(from_node=node_b, to_node=node_a, route='retry'),
+-      ],
+-  )
+-  graph.validate_graph()  # Should not raise — routed back-edge
+-
+-
+-def test_conditional_self_loop_passes_validation() -> None:
+-  """Tests that a self-loop with a route passes validation."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_a, route='continue'),
+-          Edge(from_node=node_a, to_node=node_b, route='done'),
+-      ],
+-  )
+-  graph.validate_graph()  # Should not raise — routed self-loop
+-
+-
+-def test_dag_with_diamond_passes_validation() -> None:
+-  """Tests that a DAG with a diamond shape passes validation."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=START, to_node=node_b),
+-          Edge(from_node=node_a, to_node=node_c),
+-          Edge(from_node=node_b, to_node=node_c),
+-      ],
+-  )
+-  graph.validate_graph()  # Should not raise
+-
+-
+-# --- Routing map tests ---
+-
+-
+-def test_routing_map_basic() -> None:
+-  """Tests that a string-keyed routing map expands to correct edges."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph.from_edge_items([
+-      (START, node_a),
+-      (node_a, {'route_b': node_b, 'route_c': node_c}),
+-  ])
+-  graph.validate_graph()
+-
+-  assert len(graph.edges) == 3  # START->A, A->B(route_b), A->C(route_c)
+-
+-  routed_edges = [e for e in graph.edges if e.route is not None]
+-  assert len(routed_edges) == 2
+-
+-  routes_and_targets = {(e.route, e.to_node.name) for e in routed_edges}
+-  assert routes_and_targets == {('route_b', 'NodeB'), ('route_c', 'NodeC')}
+-
+-  for e in routed_edges:
+-    assert e.from_node.name == 'NodeA'
+-
+-
+-def test_routing_map_int_keys() -> None:
+-  """Tests that integer route keys work in routing maps."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph.from_edge_items([
+-      (START, node_a),
+-      (node_a, {1: node_b, 2: node_c}),
+-  ])
+-  graph.validate_graph()
+-
+-  routed_edges = [e for e in graph.edges if e.route is not None]
+-  assert len(routed_edges) == 2
+-  routes = [e.route for e in routed_edges]
+-  assert 1 in routes
+-  assert 2 in routes
+-
+-
+-def test_routing_map_bool_keys() -> None:
+-  """Tests that boolean route keys work in routing maps."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph.from_edge_items([
+-      (START, node_a),
+-      (node_a, {True: node_b, False: node_c}),
+-  ])
+-  graph.validate_graph()
+-
+-  routed_edges = [e for e in graph.edges if e.route is not None]
+-  assert len(routed_edges) == 2
+-  routes = [e.route for e in routed_edges]
+-  assert True in routes
+-  assert False in routes
+-
+-
+-def test_routing_map_with_fan_in_source() -> None:
+-  """Tests that fan-in on the source side works with routing maps."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  node_d = TestingNode(name='NodeD')
+-  graph = Graph.from_edge_items([
+-      (START, node_a),
+-      (START, node_b),
+-      ((node_a, node_b), {'route_x': node_c, 'route_y': node_d}),
+-  ])
+-  graph.validate_graph()
+-
+-  # 2 from START + 4 from fan-in (A->C, A->D, B->C, B->D)
+-  assert len(graph.edges) == 6
+-
+-  fan_in_edges = [
+-      e for e in graph.edges if e.from_node.name in ('NodeA', 'NodeB')
+-  ]
+-  assert len(fan_in_edges) == 4
+-
+-  combos = {(e.from_node.name, e.to_node.name, e.route) for e in fan_in_edges}
+-  assert combos == {
+-      ('NodeA', 'NodeC', 'route_x'),
+-      ('NodeA', 'NodeD', 'route_y'),
+-      ('NodeB', 'NodeC', 'route_x'),
+-      ('NodeB', 'NodeD', 'route_y'),
+-  }
+-
+-
+-def test_routing_map_with_callable_target() -> None:
+-  """Tests that callable values in routing maps get wrapped via build_node."""
+-  node_a = TestingNode(name='NodeA')
+-
+-  def my_target_func() -> None:
+-    pass
+-
+-  graph = Graph.from_edge_items([
+-      (START, node_a),
+-      (node_a, {'route_x': my_target_func}),
+-  ])
+-  graph.validate_graph()
+-
+-  target_edge = next(e for e in graph.edges if e.route == 'route_x')
+-  assert isinstance(target_edge.to_node, FunctionNode)
+-  assert target_edge.to_node.name == 'my_target_func'
+-
+-
+-def test_routing_map_node_reuse() -> None:
+-  """Tests that the same callable used in a map and elsewhere is deduplicated."""
+-
+-  def my_func() -> None:
+-    pass
+-
+-  node_b = TestingNode(name='NodeB')
+-  graph = Graph.from_edge_items([
+-      (START, my_func),
+-      (my_func, {'route_x': node_b}),
+-  ])
+-  graph.validate_graph()
+-
+-  # my_func should be wrapped once and reused.
+-  func_nodes = [n for n in graph.nodes if n.name == 'my_func']
+-  assert len(func_nodes) == 1
+-  assert isinstance(func_nodes[0], FunctionNode)
+-
+-
+-def test_routing_map_empty_dict_raises() -> None:
+-  """Tests that an empty routing map raises ValueError."""
+-  node_a = TestingNode(name='NodeA')
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Routing map must not be empty',
+-  ):
+-    Graph.from_edge_items([
+-        (START, node_a),
+-        (node_a, {}),
+-    ])
+-
+-
+-def test_routing_map_invalid_key_raises() -> None:
+-  """Tests that a non-RouteValue key raises ValueError."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Invalid routing map key',
+-  ):
+-    Graph.from_edge_items([
+-        (START, node_a),
+-        (node_a, {1.5: node_b}),
+-    ])
+-
+-
+-def test_routing_map_invalid_value_raises() -> None:
+-  """Tests that a non-NodeLike value raises ValueError."""
+-  node_a = TestingNode(name='NodeA')
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Invalid routing map value',
+-  ):
+-    Graph.from_edge_items([
+-        (START, node_a),
+-        (node_a, {'route_x': 42}),
+-    ])
+-
+-
+-def test_routing_map_fan_out_target() -> None:
+-  """Tests that a tuple value in a routing map creates fan-out edges."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph.from_edge_items([
+-      (START, node_a),
+-      (node_a, {'route_x': (node_b, node_c)}),
+-  ])
+-  graph.validate_graph()
+-
+-  # START->A, A->B(route_x), A->C(route_x)
+-  assert len(graph.edges) == 3
+-
+-  routed_edges = [e for e in graph.edges if e.route is not None]
+-  assert len(routed_edges) == 2
+-
+-  # Both fan-out edges share the same route and source.
+-  for e in routed_edges:
+-    assert e.from_node.name == 'NodeA'
+-    assert e.route == 'route_x'
+-
+-  targets = {e.to_node.name for e in routed_edges}
+-  assert targets == {'NodeB', 'NodeC'}
+-
+-
+-def test_routing_map_fan_out_invalid_element_raises() -> None:
+-  """Tests that a non-NodeLike element inside a fan-out tuple raises."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Invalid node in fan-out tuple',
+-  ):
+-    Graph.from_edge_items([
+-        (START, node_a),
+-        (node_a, {'route_x': (node_b, 42)}),
+-    ])
+-
+-
+-# --- Routing map as chain element tests ---
+-
+-
+-def test_routing_map_chain_ending_with_dict() -> None:
+-  """Tests a chain ending with a routing map creates correct edges."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph.from_edge_items([
+-      (START, node_a, {'r1': node_b, 'r2': node_c}),
+-  ])
+-  graph.validate_graph()
+-
+-  # START->A (None), A->B (r1), A->C (r2)
+-  assert len(graph.edges) == 3
+-
+-  start_edge = next(e for e in graph.edges if e.from_node.name == '__START__')
+-  assert start_edge.to_node.name == 'NodeA'
+-  assert start_edge.route is None
+-
+-  routed_edges = [e for e in graph.edges if e.route is not None]
+-  assert len(routed_edges) == 2
+-  routes_and_targets = {(e.route, e.to_node.name) for e in routed_edges}
+-  assert routes_and_targets == {('r1', 'NodeB'), ('r2', 'NodeC')}
+-  for e in routed_edges:
+-    assert e.from_node.name == 'NodeA'
+-
+-
+-def test_routing_map_mid_chain_with_fan_in() -> None:
+-  """Tests routing map mid-chain with fan-in to the next element."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  node_d = TestingNode(name='NodeD')
+-  graph = Graph.from_edge_items([
+-      (START, node_a, {'r1': node_b, 'r2': node_c}, node_d),
+-  ])
+-  graph.validate_graph()
+-
+-  # START->A (None), A->B (r1), A->C (r2), B->D (None), C->D (None)
+-  assert len(graph.edges) == 5
+-
+-  routed_edges = sorted(
+-      [e for e in graph.edges if e.route is not None],
+-      key=lambda e: e.to_node.name,
+-  )
+-  assert len(routed_edges) == 2
+-  assert routed_edges[0].from_node.name == 'NodeA'
+-  assert routed_edges[0].to_node.name == 'NodeB'
+-  assert routed_edges[0].route == 'r1'
+-  assert routed_edges[1].from_node.name == 'NodeA'
+-  assert routed_edges[1].to_node.name == 'NodeC'
+-  assert routed_edges[1].route == 'r2'
+-
+-  fan_in_edges = sorted(
+-      [e for e in graph.edges if e.to_node.name == 'NodeD'],
+-      key=lambda e: e.from_node.name,
+-  )
+-  assert len(fan_in_edges) == 2
+-  assert fan_in_edges[0].from_node.name == 'NodeB'
+-  assert fan_in_edges[0].route is None
+-  assert fan_in_edges[1].from_node.name == 'NodeC'
+-  assert fan_in_edges[1].route is None
+-
+-
+-def test_routing_map_mid_chain_fan_out_values() -> None:
+-  """Tests routing map with fan-out tuple values, followed by fan-in."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  node_d = TestingNode(name='NodeD')
+-  graph = Graph.from_edge_items([
+-      (START, node_a, {'r1': (node_b, node_c)}, node_d),
+-  ])
+-  graph.validate_graph()
+-
+-  # START->A (None), A->B (r1), A->C (r1), B->D (None), C->D (None)
+-  assert len(graph.edges) == 5
+-
+-  routed_edges = [e for e in graph.edges if e.route is not None]
+-  assert len(routed_edges) == 2
+-  for e in routed_edges:
+-    assert e.from_node.name == 'NodeA'
+-    assert e.route == 'r1'
+-
+-  fan_in_edges = [e for e in graph.edges if e.to_node.name == 'NodeD']
+-  assert len(fan_in_edges) == 2
+-  fan_in_sources = {e.from_node.name for e in fan_in_edges}
+-  assert fan_in_sources == {'NodeB', 'NodeC'}
+-
+-
+-def test_routing_map_consecutive_dicts_raises() -> None:
+-  """Tests that consecutive routing maps in a chain are rejected."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  node_d = TestingNode(name='NodeD')
+-  with pytest.raises(
+-      ValueError, match=r'Consecutive routing maps are not allowed'
+-  ):
+-    Graph.from_edge_items([
+-        (START, node_a, {'r1': node_b, 'r2': node_c}, {'r3': node_d}),
+-    ])
+-
+-
+-def test_routing_map_empty_dict_in_chain_raises() -> None:
+-  """Tests that an empty routing map in a chain raises ValueError."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  with pytest.raises(ValueError, match=r'Routing map must not be empty'):
+-    Graph.from_edge_items([
+-        (START, node_a, {}, node_b),
+-    ])
+-
+-
+-def test_routing_map_invalid_key_in_chain_raises() -> None:
+-  """Tests that invalid routing map keys in a chain raise ValueError."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  with pytest.raises(ValueError, match=r'Invalid routing map key'):
+-    Graph.from_edge_items([
+-        (START, node_a, {1.5: node_b}),
+-    ])
+-
+-
+-def test_routing_map_2_tuple_backward_compat() -> None:
+-  """Ensures existing 2-tuple routing map syntax still works."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  node_c = TestingNode(name='NodeC')
+-  graph = Graph.from_edge_items([
+-      (START, node_a),
+-      (node_a, {'r1': node_b, 'r2': node_c}),
+-  ])
+-  graph.validate_graph()
+-  assert len(graph.edges) == 3
+-
+-
+-class ModelA(BaseModel):
+-  x: int
+-
+-
+-class ModelB(BaseModel):
+-  x: int
+-
+-
+-def test_schema_match_passes() -> None:
+-  """Tests that edges with matching schemas pass validation."""
+-  node_a = TestingNode(name='NodeA', output_schema=ModelA)
+-  node_b = TestingNode(name='NodeB', input_schema=ModelA)
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b),
+-      ],
+-  )
+-  graph.validate_graph()  # Should not raise
+-
+-
+-def test_schema_mismatch_raises() -> None:
+-  """Tests that edges with mismatching schemas fail validation."""
+-  node_a = TestingNode(name='NodeA', output_schema=ModelA)
+-  node_b = TestingNode(name='NodeB', input_schema=ModelB)
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b),
+-      ],
+-  )
+-  with pytest.raises(
+-      ValueError,
+-      match=r'Graph validation failed\. Schema mismatch on edge',
+-  ):
+-    graph.validate_graph()
+-
+-
+-def test_schema_missing_passes() -> None:
+-  """Tests that edges with missing schemas pass validation."""
+-  node_a = TestingNode(name='NodeA', output_schema=ModelA)
+-  node_b = TestingNode(name='NodeB')  # No input schema
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b),
+-      ],
+-  )
+-  graph.validate_graph()  # Should not raise
+-
+-
+ def test_get_next_pending_nodes() -> None:
+   """Tests that get_next_pending_nodes returns correct nodes based on routes."""
+   node_a = TestingNode(name='NodeA')
+@@ -779,22 +73,6 @@ def test_get_next_pending_nodes() -> None:
+   assert set(next_nodes) == {'NodeB', 'NodeC'}
+ 
+ 
+-def test_chat_agent_wiring_validation_only_runs_on_llm_agent() -> None:
+-  """Tests that _validate_chat_agent_wiring checks non-LlmAgent nodes safely."""
+-  node_a = TestingNode(name='NodeA')
+-  node_b = TestingNode(name='NodeB')
+-  # Set mode='chat' on a non-LlmAgent node
+-  object.__setattr__(node_b, 'mode', 'chat')
+-
+-  graph = Graph(
+-      edges=[
+-          Edge(from_node=START, to_node=node_a),
+-          Edge(from_node=node_a, to_node=node_b),
+-      ],
+-  )
+-  graph.validate_graph()  # Should not raise because node_b is a TestingNode, not LlmAgent
+-
+-
+ def test_get_next_pending_nodes_unmatched_route_warning(caplog) -> None:
+   """Tests that a warning is logged when a route is unmatched and there's no DEFAULT_ROUTE."""
+   node_a = TestingNode(name='NodeA')
+diff --git a/tests/unittests/workflow/utils/test_graph_parser.py b/tests/unittests/workflow/utils/test_graph_parser.py
+new file mode 100644
+index 000000000..82f5fc553
+--- /dev/null
++++ b/tests/unittests/workflow/utils/test_graph_parser.py
+@@ -0,0 +1,381 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for Graph parser utility."""
++
++from google.adk.workflow import Edge
++from google.adk.workflow import FunctionNode
++from google.adk.workflow import START
++from google.adk.workflow._graph import DEFAULT_ROUTE
++from google.adk.workflow.utils._graph_parser import parse_edge_items
++import pytest
++
++from ..workflow_testing_utils import TestingNode
++
++
++def test_parse_edge_items_with_node_reuse() -> None:
++  """Tests that node reuse during parsing works and deduplicates wrapped nodes."""
++
++  def my_node_func() -> None:
++    pass
++
++  node_b = TestingNode(name='NodeB')
++  edges = parse_edge_items([
++      (START, my_node_func),
++      (my_node_func, node_b),
++  ])
++
++  assert len(edges) == 2
++  edge1, edge2 = edges
++  assert edge1.from_node == START
++  assert isinstance(edge1.to_node, FunctionNode)
++  assert edge1.to_node.name == 'my_node_func'
++
++  assert isinstance(edge2.from_node, FunctionNode)
++  assert edge2.from_node.name == 'my_node_func'
++  assert edge2.to_node == node_b
++
++  # Verify exact same object instance was reused
++  assert edge1.to_node is edge2.from_node
++
++
++def test_routing_map_basic() -> None:
++  """Tests that a string-keyed routing map expands to correct edges."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  edges = parse_edge_items([
++      (START, node_a),
++      (node_a, {'route_b': node_b, 'route_c': node_c}),
++  ])
++
++  assert len(edges) == 3  # START->A, A->B(route_b), A->C(route_c)
++
++  routed_edges = [e for e in edges if e.route is not None]
++  assert len(routed_edges) == 2
++
++  routes_and_targets = {(e.route, e.to_node.name) for e in routed_edges}
++  assert routes_and_targets == {('route_b', 'NodeB'), ('route_c', 'NodeC')}
++
++  for e in routed_edges:
++    assert e.from_node.name == 'NodeA'
++
++
++def test_routing_map_int_keys() -> None:
++  """Tests that integer route keys work in routing maps."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  edges = parse_edge_items([
++      (START, node_a),
++      (node_a, {1: node_b, 2: node_c}),
++  ])
++
++  routed_edges = [e for e in edges if e.route is not None]
++  assert len(routed_edges) == 2
++  routes = [e.route for e in routed_edges]
++  assert 1 in routes
++  assert 2 in routes
++
++
++def test_routing_map_bool_keys() -> None:
++  """Tests that boolean route keys work in routing maps."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  edges = parse_edge_items([
++      (START, node_a),
++      (node_a, {True: node_b, False: node_c}),
++  ])
++
++  routed_edges = [e for e in edges if e.route is not None]
++  assert len(routed_edges) == 2
++  routes = [e.route for e in routed_edges]
++  assert True in routes
++  assert False in routes
++
++
++def test_routing_map_with_fan_in_source() -> None:
++  """Tests that fan-in on the source side works with routing maps."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  node_d = TestingNode(name='NodeD')
++  edges = parse_edge_items([
++      (START, node_a),
++      (START, node_b),
++      ((node_a, node_b), {'route_x': node_c, 'route_y': node_d}),
++  ])
++
++  # 2 from START + 4 from fan-in (A->C, A->D, B->C, B->D)
++  assert len(edges) == 6
++
++  fan_in_edges = [e for e in edges if e.from_node.name in ('NodeA', 'NodeB')]
++  assert len(fan_in_edges) == 4
++
++  combos = {(e.from_node.name, e.to_node.name, e.route) for e in fan_in_edges}
++  assert combos == {
++      ('NodeA', 'NodeC', 'route_x'),
++      ('NodeA', 'NodeD', 'route_y'),
++      ('NodeB', 'NodeC', 'route_x'),
++      ('NodeB', 'NodeD', 'route_y'),
++  }
++
++
++def test_routing_map_with_callable_target() -> None:
++  """Tests that callable values in routing maps get wrapped via build_node."""
++  node_a = TestingNode(name='NodeA')
++
++  def my_target_func() -> None:
++    pass
++
++  edges = parse_edge_items([
++      (START, node_a),
++      (node_a, {'route_x': my_target_func}),
++  ])
++
++  target_edge = next(e for e in edges if e.route == 'route_x')
++  assert isinstance(target_edge.to_node, FunctionNode)
++  assert target_edge.to_node.name == 'my_target_func'
++
++
++def test_routing_map_node_reuse() -> None:
++  """Tests that the same callable used in a map and elsewhere is deduplicated."""
++
++  def my_func() -> None:
++    pass
++
++  node_b = TestingNode(name='NodeB')
++  edges = parse_edge_items([
++      (START, my_func),
++      (my_func, {'route_x': node_b}),
++  ])
++
++  # my_func should be wrapped once and reused.
++  assert len(edges) == 2
++  assert edges[0].to_node is edges[1].from_node
++  assert isinstance(edges[0].to_node, FunctionNode)
++
++
++def test_routing_map_empty_dict_raises() -> None:
++  """Tests that an empty routing map raises ValueError."""
++  node_a = TestingNode(name='NodeA')
++  with pytest.raises(
++      ValueError,
++      match=r'Routing map must not be empty',
++  ):
++    parse_edge_items([
++        (START, node_a),
++        (node_a, {}),
++    ])
++
++
++def test_routing_map_invalid_key_raises() -> None:
++  """Tests that a non-RouteValue key raises ValueError."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  with pytest.raises(
++      ValueError,
++      match=r'Invalid routing map key',
++  ):
++    parse_edge_items([
++        (START, node_a),
++        (node_a, {1.5: node_b}),
++    ])
++
++
++def test_routing_map_invalid_value_raises() -> None:
++  """Tests that a non-NodeLike value raises ValueError."""
++  node_a = TestingNode(name='NodeA')
++  with pytest.raises(
++      ValueError,
++      match=r'Invalid routing map value',
++  ):
++    parse_edge_items([
++        (START, node_a),
++        (node_a, {'route_x': 42}),
++    ])
++
++
++def test_routing_map_fan_out_target() -> None:
++  """Tests that a tuple value in a routing map creates fan-out edges."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  edges = parse_edge_items([
++      (START, node_a),
++      (node_a, {'route_x': (node_b, node_c)}),
++  ])
++
++  # START->A, A->B(route_x), A->C(route_x)
++  assert len(edges) == 3
++
++  routed_edges = [e for e in edges if e.route is not None]
++  assert len(routed_edges) == 2
++
++  # Both fan-out edges share the same route and source.
++  for e in routed_edges:
++    assert e.from_node.name == 'NodeA'
++    assert e.route == 'route_x'
++
++  targets = {e.to_node.name for e in routed_edges}
++  assert targets == {'NodeB', 'NodeC'}
++
++
++def test_routing_map_fan_out_invalid_element_raises() -> None:
++  """Tests that a non-NodeLike element inside a fan-out tuple raises."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  with pytest.raises(
++      ValueError,
++      match=r'Invalid node in fan-out tuple',
++  ):
++    parse_edge_items([
++        (START, node_a),
++        (node_a, {'route_x': (node_b, 42)}),
++    ])
++
++
++# --- Routing map as chain element tests ---
++
++
++def test_routing_map_chain_ending_with_dict() -> None:
++  """Tests a chain ending with a routing map creates correct edges."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  edges = parse_edge_items([
++      (START, node_a, {'r1': node_b, 'r2': node_c}),
++  ])
++
++  # START->A (None), A->B (r1), A->C (r2)
++  assert len(edges) == 3
++
++  start_edge = next(e for e in edges if e.from_node.name == '__START__')
++  assert start_edge.to_node.name == 'NodeA'
++  assert start_edge.route is None
++
++  routed_edges = [e for e in edges if e.route is not None]
++  assert len(routed_edges) == 2
++  routes_and_targets = {(e.route, e.to_node.name) for e in routed_edges}
++  assert routes_and_targets == {('r1', 'NodeB'), ('r2', 'NodeC')}
++  for e in routed_edges:
++    assert e.from_node.name == 'NodeA'
++
++
++def test_routing_map_mid_chain_with_fan_in() -> None:
++  """Tests routing map mid-chain with fan-in to the next element."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  node_d = TestingNode(name='NodeD')
++  edges = parse_edge_items([
++      (START, node_a, {'r1': node_b, 'r2': node_c}, node_d),
++  ])
++
++  # START->A (None), A->B (r1), A->C (r2), B->D (None), C->D (None)
++  assert len(edges) == 5
++
++  routed_edges = sorted(
++      [e for e in edges if e.route is not None],
++      key=lambda e: e.to_node.name,
++  )
++  assert len(routed_edges) == 2
++  assert routed_edges[0].from_node.name == 'NodeA'
++  assert routed_edges[0].to_node.name == 'NodeB'
++  assert routed_edges[0].route == 'r1'
++  assert routed_edges[1].from_node.name == 'NodeA'
++  assert routed_edges[1].to_node.name == 'NodeC'
++  assert routed_edges[1].route == 'r2'
++
++  fan_in_edges = sorted(
++      [e for e in edges if e.to_node.name == 'NodeD'],
++      key=lambda e: e.from_node.name,
++  )
++  assert len(fan_in_edges) == 2
++  assert fan_in_edges[0].from_node.name == 'NodeB'
++  assert fan_in_edges[0].route is None
++  assert fan_in_edges[1].from_node.name == 'NodeC'
++  assert fan_in_edges[1].route is None
++
++
++def test_routing_map_mid_chain_fan_out_values() -> None:
++  """Tests routing map with fan-out tuple values, followed by fan-in."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  node_d = TestingNode(name='NodeD')
++  edges = parse_edge_items([
++      (START, node_a, {'r1': (node_b, node_c)}, node_d),
++  ])
++
++  # START->A (None), A->B (r1), A->C (r1), B->D (None), C->D (None)
++  assert len(edges) == 5
++
++  routed_edges = [e for e in edges if e.route is not None]
++  assert len(routed_edges) == 2
++  for e in routed_edges:
++    assert e.from_node.name == 'NodeA'
++    assert e.route == 'r1'
++
++  fan_in_edges = [e for e in edges if e.to_node.name == 'NodeD']
++  assert len(fan_in_edges) == 2
++  fan_in_sources = {e.from_node.name for e in fan_in_edges}
++  assert fan_in_sources == {'NodeB', 'NodeC'}
++
++
++def test_routing_map_consecutive_dicts_raises() -> None:
++  """Tests that consecutive routing maps in a chain are rejected."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  node_d = TestingNode(name='NodeD')
++  with pytest.raises(
++      ValueError, match=r'Consecutive routing maps are not allowed'
++  ):
++    parse_edge_items([
++        (START, node_a, {'r1': node_b, 'r2': node_c}, {'r3': node_d}),
++    ])
++
++
++def test_routing_map_empty_dict_in_chain_raises() -> None:
++  """Tests that an empty routing map in a chain raises ValueError."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  with pytest.raises(ValueError, match=r'Routing map must not be empty'):
++    parse_edge_items([
++        (START, node_a, {}, node_b),
++    ])
++
++
++def test_routing_map_invalid_key_in_chain_raises() -> None:
++  """Tests that invalid routing map keys in a chain raise ValueError."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  with pytest.raises(ValueError, match=r'Invalid routing map key'):
++    parse_edge_items([
++        (START, node_a, {1.5: node_b}),
++    ])
++
++
++def test_routing_map_2_tuple_backward_compat() -> None:
++  """Ensures existing 2-tuple routing map syntax still works."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  edges = parse_edge_items([
++      (START, node_a),
++      (node_a, {'r1': node_b, 'r2': node_c}),
++  ])
++  assert len(edges) == 3
+diff --git a/tests/unittests/workflow/utils/test_graph_validation.py b/tests/unittests/workflow/utils/test_graph_validation.py
+new file mode 100644
+index 000000000..10ef747e0
+--- /dev/null
++++ b/tests/unittests/workflow/utils/test_graph_validation.py
+@@ -0,0 +1,373 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for Graph validation utility."""
++
++import logging
++
++from google.adk.workflow import Edge
++from google.adk.workflow import START
++from google.adk.workflow._graph import DEFAULT_ROUTE
++from google.adk.workflow._graph import Graph
++from google.adk.workflow.utils._graph_validation import validate_graph
++from pydantic import BaseModel
++import pytest
++
++from ..workflow_testing_utils import TestingNode
++
++
++def test_missing_start_node() -> None:
++  """Tests that a graph missing the START node fails validation."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  graph = Graph(
++      edges=[Edge(from_node=node_a, to_node=node_b)],
++  )
++  with pytest.raises(
++      ValueError,
++      match=(
++          r"Graph validation failed\. START node \(name: '__START__'\) not"
++          r' found in graph nodes\.'
++      ),
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_unreachable_node() -> None:
++  """Tests that a graph with an unreachable node fails validation."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')  # Unreachable
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_b, to_node=node_a),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=(
++          r'Graph validation failed\. The following nodes are unreachable'
++          r" from START: \['NodeB'\]"
++      ),
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_disconnected_routed_subgraph_is_unreachable() -> None:
++  """Tests that a disconnected subgraph with routed edges fails validation."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_b, to_node=node_c, route='x'),
++          Edge(from_node=node_c, to_node=node_b, route='y'),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=(
++          r'Graph validation failed\. The following nodes are unreachable'
++          r" from START: \['NodeB', 'NodeC'\]"
++      ),
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++@pytest.mark.parametrize(
++    'routes',
++    [
++        (None, None),
++        ('route1', 'route1'),
++        ('route1', 'route2'),
++        ('route1', None),
++    ],
++)
++def test_duplicate_edges_fail_validation(
++    routes: tuple[str | None, str | None],
++) -> None:
++  """Tests that duplicate edges fail validation, regardless of routes."""
++  node_a = TestingNode(name='NodeA')
++  graph = Graph(
++      edges=[
++          Edge(
++              from_node=START,
++              to_node=node_a,
++              route=routes[0],
++          ),
++          Edge(
++              from_node=START,
++              to_node=node_a,
++              route=routes[1],
++          ),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=(
++          r'Graph validation failed\. Duplicate edge found: from=__START__,'
++          r' to=NodeA'
++      ),
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_start_node_with_incoming_edge() -> None:
++  """Tests graph with incoming edge to START node fails validation."""
++  node_a = TestingNode(name='NodeA')
++  graph = Graph(
++      edges=[
++          Edge(from_node=node_a, to_node=START),
++          Edge(from_node=START, to_node=node_a),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=(
++          r'Graph validation failed\. START node must not have incoming edges\.'
++      ),
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_multiple_default_routes_fail_validation() -> None:
++  """Tests that multiple DEFAULT_ROUTE edges from a node fail validation."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b, route=DEFAULT_ROUTE),
++          Edge(from_node=node_a, to_node=node_c, route=DEFAULT_ROUTE),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=(
++          r'Graph validation failed\. Multiple DEFAULT_ROUTE edges found from'
++          r' node NodeA to NodeB and NodeC'
++      ),
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_single_default_route_passes_validation() -> None:
++  """Tests that a single DEFAULT_ROUTE edge from a node passes validation."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b, route=DEFAULT_ROUTE),
++          Edge(from_node=node_a, to_node=node_c, route='another_route'),
++      ],
++  )
++  validate_graph(graph.nodes, graph.edges)  # Should not raise
++
++
++def test_duplicate_node_names_fail_validation() -> None:
++  """Tests that duplicate nodes raise error."""
++  node_a1 = TestingNode(name='NodeA')
++  node_a2 = TestingNode(name='NodeA')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a1),
++          Edge(from_node=node_a1, to_node=node_a2),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=(
++          r"Graph validation failed\. Duplicate node names found: \['NodeA'\]\."
++          r' This means multiple distinct node objects have the same name\. If'
++          r' you intended to reuse the same node, ensure you pass the exact'
++          r' same object instance\. If you intended to have distinct nodes,'
++          r' ensure they have unique names\.'
++      ),
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_unconditional_cycle_fails_validation() -> None:
++  """Tests that a cycle of unconditional edges (route=None) fails."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b),
++          Edge(from_node=node_b, to_node=node_a),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=r'Graph validation failed\. Unconditional cycle detected:',
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_unconditional_self_loop_fails_validation() -> None:
++  """Tests that an unconditional self-loop (A -> A) fails."""
++  node_a = TestingNode(name='NodeA')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_a),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=r'Graph validation failed\. Unconditional cycle detected:',
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_longer_unconditional_cycle_fails_validation() -> None:
++  """Tests that a longer unconditional cycle (A -> B -> C -> A) fails."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b),
++          Edge(from_node=node_b, to_node=node_c),
++          Edge(from_node=node_c, to_node=node_a),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=r'Graph validation failed\. Unconditional cycle detected:',
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_conditional_cycle_passes_validation() -> None:
++  """Tests that a cycle with a routed edge (loop pattern) passes."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b),
++          Edge(from_node=node_b, to_node=node_a, route='retry'),
++      ],
++  )
++  validate_graph(
++      graph.nodes, graph.edges
++  )  # Should not raise — routed back-edge
++
++
++def test_conditional_self_loop_passes_validation() -> None:
++  """Tests that a self-loop with a route passes validation."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_a, route='continue'),
++          Edge(from_node=node_a, to_node=node_b, route='done'),
++      ],
++  )
++  validate_graph(
++      graph.nodes, graph.edges
++  )  # Should not raise — routed self-loop
++
++
++def test_dag_with_diamond_passes_validation() -> None:
++  """Tests that a DAG with a diamond shape passes validation."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  node_c = TestingNode(name='NodeC')
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=START, to_node=node_b),
++          Edge(from_node=node_a, to_node=node_c),
++          Edge(from_node=node_b, to_node=node_c),
++      ],
++  )
++  validate_graph(graph.nodes, graph.edges)  # Should not raise
++
++
++class ModelA(BaseModel):
++  x: int
++
++
++class ModelB(BaseModel):
++  x: int
++
++
++def test_schema_match_passes() -> None:
++  """Tests that edges with matching schemas pass validation."""
++  node_a = TestingNode(name='NodeA', output_schema=ModelA)
++  node_b = TestingNode(name='NodeB', input_schema=ModelA)
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b),
++      ],
++  )
++  validate_graph(graph.nodes, graph.edges)  # Should not raise
++
++
++def test_schema_mismatch_raises() -> None:
++  """Tests that edges with mismatching schemas fail validation."""
++  node_a = TestingNode(name='NodeA', output_schema=ModelA)
++  node_b = TestingNode(name='NodeB', input_schema=ModelB)
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b),
++      ],
++  )
++  with pytest.raises(
++      ValueError,
++      match=r'Graph validation failed\. Schema mismatch on edge',
++  ):
++    validate_graph(graph.nodes, graph.edges)
++
++
++def test_schema_missing_passes() -> None:
++  """Tests that edges with missing schemas pass validation."""
++  node_a = TestingNode(name='NodeA', output_schema=ModelA)
++  node_b = TestingNode(name='NodeB')  # No input schema
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b),
++      ],
++  )
++  validate_graph(graph.nodes, graph.edges)  # Should not raise
++
++
++def test_chat_agent_wiring_validation_only_runs_on_llm_agent() -> None:
++  """Tests that _validate_chat_agent_wiring checks non-LlmAgent nodes safely."""
++  node_a = TestingNode(name='NodeA')
++  node_b = TestingNode(name='NodeB')
++  # Set mode='chat' on a non-LlmAgent node
++  object.__setattr__(node_b, 'mode', 'chat')
++
++  graph = Graph(
++      edges=[
++          Edge(from_node=START, to_node=node_a),
++          Edge(from_node=node_a, to_node=node_b),
++      ],
++  )
++  validate_graph(
++      graph.nodes, graph.edges
++  )  # Should not raise because node_b is a TestingNode, not LlmAgent

@@ -1,0 +1,842 @@
+diff --git a/src/google/adk/a2a/agent/_remote_a2a_agent.py b/src/google/adk/a2a/agent/_remote_a2a_agent.py
+index d6363cc3..0666c929 100644
+--- a/src/google/adk/a2a/agent/_remote_a2a_agent.py
++++ b/src/google/adk/a2a/agent/_remote_a2a_agent.py
+@@ -22,7 +22,6 @@ from pathlib import Path
+ from typing import Any
+ from typing import AsyncGenerator
+ from typing import Callable
+-from typing import Literal
+ from typing import Optional
+ from typing import Union
+ from urllib.parse import urlparse
+@@ -68,6 +67,8 @@ from ...flows.llm_flows.tools._functions import REQUEST_CONFIRMATION_FUNCTION_CA
+ from ...flows.llm_flows.tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME
+ from ...flows.llm_flows.tools._functions import REQUEST_INPUT_FUNCTION_CALL_NAME
+ from ...sessions.session import Session
++from ...utils._agent_mode import AgentMode
++from ...utils._agent_mode import TaskAgentMode
+ from ...utils.context_utils import Aclosing
+ from ..converters.event_converter import convert_a2a_message_to_event
+ from ..converters.event_converter import convert_a2a_task_to_event
+@@ -642,7 +643,7 @@ class RemoteA2aAgent(BaseAgent):
+   - Session state management across requests
+   """
+ 
+-  mode: Literal["task"] | None = None
++  mode: TaskAgentMode | None = None
+   """Delegation mode.
+ 
+   Only ``task`` is supported: the agent runs as a task sub-agent of a parent
+@@ -817,7 +818,9 @@ class RemoteA2aAgent(BaseAgent):
+ 
+   @property
+   def _full_history_when_stateless(self) -> bool:
+-    return self._full_history_when_stateless_param or self.mode == "task"
++    return (
++        self._full_history_when_stateless_param or self.mode == AgentMode.TASK
++    )
+ 
+   @_full_history_when_stateless.setter
+   def _full_history_when_stateless(self, value: bool) -> None:
+@@ -1293,7 +1296,7 @@ class RemoteA2aAgent(BaseAgent):
+ 
+     # Also stop on synthesized FR events for this agent (meaning the previous
+     # delegation to this agent has completed).
+-    if self.mode == "task":
++    if self.mode == AgentMode.TASK:
+       for fr in event.get_function_responses():
+         if fr.name == self.name:
+           return True
+@@ -1316,7 +1319,7 @@ class RemoteA2aAgent(BaseAgent):
+     context_id = None
+ 
+     events_to_process = []
+-    task_scope = ctx.isolation_scope if self.mode == "task" else None
++    task_scope = ctx.isolation_scope if self.mode == AgentMode.TASK else None
+     broke_loop = False
+ 
+     for event in reversed(ctx.session.events):
+@@ -1378,7 +1381,7 @@ class RemoteA2aAgent(BaseAgent):
+     # root without finding the matching FC (and did not stop at a prior
+     # stateful turn), the isolation scope is invalid (e.g. a workflow graph
+     # node).
+-    if self.mode == "task" and task_scope and not broke_loop:
++    if self.mode == AgentMode.TASK and task_scope and not broke_loop:
+       raise ValueError(
+           f"RemoteA2aAgent '{self.name}' in task mode could not find the"
+           f" triggering FunctionCall for isolation scope '{task_scope}' in"
+@@ -1418,7 +1421,7 @@ class RemoteA2aAgent(BaseAgent):
+ 
+       for part in processed_event.content.parts:
+         if (
+-            self.mode == "task"
++            self.mode == AgentMode.TASK
+             and task_scope
+             and part.function_call
+             and isinstance(part.function_call, genai_types.FunctionCall)
+@@ -1483,7 +1486,7 @@ class RemoteA2aAgent(BaseAgent):
+     """Returns the latest paused task in the outgoing message's context."""
+     if not context_id or not self._has_default_response_persistence():
+       return None
+-    task_scope = ctx.isolation_scope if self.mode == "task" else None
++    task_scope = ctx.isolation_scope if self.mode == AgentMode.TASK else None
+     for event in reversed(ctx.session.events):
+       if task_scope and event.isolation_scope != task_scope:
+         # Do not resume a task from an earlier delegation to the same agent.
+@@ -1931,7 +1934,9 @@ class RemoteA2aAgent(BaseAgent):
+                   _compat.a2a_to_dict(a2a_response)
+               )
+ 
+-            if self.mode == "task" and is_finish_task_terminal_fr(event):
++            if self.mode == AgentMode.TASK and is_finish_task_terminal_fr(
++                event
++            ):
+               args = _find_finish_task_args_from_history(
+                   ctx.session, ctx.isolation_scope, completed_fr_event=event
+               )
+@@ -1964,7 +1969,7 @@ class RemoteA2aAgent(BaseAgent):
+ 
+             yield event
+ 
+-            if self.mode == "task" and task:
++            if self.mode == AgentMode.TASK and task:
+               if task.status and task.status.state in (
+                   _compat.TS_FAILED,
+                   _compat.TS_CANCELED,
+@@ -2064,7 +2069,7 @@ class RemoteA2aAgent(BaseAgent):
+         )
+ 
+     finally:
+-      if self.mode == "task" and should_release_task_control:
++      if self.mode == AgentMode.TASK and should_release_task_control:
+         if task_error_message is not None:
+           yield _create_finish_task_event(
+               ctx=ctx,
+@@ -2116,7 +2121,7 @@ class RemoteA2aAgent(BaseAgent):
+     promoted = False
+     async for event in super()._run_impl(ctx=ctx, node_input=node_input):
+       if (
+-          self.mode != "task"
++          self.mode != AgentMode.TASK
+           and not promoted
+           and self._promote_response_to_output(event, ctx.node_path)
+       ):
+diff --git a/src/google/adk/agents/_managed_agent.py b/src/google/adk/agents/_managed_agent.py
+index 76cf9f7a..a1e89d5f 100644
+--- a/src/google/adk/agents/_managed_agent.py
++++ b/src/google/adk/agents/_managed_agent.py
+@@ -19,7 +19,6 @@ import logging
+ from typing import Any
+ from typing import AsyncGenerator
+ from typing import Callable
+-from typing import Literal
+ from typing import Optional
+ from typing import TYPE_CHECKING
+ from typing import Union
+@@ -46,6 +45,7 @@ from ..telemetry import tracer
+ from ..tools._remote_mcp_server import RemoteMcpServer
+ from ..tools.base_tool import BaseTool
+ from ..tools.tool_context import ToolContext
++from ..utils._agent_mode import SingleTurnAgentMode
+ from ..utils._google_client_headers import get_tracking_http_options
+ from ..utils._google_client_headers import merge_tracking_headers
+ from ..utils.content_utils import to_user_content
+@@ -162,7 +162,7 @@ class ManagedAgent(BaseAgent):
+   """Server-side tools: ADK built-in tools, raw types.Tool configs, or
+   RemoteMcpServer specs for server-side remote MCP."""
+ 
+-  mode: Literal['single_turn'] | None = None
++  mode: SingleTurnAgentMode | None = None
+   """Composition mode.
+ 
+   Only ``single_turn`` is supported: the agent runs as an inline single-turn
+diff --git a/src/google/adk/agents/llm_agent.py b/src/google/adk/agents/llm_agent.py
+index 6d387d8d..d801e963 100644
+--- a/src/google/adk/agents/llm_agent.py
++++ b/src/google/adk/agents/llm_agent.py
+@@ -52,6 +52,8 @@ from ..tools.base_toolset import BaseToolset
+ from ..tools.function_tool import FunctionTool
+ from ..tools.tool_context import ToolContext
+ from ..utils import _lazy
++from ..utils._agent_mode import AgentMode as _AgentMode
++from ..utils._agent_mode import LlmAgentMode as _LlmAgentMode
+ from ..utils._callback_pipeline import _normalize_callbacks
+ from ..utils._schema_utils import SchemaType
+ from ..utils._schema_utils import validate_schema
+@@ -414,7 +416,7 @@ class LlmAgent(BaseAgent, abc.ABC):
+   settings, etc.
+   """
+ 
+-  mode: Literal['chat', 'task', 'single_turn'] | None = None
++  mode: _LlmAgentMode | None = None
+   """The delegation mode for this agent.
+ 
+   Options:
+@@ -1097,7 +1099,7 @@ class LlmAgent(BaseAgent, abc.ABC):
+ 
+     # Task mode agents deliver their final output via finish_task, not intermediate
+     # conversational text turns. Skip output_key processing on text responses for task mode.
+-    if getattr(self, 'mode', None) == 'task':
++    if getattr(self, 'mode', None) == _AgentMode.TASK:
+       return
+ 
+     # Handle text responses
+@@ -1149,7 +1151,7 @@ class LlmAgent(BaseAgent, abc.ABC):
+     """
+     if (
+         not self.output_key
+-        or getattr(self, 'mode', None) == 'task'
++        or getattr(self, 'mode', None) == _AgentMode.TASK
+         or self.output_schema
+         or event.author != self.name
+         or event.partial
+@@ -1328,7 +1330,7 @@ class LlmAgent(BaseAgent, abc.ABC):
+           stacklevel=3,
+       )
+ 
+-    if self.mode == 'task':
++    if self.mode == _AgentMode.TASK:
+       from .llm.task._finish_task_tool import FinishTaskTool
+ 
+       self.tools.append(FinishTaskTool(self))
+@@ -1346,11 +1348,11 @@ class LlmAgent(BaseAgent, abc.ABC):
+         mode = getattr(sub_agent, 'mode', None)
+         # LlmAgent sub-agents default to chat mode (unchanged behavior).
+         if isinstance(sub_agent, LlmAgent) and mode is None:
+-          sub_agent.mode = 'chat'
+-          mode = 'chat'
+-        if mode == 'single_turn':
++          sub_agent.mode = _AgentMode.CHAT.value
++          mode = _AgentMode.CHAT.value
++        if mode == _AgentMode.SINGLE_TURN:
+           self.tools.append(_SingleTurnAgentTool(sub_agent))
+-        elif mode == 'task':
++        elif mode == _AgentMode.TASK:
+           self.tools.append(_TaskAgentTool(sub_agent))
+ 
+ 
+diff --git a/src/google/adk/flows/llm_flows/basic.py b/src/google/adk/flows/llm_flows/basic.py
+index b422caa3..424daf0b 100644
+--- a/src/google/adk/flows/llm_flows/basic.py
++++ b/src/google/adk/flows/llm_flows/basic.py
+@@ -25,6 +25,7 @@ from ...agents.invocation_context import InvocationContext
+ from ...events.event import Event
+ from ...models.llm_request import LlmRequest
+ from ...utils import model_name_utils
++from ...utils._agent_mode import AgentMode as _AgentMode
+ from ._base_llm_processor import BaseLlmRequestProcessor
+ from .core._utils import as_llm_agent
+ from .core._utils import copy_http_options as _copy_http_options
+@@ -133,7 +134,7 @@ def _build_basic_request(
+   # task-mode agents skip output_schema configuration in
+   # the basic flow. Structured output for tasks is collected via the
+   # finish_task tool schema instead.
+-  if getattr(agent, 'mode', None) != 'task' and agent.output_schema:
++  if getattr(agent, 'mode', None) != _AgentMode.TASK and agent.output_schema:
+     if not agent.tools or model.capabilities.output_schema_and_tools:
+       llm_request.set_output_schema(agent.output_schema)
+ 
+diff --git a/src/google/adk/flows/llm_flows/context/_contents.py b/src/google/adk/flows/llm_flows/context/_contents.py
+index 3316b131..114753a4 100644
+--- a/src/google/adk/flows/llm_flows/context/_contents.py
++++ b/src/google/adk/flows/llm_flows/context/_contents.py
+@@ -28,6 +28,7 @@ from ....events._rewind_events import _apply_rewinds
+ from ....events.event import Event
+ from ....models.base_llm import BaseLlm
+ from ....models.llm_request import LlmRequest
++from ....utils._agent_mode import AgentMode
+ from .._base_llm_processor import BaseLlmRequestProcessor
+ from ..core._utils import as_llm_agent
+ from ..tools._functions import _collect_function_call_ids
+@@ -115,7 +116,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
+         else False
+     )
+ 
+-    is_single_turn = getattr(agent, 'mode', None) == 'single_turn'
++    is_single_turn = getattr(agent, 'mode', None) == AgentMode.SINGLE_TURN
+     if (
+         agent.include_contents == 'default'
+         and not llm_request.previous_interaction_id
+diff --git a/src/google/adk/flows/llm_flows/extensions/_agent_transfer.py b/src/google/adk/flows/llm_flows/extensions/_agent_transfer.py
+index ed2984a2..ab423c37 100644
+--- a/src/google/adk/flows/llm_flows/extensions/_agent_transfer.py
++++ b/src/google/adk/flows/llm_flows/extensions/_agent_transfer.py
+@@ -29,6 +29,7 @@ from ....events.event import Event
+ from ....models.llm_request import LlmRequest
+ from ....tools.tool_context import ToolContext
+ from ....tools.transfer_to_agent_tool import TransferToAgentTool
++from ....utils._agent_mode import DELEGATED_TASK_MODES
+ from .._base_llm_processor import BaseLlmRequestProcessor
+ from ..core._utils import as_llm_agent
+ 
+@@ -69,7 +70,7 @@ class _AgentTransferLlmRequestProcessor(BaseLlmRequestProcessor):
+ 
+     transfer_to_agent_tool = _build_transfer_tool(transfer_targets)
+ 
+-    if agent.mode not in ('task', 'single_turn'):
++    if agent.mode not in DELEGATED_TASK_MODES:
+       transfer_target_infos = await asyncio.gather(*[
+           _build_transfer_target_info(target, invocation_context)
+           for target in transfer_targets
+@@ -217,7 +218,7 @@ def _build_transfer_instructions(
+   Returns:
+     Instruction text for the LLM about agent transfers.
+   """
+-  if agent.mode in ('task', 'single_turn'):
++  if agent.mode in DELEGATED_TASK_MODES:
+     return ''
+ 
+   si = _build_transfer_instruction_body(tool_name, target_agents)
+@@ -254,7 +255,7 @@ def _get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
+         sub_agent
+         for sub_agent in agent.sub_agents
+         if not hasattr(sub_agent, 'mode')
+-        or sub_agent.mode not in ('single_turn', 'task')
++        or sub_agent.mode not in DELEGATED_TASK_MODES
+     ])
+ 
+   parent = getattr(agent, 'parent_agent', None)
+@@ -271,7 +272,7 @@ def _get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
+         if getattr(peer_agent, 'name', None) != getattr(agent, 'name', None)
+         and (
+             not hasattr(peer_agent, 'mode')
+-            or peer_agent.mode not in ('single_turn', 'task')
++            or peer_agent.mode not in DELEGATED_TASK_MODES
+         )
+     ])
+ 
+diff --git a/src/google/adk/flows/llm_flows/prompt/_identity.py b/src/google/adk/flows/llm_flows/prompt/_identity.py
+index 1a98535c..f282ba46 100644
+--- a/src/google/adk/flows/llm_flows/prompt/_identity.py
++++ b/src/google/adk/flows/llm_flows/prompt/_identity.py
+@@ -23,6 +23,7 @@ from typing_extensions import override
+ from ....agents.invocation_context import InvocationContext
+ from ....events.event import Event
+ from ....models.llm_request import LlmRequest
++from ....utils._agent_mode import AgentMode
+ from .._base_llm_processor import BaseLlmRequestProcessor
+ from ..core._utils import as_llm_agent
+ 
+@@ -37,7 +38,7 @@ class _IdentityLlmRequestProcessor(BaseLlmRequestProcessor):
+       self, invocation_context: InvocationContext, llm_request: LlmRequest
+   ) -> AsyncGenerator[Event, None]:
+     agent = as_llm_agent(invocation_context)
+-    if getattr(agent, 'mode', None) != 'single_turn':
++    if getattr(agent, 'mode', None) != AgentMode.SINGLE_TURN:
+       si = f'You are an agent. Your internal name is "{agent.name}".'
+       if agent.description:
+         si += f' The description about you is "{agent.description}".'
+diff --git a/src/google/adk/flows/llm_flows/prompt/_schema.py b/src/google/adk/flows/llm_flows/prompt/_schema.py
+index ce6cb995..94107cba 100644
+--- a/src/google/adk/flows/llm_flows/prompt/_schema.py
++++ b/src/google/adk/flows/llm_flows/prompt/_schema.py
+@@ -25,6 +25,7 @@ from ....agents.invocation_context import InvocationContext
+ from ....events.event import Event
+ from ....models.llm_request import LlmRequest
+ from ....tools.set_model_response_tool import SetModelResponseTool
++from ....utils._agent_mode import AgentMode
+ from .._base_llm_processor import BaseLlmRequestProcessor
+ from ..core._utils import as_llm_agent
+ from ..core._utils import require_agent_name
+@@ -48,7 +49,7 @@ class _OutputSchemaRequestProcessor(BaseLlmRequestProcessor):
+         not agent.output_schema
+         or not agent.tools
+         or agent.canonical_model.capabilities.output_schema_and_tools
+-        or getattr(agent, 'mode', None) == 'task'
++        or getattr(agent, 'mode', None) == AgentMode.TASK
+     ):
+       return
+ 
+diff --git a/src/google/adk/labs/antigravity/_antigravity_agent.py b/src/google/adk/labs/antigravity/_antigravity_agent.py
+index bf77c021..a051acc5 100644
+--- a/src/google/adk/labs/antigravity/_antigravity_agent.py
++++ b/src/google/adk/labs/antigravity/_antigravity_agent.py
+@@ -36,7 +36,6 @@ from typing import Any
+ from typing import AsyncGenerator
+ from typing import AsyncIterator
+ from typing import Callable
+-from typing import Literal
+ from typing import Protocol
+ 
+ from google.antigravity import Agent
+@@ -55,6 +54,8 @@ from ...agents.invocation_context import InvocationContext
+ from ...agents.run_config import StreamingMode
+ from ...events.event import Event
+ from ...events.event_actions import EventActions
++from ...utils._agent_mode import AgentMode
++from ...utils._agent_mode import SingleTurnAgentMode
+ from ...utils.content_utils import to_user_content
+ from ._event_converter import convert_step_to_events
+ from ._event_converter import drain_tool_results
+@@ -172,7 +173,7 @@ class AntigravityAgent(BaseAgent):
+   runtime wiring (e.g. callable tools) that is not JSON-serializable.
+   """
+ 
+-  mode: Literal['single_turn'] | None = Field(default=None, frozen=True)
++  mode: SingleTurnAgentMode | None = Field(default=None, frozen=True)
+   """Composition mode when used as a sub-agent.
+ 
+   ``'single_turn'`` is what allows this agent to have a parent at all: the
+@@ -191,7 +192,7 @@ class AntigravityAgent(BaseAgent):
+     self._warn_if_local_without_save_dir()
+ 
+   def _warn_if_local_without_save_dir(self) -> None:
+-    if self.mode == 'single_turn':
++    if self.mode == AgentMode.SINGLE_TURN:
+       return
+     # A local config with no `save_dir` mints a fresh temporary directory per
+     # connection, so every turn writes somewhere the next turn will not look.
+@@ -249,7 +250,7 @@ class AntigravityAgent(BaseAgent):
+     if (
+         name == 'parent_agent'
+         and value is not None
+-        and self.__dict__.get('mode') != 'single_turn'
++        and self.__dict__.get('mode') != AgentMode.SINGLE_TURN
+     ):
+       raise ValueError(_PARENT_REQUIRES_SINGLE_TURN_MESSAGE)
+     super().__setattr__(name, value)
+@@ -400,7 +401,7 @@ class AntigravityAgent(BaseAgent):
+   async def _run_async_impl(
+       self, ctx: InvocationContext
+   ) -> AsyncGenerator[Event, None]:
+-    if self.mode == 'single_turn':
++    if self.mode == AgentMode.SINGLE_TURN:
+       active = await self._enter_sdk_agent()
+       async with active:
+         async for event in self._run_turn(active, ctx):
+diff --git a/src/google/adk/runners.py b/src/google/adk/runners.py
+index 72e19fff..1696f7ba 100644
+--- a/src/google/adk/runners.py
++++ b/src/google/adk/runners.py
+@@ -65,6 +65,7 @@ from .sessions.base_session_service import GetSessionConfig
+ from .sessions.session import Session
+ from .tools.base_toolset import BaseToolset
+ from .utils import _lazy
++from .utils._agent_mode import AgentMode as _AgentMode
+ from .utils._debug_output import print_event
+ from .utils._runner_utils import _notify_run_error
+ from .utils._runner_utils import _with_caller_context
+@@ -1191,14 +1192,14 @@ class Runner:
+     if isinstance(self.agent, LlmAgent):
+       # LlmAgent as root agent defaults to chat mode without mutating the
+       # shared agent instance in place.
+-      effective_mode = self.agent.mode or 'chat'
++      effective_mode = self.agent.mode or _AgentMode.CHAT
+ 
+       # A root LlmAgent runs in chat mode (the default) or task mode. Task mode
+       # is fully supported for any caller: the agent runs to completion via the
+       # finish_task tool and its result is promoted onto the terminal event's
+       # output field (an A2A server turns that into an artifact; a direct caller
+       # reads it off the event stream).
+-      if effective_mode in ('chat', 'task'):
++      if effective_mode in (_AgentMode.CHAT, _AgentMode.TASK):
+         session = await self._get_or_create_session(
+             user_id=user_id,
+             session_id=session_id,
+@@ -1806,7 +1807,7 @@ class Runner:
+ 
+     if (
+         not isinstance(self.agent, LlmAgent)
+-        or (self.agent.mode or 'chat') != 'chat'
++        or (self.agent.mode or _AgentMode.CHAT) != _AgentMode.CHAT
+     ):
+       return False
+     remote_a2a_agent_class: tuple[Any, ...] = ()
+@@ -1818,7 +1819,7 @@ class Runner:
+       pass
+     return not any(
+         isinstance(sa, (LlmAgent,) + remote_a2a_agent_class)
+-        and getattr(sa, 'mode', None) == 'task'
++        and getattr(sa, 'mode', None) == _AgentMode.TASK
+         for sa in self.agent.sub_agents or []
+     )
+ 
+diff --git a/src/google/adk/utils/_agent_mode.py b/src/google/adk/utils/_agent_mode.py
+new file mode 100644
+index 00000000..d257526c
+--- /dev/null
++++ b/src/google/adk/utils/_agent_mode.py
+@@ -0,0 +1,66 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Execution and delegation mode constants for ADK agents."""
++
++from __future__ import annotations
++
++import enum
++from typing import Literal
++from typing import TypeAlias
++
++
++class AgentMode(str, enum.Enum):
++  """Execution and delegation mode for an ADK agent.
++
++  Subclasses ``str`` and returns ``self.value`` from ``__str__`` so members
++  compare, format, and serialize identically to their plain string values
++  (``'chat'``, ``'task'``, ``'single_turn'``).
++  """
++
++  CHAT = 'chat'
++  """Conversational agent reachable via ``transfer_to_agent``."""
++
++  TASK = 'task'
++  """Multi-turn task agent that completes a task via ``finish_task``."""
++
++  SINGLE_TURN = 'single_turn'
++  """Single-turn agent that completes a task from its input without user replies."""
++
++  def __str__(self) -> str:
++    return self.value
++
++
++LlmAgentMode: TypeAlias = Literal['chat', 'task', 'single_turn'] | AgentMode
++"""Type alias for modes supported by ``LlmAgent``."""
++
++SingleTurnAgentMode: TypeAlias = (
++    Literal['single_turn'] | Literal[AgentMode.SINGLE_TURN]
++)
++"""Type alias for agents that only support ``single_turn`` delegation mode."""
++
++TaskAgentMode: TypeAlias = Literal['task'] | Literal[AgentMode.TASK]
++"""Type alias for agents that only support ``task`` delegation mode."""
++
++DefaultLlmNodeMode: TypeAlias = (
++    Literal['chat', 'single_turn']
++    | Literal[AgentMode.CHAT, AgentMode.SINGLE_TURN]
++)
++"""Type alias for default LLM node modes in ``build_node``."""
++
++DELEGATED_TASK_MODES: frozenset[str] = frozenset({
++    AgentMode.TASK,
++    AgentMode.SINGLE_TURN,
++})
++"""Agent modes that execute as tool-delegated tasks rather than LLM transfers."""
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index 01ab9a0f..6a84d17c 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -26,13 +26,14 @@ from dataclasses import dataclass
+ from dataclasses import field
+ import logging
+ from typing import Any
+-from typing import Literal
+ from typing import TYPE_CHECKING
+ 
+ from pydantic import ValidationError
+ 
+ from ..agents.base_agent import BaseAgent
+ from ..events._node_path_builder import _NodePathBuilder
++from ..utils._agent_mode import AgentMode
++from ..utils._agent_mode import DefaultLlmNodeMode
+ from ._base_node import BaseNode
+ from ._errors import DynamicNodeFailError
+ from ._errors import NodeInterruptedError
+@@ -335,7 +336,7 @@ class DynamicNodeScheduler:
+     node_path = str(base_path_builder.append(target_node_name, run_id))
+     if (
+         override_isolation_scope is None
+-        and getattr(node, 'mode', None) == 'task'
++        and getattr(node, 'mode', None) == AgentMode.TASK
+     ):
+       override_isolation_scope = node_path
+ 
+@@ -684,8 +685,8 @@ async def run_node_internal(
+   is_root_agent_run = (
+       ctx.parent_ctx is None and ctx.node is None and not ctx.node_path
+   )
+-  default_llm_mode: Literal['chat', 'single_turn'] = (
+-      'chat' if is_root_agent_run else 'single_turn'
++  default_llm_mode: DefaultLlmNodeMode = (
++      AgentMode.CHAT if is_root_agent_run else AgentMode.SINGLE_TURN
+   )
+   built_node = build_node(node, default_llm_mode=default_llm_mode)
+ 
+diff --git a/src/google/adk/workflow/_llm_agent_wrapper.py b/src/google/adk/workflow/_llm_agent_wrapper.py
+index 69b47d21..5fb31d9c 100644
+--- a/src/google/adk/workflow/_llm_agent_wrapper.py
++++ b/src/google/adk/workflow/_llm_agent_wrapper.py
+@@ -30,6 +30,7 @@ from ..agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME as _FINISH
+ from ..agents.llm.task._finish_task_tool import is_finish_task_terminal_fr
+ from ..events.event import Event
+ from ..flows.llm_flows.tools._functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
++from ..utils._agent_mode import AgentMode
+ from ..utils._schema_utils import validate_schema
+ from ..utils.content_utils import to_user_content
+ from ._errors import WorkflowConfigurationError
+@@ -294,13 +295,13 @@ def _effective_llm_agent_mode(agent: LlmAgent) -> str:
+   if agent.mode is not None:
+     return agent.mode
+   if agent.parent_agent is not None or bool(agent.sub_agents):
+-    return 'chat'
+-  return 'single_turn'
++    return AgentMode.CHAT.value
++  return AgentMode.SINGLE_TURN.value
+ 
+ 
+ def prepare_llm_agent_context(agent: LlmAgent, ctx: Context) -> Context:
+   """Prepares the context for running LlmAgent as a node."""
+-  if _effective_llm_agent_mode(agent) != 'single_turn':
++  if _effective_llm_agent_mode(agent) != AgentMode.SINGLE_TURN:
+     return ctx
+ 
+   ic = ctx.get_invocation_context()
+@@ -347,7 +348,7 @@ def prepare_llm_agent_input(
+   #    user's FunctionResponse on the branch tail and cause infinite loops.
+   if (
+       node_input is None
+-      or _effective_llm_agent_mode(agent) != 'single_turn'
++      or _effective_llm_agent_mode(agent) != AgentMode.SINGLE_TURN
+       or bool(ctx.resume_inputs)
+   ):
+     return None
+@@ -413,7 +414,7 @@ async def run_llm_agent_as_node(
+   # effective mode without mutating the shared `agent` instance in place.
+   mode = _effective_llm_agent_mode(agent)
+ 
+-  if mode not in ('task', 'single_turn', 'chat'):
++  if mode not in (AgentMode.TASK, AgentMode.SINGLE_TURN, AgentMode.CHAT):
+     raise WorkflowConfigurationError(
+         f'LlmAgent as node only supports task, single_turn, and chat mode,'
+         f" but agent '{agent.name}' has mode='{mode}'."
+@@ -435,7 +436,7 @@ async def run_llm_agent_as_node(
+   # there is no originating delegation FC (the workflow-node task
+   # case).  For delegated tasks, the FC takes precedence and this
+   # override is unused.
+-  if mode == 'task' and node_input is not None:
++  if mode == AgentMode.TASK and node_input is not None:
+     update['user_content'] = to_user_content(node_input)
+   ic = ic.model_copy(update=update)
+ 
+@@ -445,10 +446,10 @@ async def run_llm_agent_as_node(
+   # and only consumes the node_input (ignoring the live request queue).
+   is_live = (
+       isinstance(getattr(ic, 'live_request_queue', None), LiveRequestQueue)
+-      and mode != 'single_turn'
++      and mode != AgentMode.SINGLE_TURN
+   )
+ 
+-  if mode == 'single_turn':
++  if mode == AgentMode.SINGLE_TURN:
+     # is_live is always False here (single_turn forces non-live).
+     try:
+       async with aclosing(effective_agent.run_async(ic)) as run_iter:
+@@ -463,7 +464,7 @@ async def run_llm_agent_as_node(
+         agent_ctx.session.events.remove(injected_input_event)
+     return
+ 
+-  if mode == 'chat':
++  if mode == AgentMode.CHAT:
+     # outer dispatch loop.
+     #
+     # One coordinator invocation may contain multiple LLM rounds chained
+diff --git a/src/google/adk/workflow/utils/_graph_validation.py b/src/google/adk/workflow/utils/_graph_validation.py
+index 000ef7d0..7a009a2d 100644
+--- a/src/google/adk/workflow/utils/_graph_validation.py
++++ b/src/google/adk/workflow/utils/_graph_validation.py
+@@ -18,6 +18,7 @@ from __future__ import annotations
+ 
+ from collections import Counter
+ 
++from ...utils._agent_mode import AgentMode
+ from .._base_node import BaseNode
+ from .._base_node import START
+ from .._errors import GraphValidationError
+@@ -196,7 +197,7 @@ def _validate_chat_agent_wiring(edges: list[Edge]) -> None:
+     to_node = edge.to_node
+     if (
+         isinstance(to_node, LlmAgent)
+-        and getattr(to_node, "mode", None) == "chat"
++        and getattr(to_node, "mode", None) == AgentMode.CHAT
+     ):
+       if edge.from_node.name != START.name:
+         raise GraphValidationError(
+diff --git a/src/google/adk/workflow/utils/_workflow_graph_utils.py b/src/google/adk/workflow/utils/_workflow_graph_utils.py
+index a97c9dcf..b89c492f 100644
+--- a/src/google/adk/workflow/utils/_workflow_graph_utils.py
++++ b/src/google/adk/workflow/utils/_workflow_graph_utils.py
+@@ -21,6 +21,8 @@ from typing import cast
+ from typing import Literal
+ 
+ from ...tools.base_tool import BaseTool
++from ...utils._agent_mode import AgentMode
++from ...utils._agent_mode import DefaultLlmNodeMode
+ from .._base_node import BaseNode
+ from .._base_node import START
+ from .._errors import WorkflowConfigurationError
+@@ -48,7 +50,7 @@ def build_node(
+     timeout: float | None = None,
+     auth_config: Any = None,
+     parameter_binding: Literal['state', 'node_input'] = 'state',
+-    default_llm_mode: Literal['chat', 'single_turn'] = 'single_turn',
++    default_llm_mode: DefaultLlmNodeMode = AgentMode.SINGLE_TURN,
+ ) -> BaseNode:
+   """Converts a NodeLike to a BaseNode, wrapping async funcs in FunctionNode.
+ 
+@@ -108,7 +110,7 @@ def build_node(
+     if _remote_a2a_agent_type is not None:
+       is_remote_a2a_task = (
+           isinstance(node_like, _remote_a2a_agent_type)
+-          and node_like.mode == 'task'
++          and node_like.mode == AgentMode.TASK
+       )
+     if is_remote_a2a_task and getattr(node_like, 'parent_agent', None) is None:
+       raise WorkflowConfigurationError(
+@@ -129,18 +131,18 @@ def build_node(
+         # mode to enable agent transfer.
+         # Standalone agents in a workflow graph default to `default_llm_mode`.
+         if agent.parent_agent is not None:
+-          agent.mode = 'chat'
++          agent.mode = AgentMode.CHAT.value
+         else:
+-          agent.mode = default_llm_mode
++          agent.mode = str(default_llm_mode)
+ 
+       if (
+           isinstance(agent, LlmAgent)
+-          and agent.mode == 'single_turn'
++          and agent.mode == AgentMode.SINGLE_TURN
+           and 'include_contents' not in node_like.model_fields_set
+       ):
+         agent.include_contents = 'none'
+ 
+-      if agent.mode in ('task', 'chat'):
++      if agent.mode in (AgentMode.TASK, AgentMode.CHAT):
+         agent.wait_for_output = True
+ 
+       if isinstance(agent, LlmAgent) and agent.parallel_worker:
+diff --git a/tests/unittests/utils/test_agent_mode.py b/tests/unittests/utils/test_agent_mode.py
+new file mode 100644
+index 00000000..5b8af8ae
+--- /dev/null
++++ b/tests/unittests/utils/test_agent_mode.py
+@@ -0,0 +1,117 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Unit tests for AgentMode and agent mode type aliases."""
++
++from __future__ import annotations
++
++from google.adk.agents._managed_agent import ManagedAgent
++from google.adk.agents.llm_agent import LlmAgent
++from google.adk.utils._agent_mode import AgentMode
++from google.adk.utils._agent_mode import DELEGATED_TASK_MODES
++from google.adk.workflow._llm_agent_wrapper import _effective_llm_agent_mode
++from pydantic import ValidationError
++import pytest
++
++
++def test_agent_mode_values_match_plain_strings():
++  """AgentMode members compare and format equal to their plain string values."""
++  assert AgentMode.CHAT == 'chat'
++  assert AgentMode.TASK == 'task'
++  assert AgentMode.SINGLE_TURN == 'single_turn'
++  assert str(AgentMode.CHAT) == 'chat'
++  assert str(AgentMode.TASK) == 'task'
++  assert str(AgentMode.SINGLE_TURN) == 'single_turn'
++  assert isinstance(AgentMode.CHAT, str)
++  assert isinstance(AgentMode.TASK, str)
++  assert isinstance(AgentMode.SINGLE_TURN, str)
++
++
++def test_delegated_task_modes_membership():
++  """DELEGATED_TASK_MODES contains task and single_turn, excluding chat."""
++  assert AgentMode.TASK in DELEGATED_TASK_MODES
++  assert AgentMode.SINGLE_TURN in DELEGATED_TASK_MODES
++  assert 'task' in DELEGATED_TASK_MODES
++  assert 'single_turn' in DELEGATED_TASK_MODES
++  assert AgentMode.CHAT not in DELEGATED_TASK_MODES
++  assert 'chat' not in DELEGATED_TASK_MODES
++
++
++@pytest.mark.parametrize(
++    ('mode_input', 'expected'),
++    [
++        ('chat', AgentMode.CHAT),
++        ('task', AgentMode.TASK),
++        ('single_turn', AgentMode.SINGLE_TURN),
++        (AgentMode.CHAT, AgentMode.CHAT),
++        (AgentMode.TASK, AgentMode.TASK),
++        (AgentMode.SINGLE_TURN, AgentMode.SINGLE_TURN),
++    ],
++)
++def test_llm_agent_accepts_enum_and_string_modes(mode_input, expected):
++  """LlmAgent.mode accepts both plain strings and AgentMode enum members."""
++  agent = LlmAgent(name='worker', mode=mode_input)
++
++  assert agent.mode == expected
++  assert agent.mode == expected.value
++  assert type(agent.mode) is str  # pylint: disable=unidiomatic-typecheck
++
++
++def test_llm_agent_sub_agent_default_mode_stores_plain_string():
++  """Sub-agents with mode=None default to plain string 'chat'."""
++  sub = LlmAgent(name='sub')
++  _ = LlmAgent(name='parent', sub_agents=[sub])
++
++  assert sub.mode == 'chat'
++  assert type(sub.mode) is str  # pylint: disable=unidiomatic-typecheck
++
++
++def test_effective_llm_agent_mode_returns_plain_string():
++  """_effective_llm_agent_mode returns plain str so model_copy stores str."""
++  standalone = LlmAgent(name='standalone')
++  sub = LlmAgent(name='sub')
++  parent = LlmAgent(name='parent', sub_agents=[sub])
++
++  standalone_mode = _effective_llm_agent_mode(standalone)
++  parent_mode = _effective_llm_agent_mode(parent)
++
++  assert standalone_mode == 'single_turn'
++  assert type(standalone_mode) is str  # pylint: disable=unidiomatic-typecheck
++  assert parent_mode == 'chat'
++  assert type(parent_mode) is str  # pylint: disable=unidiomatic-typecheck
++
++
++def test_llm_agent_rejects_invalid_mode():
++  """LlmAgent.mode rejects unsupported mode strings."""
++  with pytest.raises(ValidationError):
++    LlmAgent(name='worker', mode='invalid_mode')  # type: ignore[arg-type]
++
++
++def test_managed_agent_accepts_single_turn_enum_and_rejects_other_modes():
++  """ManagedAgent.mode accepts AgentMode.SINGLE_TURN and normalizes to str."""
++  agent = ManagedAgent(
++      name='managed',
++      agent_id='agents/test',
++      mode=AgentMode.SINGLE_TURN,
++  )
++  assert agent.mode == AgentMode.SINGLE_TURN
++  assert agent.mode == 'single_turn'
++  assert type(agent.mode) is str  # pylint: disable=unidiomatic-typecheck
++
++  with pytest.raises(ValidationError):
++    ManagedAgent(
++        name='managed',
++        agent_id='agents/test',
++        mode=AgentMode.CHAT,  # type: ignore[arg-type]
++    )

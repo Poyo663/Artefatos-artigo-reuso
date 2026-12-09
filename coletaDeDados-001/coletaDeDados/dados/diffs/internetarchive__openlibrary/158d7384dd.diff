@@ -1,0 +1,93 @@
+diff --git a/openlibrary/core/vendors.py b/openlibrary/core/vendors.py
+index ed32e52e5..bb4f6f3e7 100644
+--- a/openlibrary/core/vendors.py
++++ b/openlibrary/core/vendors.py
+@@ -32,10 +32,6 @@ from openlibrary.utils.isbn import (
+ 
+ logger = logging.getLogger("openlibrary.vendors")
+ session = requests.Session()
+-# Shared by the FastAPI event loop (get_betterworldbooks_metadata,
+-# get_amazon_metadata_async) and the async_bridge background loop (the sync
+-# get_amazon_metadata wrapper). Fine in production: web.py and FastAPI run in
+-# separate processes, so each process uses it on a single event loop.
+ async_session = httpx.AsyncClient()
+ 
+ BETTERWORLDBOOKS_API_URL = "https://products.bwbcontent.com/service.aspx?IncludeAmazon=True&ItemId="
+@@ -602,6 +598,7 @@ async def get_amazon_metadata_async(
+     resources: Any = None,
+     high_priority: bool = False,
+     stage_import: bool = True,
++    timeout: float = 10.0,  # noqa: ASYNC109
+ ) -> dict | None:
+     """Uses the Amazon Product Advertising API ItemLookup operation to locate a
+     specific book by identifier; either 'isbn' or 'asin'.
+@@ -620,7 +617,9 @@ async def get_amazon_metadata_async(
+            See https://webservices.amazon.com/paapi5/documentation/get-items.html
+     :param bool high_priority: Priority in the import queue. High priority
+            goes to the front of the queue.
+-    param bool stage_import: stage the id_ for import if not in the cache.
++    :param bool stage_import: stage the id_ for import if not in the cache.
++    :param float timeout: Per-request timeout in seconds for the affiliate
++           server call.
+     :return: A single book item's metadata, or None.
+     """
+     if not affiliate_server_url:
+@@ -642,7 +641,7 @@ async def get_amazon_metadata_async(
+         stage = "true" if stage_import else "false"
+         r = await async_session.get(
+             f"http://{affiliate_server_url}/isbn/{id_}?high_priority={priority}&stage_import={stage}",
+-            timeout=10.0,
++            timeout=timeout,
+         )
+         r.raise_for_status()
+         if data := r.json().get("hit"):
+@@ -656,12 +655,8 @@ async def get_amazon_metadata_async(
+     return None
+ 
+ 
+-# Sync wrapper for backward compatibility (async_bridge pattern — see
+-# openlibrary/core/lending.py). Sync and async callers share the same memcache
+-# entries and the same underlying implementation. Note: unlike the old
+-# memcache_memoize path (stale value served while a background thread refreshes
+-# after expiry), cache.memoize hard-expires the entry, so the first call after a
+-# week blocks on the affiliate-server round trip.
++# Sync wrapper for backward compatibility (async_bridge pattern, see
++# openlibrary/core/lending.py); sync callers share the same cache and code path.
+ get_amazon_metadata = async_bridge.wrap(get_amazon_metadata_async)
+ 
+ 
+diff --git a/openlibrary/tests/core/test_vendors.py b/openlibrary/tests/core/test_vendors.py
+index 8b7e7034a..2dce09446 100644
+--- a/openlibrary/tests/core/test_vendors.py
++++ b/openlibrary/tests/core/test_vendors.py
+@@ -331,7 +331,10 @@ async def test_get_amazon_metadata_async() -> None:
+         def json(self):
+             return mock_response
+ 
++    captured_kwargs = {}
++
+     async def mock_async_get(*args, **kwargs):
++        captured_kwargs.update(kwargs)
+         return MockResponse()
+ 
+     mock_response = {
+@@ -355,16 +358,15 @@ async def test_get_amazon_metadata_async() -> None:
+         },
+     }
+     expected = mock_response["hit"]
+-    # Use the ISBN-13 form of the same book: the memoized cache key is built
+-    # from the raw input, so this keeps this test's cache entry distinct from
+-    # the sync test's ISBN-10 one (both entry points share one key scheme).
++    # Use the ISBN-13 form of the same book for a distinct cache key.
+     isbn = "9780590353427"
+     with (
+         patch("openlibrary.core.vendors.async_session.get", new=mock_async_get),
+         patch("openlibrary.core.vendors.affiliate_server_url", new=True),
+     ):
+-        got = await get_amazon_metadata_async(id_=isbn, id_type="isbn")
++        got = await get_amazon_metadata_async(id_=isbn, id_type="isbn", timeout=5.0)
+         assert got == expected
++        assert captured_kwargs["timeout"] == 5.0
+ 
+ 
+ @dataclass

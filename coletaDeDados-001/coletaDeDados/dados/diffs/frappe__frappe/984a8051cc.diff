@@ -1,0 +1,153 @@
+diff --git a/frappe/studio/doctype/studio_app/studio_app.py b/frappe/studio/doctype/studio_app/studio_app.py
+index f2ff746d98..ecde25c166 100644
+--- a/frappe/studio/doctype/studio_app/studio_app.py
++++ b/frappe/studio/doctype/studio_app/studio_app.py
+@@ -94,7 +94,9 @@ class StudioApp(WebsiteGenerator):
+ 		context.app_title = self.app_title
+ 		context.frappe_app = self.frappe_app or ""
+ 		context.base_url = frappe.utils.get_url(self.route)
+-		context.app_pages = self.get_studio_pages()
++		context.app_pages = frappe.get_all(
++			"Studio Page", dict(studio_app=self.name, published=1), ["name", "page_title", "route"]
++		)
+ 		context.is_developer_mode = frappe.utils.cint(frappe.conf.developer_mode)
+ 		context.site_name = frappe.local.site
+ 		context.vite_dev_server_port = get_vite_dev_server_port()
+@@ -107,6 +109,16 @@ class StudioApp(WebsiteGenerator):
+ 	def is_published(self):
+ 		return frappe.db.exists("Studio Page", dict(studio_app=self.name, published=1))
+ 
++	@property
++	def pages(self):
++		return frappe.get_all("Studio Page", filters={"studio_app": self.name}, pluck="name")
++
++	@property
++	def standard_pages(self):
++		return frappe.get_all(
++			"Studio Page", filters={"studio_app": self.name, "is_standard": 1}, pluck="name"
++		)
++
+ 	def before_insert(self):
+ 		if not self.app_title:
+ 			self.app_title = "My App"
+@@ -124,7 +136,7 @@ class StudioApp(WebsiteGenerator):
+ 		remove_null_fields(doc)
+ 
+ 	def on_trash(self):
+-		for page in frappe.get_all("Studio Page", filters={"studio_app": self.name}, pluck="name"):
++		for page in self.pages:
+ 			frappe.delete_doc("Studio Page", page, force=True)
+ 
+ 		if can_export(self):
+@@ -142,11 +154,6 @@ class StudioApp(WebsiteGenerator):
+ 		old_path = self.get_folder_path(old)
+ 		delete_folder(old_path)
+ 
+-	def get_studio_pages(self):
+-		return frappe.get_all(
+-			"Studio Page", dict(studio_app=self.name, published=1), ["name", "page_title", "route"]
+-		)
+-
+ 	@frappe.whitelist()
+ 	def generate_app_build(self):
+ 		if not frappe.has_permission("Studio App", ptype="write"):
+@@ -163,9 +170,8 @@ class StudioApp(WebsiteGenerator):
+ 
+ 	@frappe.whitelist()
+ 	def publish_app(self):
+-		pages = frappe.get_all("Studio Page", filters={"studio_app": self.name}, pluck="name")
+-		for page_name in pages:
+-			page_doc = frappe.get_doc("Studio Page", page_name)
++		for page in self.pages:
++			page_doc = frappe.get_doc("Studio Page", page)
+ 			page_doc.publish()
+ 
+ 		try:
+@@ -173,13 +179,12 @@ class StudioApp(WebsiteGenerator):
+ 		except Exception:
+ 			pass
+ 
+-		return {"published_pages": len(pages)}
++		return {"published_pages": len(self.pages)}
+ 
+ 	@frappe.whitelist()
+ 	def unpublish_app(self):
+-		pages = frappe.get_all("Studio Page", filters={"studio_app": self.name}, pluck="name")
+-		for page_name in pages:
+-			page_doc = frappe.get_doc("Studio Page", page_name)
++		for page in self.pages:
++			page_doc = frappe.get_doc("Studio Page", page)
+ 			page_doc.unpublish()
+ 
+ 	def get_assets_from_manifest(self):
+@@ -248,8 +253,14 @@ class StudioApp(WebsiteGenerator):
+ 		self.frappe_app = target_app
+ 		self.save()
+ 
++		for page_name in self.standard_pages:
++			frappe.get_doc("Studio Page", page_name).export_script_to_file()
++
+ 	@frappe.whitelist()
+ 	def disable_app_export(self):
++		for page_name in self.standard_pages:
++			frappe.get_doc("Studio Page", page_name).restore_script_from_file()
++
+ 		frappe.db.set_value("Studio Page", {"studio_app": self.name}, "is_standard", 0)
+ 
+ 		self.is_standard = 0
+@@ -296,9 +307,7 @@ class StudioApp(WebsiteGenerator):
+ 		page_folder_path = os.path.join(app_path, "studio_page")
+ 		frappe.create_folder(page_folder_path)
+ 
+-		for page in frappe.get_all(
+-			"Studio Page", filters={"studio_app": self.name, "is_standard": 1}, pluck="name"
+-		):
++		for page in self.pages:
+ 			page_doc = frappe.get_doc("Studio Page", page)
+ 			page_doc.export_page()
+ 
+diff --git a/frappe/studio/doctype/studio_page/studio_page.py b/frappe/studio/doctype/studio_page/studio_page.py
+index e0c01f407c..f28d088533 100644
+--- a/frappe/studio/doctype/studio_page/studio_page.py
++++ b/frappe/studio/doctype/studio_page/studio_page.py
+@@ -93,26 +93,28 @@ class StudioPage(Document):
+ 		if can_export(self):
+ 			# each page lives in its own folder: studio/<app>/studio_page/<scrubbed_title>/
+ 			frappe.create_folder(self.get_folder_path())
+-			self.export_page_script()
+ 			# script lives in the companion .ts (code mode), so keep it out of the JSON
+ 			write_document_file(self, folder=self.get_folder_path(), exclude_fields=["script"])
+ 			self.delete_old_page_file()
+ 			self.export_components()
+ 
+-	def export_page_script(self):
+-		"""Write the page script as a code file (<page>.ts) beside the page JSON. The .ts is the
+-		source of truth for exported pages and is edited directly via the file explorer, so the DB
+-		`script` field is only a mirror: write the .ts from it when it changed or is missing (e.g.
+-		bootstrapping an interpreted script on export), but never delete the on-disk file just
+-		because the mirror is empty — that would wipe scripts added/edited through the explorer."""
+-		folder = self.get_folder_path()
+-		stem = self.get_export_docname()
+-		ts_file = f"{stem}.ts"
++	def export_script_to_file(self):
++		"""Move the page script into its companion <page>.ts and clear the DB `script` field. Called on enabling exports"""
+ 		if not self.script:
+ 			return
+-		if self.has_value_changed("script") or not os.path.exists(os.path.join(folder, ts_file)):
+-			# the folder is already created by export_page()
++		folder = self.get_folder_path()
++		frappe.create_folder(folder)
++		stem = self.get_export_docname()
++		if not os.path.exists(os.path.join(folder, f"{stem}.ts")):
+ 			write_code_file(self, folder, code_field="script", extension="ts", filename=stem)
++		self.db_set("script", None, update_modified=False)
++
++	def restore_script_from_file(self):
++		"""Load the exported <page>.ts back into the `script` field, so the code survives in DB-only
++		mode (called before the export folder is deleted on un-export)."""
++		ts_path = os.path.join(self.get_folder_path(), f"{self.get_export_docname()}.ts")
++		if os.path.exists(ts_path):
++			self.db_set("script", frappe.read_file(ts_path), update_modified=False)
+ 
+ 	def delete_old_page_file(self):
+ 		# the folder is named after the page title, so a retitle moves the whole folder

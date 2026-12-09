@@ -1,0 +1,413 @@
+diff --git a/src/google/adk/agents/base_agent.py b/src/google/adk/agents/base_agent.py
+index ed721ffa..89339c3e 100644
+--- a/src/google/adk/agents/base_agent.py
++++ b/src/google/adk/agents/base_agent.py
+@@ -50,6 +50,7 @@ from ..telemetry import _instrumentation
+ from ..utils._callback_pipeline import _normalize_callbacks
+ from ..utils._callback_pipeline import _run_callbacks
+ from ..utils._callback_pipeline import _stop_on_truthy
++from ..utils._runner_utils import _with_caller_context
+ from ..utils.context_utils import Aclosing
+ from ..workflow import BaseNode
+ from .base_agent_config import BaseAgentConfig as BaseAgentConfig
+@@ -91,21 +92,6 @@ class BaseAgentState(BaseModel):
+ 
+ 
+ AgentState = TypeVar('AgentState', bound=BaseAgentState)
+-_T = TypeVar('_T')
+-
+-
+-async def _with_caller_context(
+-    agen: AsyncGenerator[_T, None],
+-    caller_ctx: context.Context,
+-) -> AsyncGenerator[_T, None]:
+-  """Wraps an async generator to attach caller_ctx around each yield."""
+-  async with Aclosing(agen) as a:
+-    async for item in a:
+-      token = context.attach(caller_ctx)
+-      try:
+-        yield item
+-      finally:
+-        context.detach(token)
+ 
+ 
+ # TODO: drop the explicit abc.ABC base once BaseNode surfaces ABCMeta to
+diff --git a/src/google/adk/agents/llm/task/_task_models.py b/src/google/adk/agents/llm/task/_task_models.py
+index 62e4afde..70991c44 100644
+--- a/src/google/adk/agents/llm/task/_task_models.py
++++ b/src/google/adk/agents/llm/task/_task_models.py
+@@ -60,28 +60,6 @@ class TaskResult(BaseModel):
+   """The validated output data from the task."""
+ 
+ 
+-def _as_task_request(value: Any) -> TaskRequest:
+-  """Convert a value to a TaskRequest instance.
+-
+-  Handles both TaskRequest instances (same-invocation, stored directly)
+-  and plain dicts (after session deserialization via model_dump()).
+-
+-  Args:
+-    value: A TaskRequest instance or a dict representation.
+-
+-  Returns:
+-    A TaskRequest instance.
+-  """
+-  if isinstance(value, TaskRequest):
+-    return value
+-  if not isinstance(value, dict):
+-    logger.error(
+-        'Unexpected type for TaskRequest: %s. Expected TaskRequest or dict.',
+-        type(value).__name__,
+-    )
+-  return TaskRequest.model_validate(value)
+-
+-
+ class _DefaultTaskInput(BaseModel):
+   """Default input schema when no custom input_schema is provided.
+ 
+diff --git a/src/google/adk/agents/llm_agent.py b/src/google/adk/agents/llm_agent.py
+index c6aeea82..74cc9760 100644
+--- a/src/google/adk/agents/llm_agent.py
++++ b/src/google/adk/agents/llm_agent.py
+@@ -1273,10 +1273,6 @@ class LlmAgent(BaseAgent, abc.ABC):
+       data['tools'] = new_tools
+     return data
+ 
+-  @model_validator(mode='after')
+-  def __model_validator_after(self) -> LlmAgent:
+-    return self
+-
+   @field_validator('generate_content_config', mode='after')
+   @classmethod
+   def validate_generate_content_config(
+diff --git a/src/google/adk/events/event.py b/src/google/adk/events/event.py
+index 5833b756..275d9cff 100644
+--- a/src/google/adk/events/event.py
++++ b/src/google/adk/events/event.py
+@@ -27,6 +27,7 @@ from pydantic import field_serializer
+ from pydantic import model_validator
+ 
+ from ..models.llm_response import LlmResponse
++from ._node_path_builder import _NodePathBuilder
+ from .event_actions import EventActions
+ 
+ 
+@@ -65,16 +66,12 @@ class NodeInfo(BaseModel):
+   @property
+   def run_id(self) -> str:
+     """The run ID of the node that generated the event."""
+-    from ._node_path_builder import _NodePathBuilder
+-
+     return _NodePathBuilder.from_string(self.path).run_id or ''
+ 
+   @property
+   def parent_run_id(self) -> str | None:
+     """The run ID of the parent node that dynamically scheduled
+     this node. Used to reconstruct dynamic node state from session events."""
+-    from ._node_path_builder import _NodePathBuilder
+-
+     builder = _NodePathBuilder.from_string(self.path)
+     if builder.parent:
+       return builder.parent.run_id
+@@ -83,8 +80,6 @@ class NodeInfo(BaseModel):
+   @property
+   def name(self) -> str:
+     """The clean name of the node (without @run_id)."""
+-    from ._node_path_builder import _NodePathBuilder
+-
+     return _NodePathBuilder.from_string(self.path).node_name
+ 
+ 
+diff --git a/src/google/adk/flows/llm_flows/base_llm_flow.py b/src/google/adk/flows/llm_flows/base_llm_flow.py
+index 16c306e8..1f97461b 100644
+--- a/src/google/adk/flows/llm_flows/base_llm_flow.py
++++ b/src/google/adk/flows/llm_flows/base_llm_flow.py
+@@ -810,7 +810,7 @@ class BaseLlmFlow(ABC):
+           llm_request.config.labels[_ADK_AGENT_NAME_LABEL_KEY] = agent.name
+ 
+         # Calls the LLM.
+-        llm = await self.__get_llm(invocation_context)
++        llm = await self._get_llm(invocation_context)
+ 
+         # Check if we can make this llm call or not. If the current
+         # call pushes the counter beyond the max set value, then the
+@@ -968,9 +968,6 @@ class BaseLlmFlow(ABC):
+     )
+ 
+   async def _get_llm(self, invocation_context: InvocationContext) -> BaseLlm:
+-    return await self.__get_llm(invocation_context)
+-
+-  async def __get_llm(self, invocation_context: InvocationContext) -> BaseLlm:
+     """Resolves the model this invocation should call.
+ 
+     Resolution goes through the agent's async accessors, so that it can
+diff --git a/src/google/adk/memory/__init__.py b/src/google/adk/memory/__init__.py
+index 641d7913..2876da40 100644
+--- a/src/google/adk/memory/__init__.py
++++ b/src/google/adk/memory/__init__.py
+@@ -17,7 +17,6 @@ from __future__ import annotations
+ import importlib
+ from typing import TYPE_CHECKING
+ 
+-from ..utils._dependency import missing_extra
+ from .base_memory_service import BaseMemoryService
+ 
+ if TYPE_CHECKING:
+diff --git a/src/google/adk/sessions/sqlite_session_service.py b/src/google/adk/sessions/sqlite_session_service.py
+index 94882f08..3f351c28 100644
+--- a/src/google/adk/sessions/sqlite_session_service.py
++++ b/src/google/adk/sessions/sqlite_session_service.py
+@@ -142,9 +142,7 @@ def _parse_db_path(db_path: str) -> tuple[str, str, bool]:
+     return db_path, db_path, False
+ 
+   normalized_path = raw_path
+-  if normalized_path.startswith("//"):
+-    normalized_path = normalized_path[1:]
+-  elif normalized_path.startswith("/"):
++  if normalized_path.startswith("/"):
+     normalized_path = normalized_path[1:]
+ 
+   if parsed.query:
+@@ -561,19 +559,6 @@ class SqliteSessionService(BaseSessionService):
+         (app_name, user_id),
+     )
+ 
+-  async def _get_session_state(
+-      self,
+-      db: aiosqlite.Connection,
+-      app_name: str,
+-      user_id: str,
+-      session_id: str,
+-  ) -> dict[str, Any]:
+-    return await self._get_state(
+-        db,
+-        "SELECT state FROM sessions WHERE app_name=? AND user_id=? AND id=?",
+-        (app_name, user_id, session_id),
+-    )
+-
+   async def _upsert_app_state(
+       self,
+       db: aiosqlite.Connection,
+@@ -617,13 +602,14 @@ class SqliteSessionService(BaseSessionService):
+       now: float,
+   ) -> None:
+     """Atomically updates session state with dict.update() semantics."""
++    delta_json = json.dumps(delta)
+     await db.execute(
+         "UPDATE sessions SET"
+         f" state=({_MERGE_STATE_SQL.format(delta='?', state='state')}),"
+         " update_time=? WHERE app_name=? AND user_id=? AND id=?",
+         (
+-            json.dumps(delta),
+-            json.dumps(delta),
++            delta_json,
++            delta_json,
+             now,
+             app_name,
+             user_id,
+diff --git a/src/google/adk/workflow/_dynamic_node_scheduler.py b/src/google/adk/workflow/_dynamic_node_scheduler.py
+index e2816c3a..03aa7352 100644
+--- a/src/google/adk/workflow/_dynamic_node_scheduler.py
++++ b/src/google/adk/workflow/_dynamic_node_scheduler.py
+@@ -283,10 +283,6 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+         )
+ 
+       curr_parent_ctx = next_parent_ctx
+-      if not curr_parent_ctx:
+-        raise AssertionError(
+-            'curr_parent_ctx cannot be None during active workflow execution'
+-        )
+       curr_node = target_agent
+       curr_name = target_agent.name
+       curr_run_id = None
+@@ -561,7 +557,6 @@ class DynamicNodeScheduler(ScheduleDynamicNode):
+           status=NodeStatus.RUNNING,
+           input=node_input,
+           run_id=run_id,
+-          parent_run_id=ctx.run_id,
+       )
+       run = DynamicNodeRun(state=state)
+       if self._enable_replay:
+diff --git a/src/google/adk/workflow/_function_node.py b/src/google/adk/workflow/_function_node.py
+index c74128d5..62d524b9 100644
+--- a/src/google/adk/workflow/_function_node.py
++++ b/src/google/adk/workflow/_function_node.py
+@@ -384,8 +384,6 @@ class FunctionNode(BaseNode):
+       return None
+ 
+     if isinstance(data, Event):
+-      if data.output is not None:
+-        data.output = self._validate_output_data(data.output)
+       if state_delta:
+         data.actions.state_delta.update(state_delta)
+       return data
+@@ -400,8 +398,6 @@ class FunctionNode(BaseNode):
+     if isinstance(data, BaseModel):
+       data = data.model_dump()
+ 
+-    data = self._validate_output_data(data)
+-
+     return Event(
+         output=data,
+         state=state_delta,
+diff --git a/src/google/adk/workflow/_llm_agent_wrapper.py b/src/google/adk/workflow/_llm_agent_wrapper.py
+index a61e083a..73ae5cf9 100644
+--- a/src/google/adk/workflow/_llm_agent_wrapper.py
++++ b/src/google/adk/workflow/_llm_agent_wrapper.py
+@@ -510,8 +510,6 @@ async def run_llm_agent_as_node(
+             had_task_fc = True
+             break  # close this run_iter; outer loop re-enters
+           if event.actions.transfer_to_agent:
+-            target_name = event.actions.transfer_to_agent
+-
+             from ..agents.llm_agent import LlmAgent
+ 
+             if (
+diff --git a/src/google/adk/workflow/_node_state.py b/src/google/adk/workflow/_node_state.py
+index 4793fe5e..cc57c8c3 100644
+--- a/src/google/adk/workflow/_node_state.py
++++ b/src/google/adk/workflow/_node_state.py
+@@ -58,11 +58,3 @@ class NodeState(BaseModel):
+ 
+   ``None`` until the run is scheduled, which is when the id is assigned.
+   """
+-
+-  parent_run_id: str | None = None
+-  """The run ID of the parent node which dynamically
+-  scheduled this node run.
+-
+-  ``None`` for a node the graph scheduled; set only for a node another node's
+-  run started dynamically.
+-  """
+diff --git a/src/google/adk/workflow/_workflow.py b/src/google/adk/workflow/_workflow.py
+index 8d1b1f0c..a4fc135a 100644
+--- a/src/google/adk/workflow/_workflow.py
++++ b/src/google/adk/workflow/_workflow.py
+@@ -632,7 +632,6 @@ class Workflow(BaseNode):
+       )
+ 
+       if not result.should_run:
+-        is_terminal = node_name in graph._terminal_node_names
+         ancestor_path = ctx.node_path if is_terminal else None
+ 
+         if ancestor_path:
+@@ -962,15 +961,3 @@ class Workflow(BaseNode):
+         task.cancel()
+     if all_tasks:
+       await asyncio.gather(*all_tasks, return_exceptions=True)
+-      for task in all_tasks:
+-        if task.cancelled():
+-          # Mark static nodes as CANCELLED
+-          for name, t in loop_state.pending_tasks.items():
+-            if t is task:
+-              loop_state.nodes[name].status = NodeStatus.CANCELLED
+-              break
+-          # Mark dynamic nodes as CANCELLED
+-          for _, run in loop_state.runs.items():
+-            if run.task is task:
+-              run.state.status = NodeStatus.CANCELLED
+-              break
+diff --git a/src/google/adk/workflow/utils/_rehydration_utils.py b/src/google/adk/workflow/utils/_rehydration_utils.py
+index d12ac62c..4128b593 100644
+--- a/src/google/adk/workflow/utils/_rehydration_utils.py
++++ b/src/google/adk/workflow/utils/_rehydration_utils.py
+@@ -31,6 +31,7 @@ from ...events._branch_path import _BranchPath
+ from ...events._node_path_builder import _NodePathBuilder
+ from ...events.event import Event
+ from .._errors import WorkflowDataError
++from ._workflow_hitl_utils import get_request_input_interrupt_ids
+ from ._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
+ 
+ if TYPE_CHECKING:
+@@ -415,8 +416,6 @@ def _reconstruct_node_states(
+ 
+     # Fallback for older session JSONs where RequestInput/Auth events were exported
+     # without populating long_running_tool_ids. We extract the IDs directly from the function calls.
+-    from ._workflow_hitl_utils import get_request_input_interrupt_ids
+-
+     interrupt_ids_to_process.update(get_request_input_interrupt_ids(event))
+ 
+     if interrupt_ids_to_process:
+diff --git a/src/google/adk/workflow/utils/_replay_interceptor.py b/src/google/adk/workflow/utils/_replay_interceptor.py
+index 9c7863ba..a457997d 100644
+--- a/src/google/adk/workflow/utils/_replay_interceptor.py
++++ b/src/google/adk/workflow/utils/_replay_interceptor.py
+@@ -140,23 +140,15 @@ def check_interception(
+ 
+   else:
+     # Case 6: Cross-turn no events, or events contain no output, route, or interrupts.
+-    # Rerun Workflow nodes, wait_for_output nodes, and rerun_on_resume nodes
+-    # with no prior output so they can guide nested children or resume execution;
+-    # otherwise fall through.
+-    if (
+-        isinstance(node, Workflow)
+-        or node.wait_for_output
+-        or node.rerun_on_resume
+-    ) and recovered.output is None:
++    # Rerun wait_for_output nodes and rerun_on_resume nodes with no prior output
++    # so they can guide nested children or resume execution; otherwise fall through.
++    if node.wait_for_output or node.rerun_on_resume:
+       should_run = True
+       resume_inputs = recovered.resolved_responses
+     else:
+       # Allow fresh execution for crashed/timeout dynamic nodes;
+       # static nodes with no outcome (e.g. return None) should be fast-forwarded.
+-      if current_run is not None:
+-        should_run = True
+-      else:
+-        should_run = False
++      should_run = current_run is not None
+ 
+   return InterceptionResult(
+       should_run=should_run,
+@@ -164,7 +156,7 @@ def check_interception(
+       route=route,
+       interrupts=interrupts,
+       resume_inputs=resume_inputs,
+-      transfer_to_agent=recovered.transfer_to_agent if recovered else None,
++      transfer_to_agent=recovered.transfer_to_agent,
+   )
+ 
+ 
+diff --git a/src/google/adk/workflow/utils/_workflow_hitl_utils.py b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+index 5d50c3e4..78c6ac7a 100644
+--- a/src/google/adk/workflow/utils/_workflow_hitl_utils.py
++++ b/src/google/adk/workflow/utils/_workflow_hitl_utils.py
+@@ -16,8 +16,6 @@
+ 
+ from __future__ import annotations
+ 
+-"""Utilities for ADK workflows."""
+-
+ from collections.abc import Mapping
+ from typing import Any
+ from typing import TYPE_CHECKING
+@@ -41,9 +39,6 @@ if TYPE_CHECKING:
+ REQUEST_INPUT_FUNCTION_CALL_NAME = 'adk_request_input'
+ REQUEST_CREDENTIAL_FUNCTION_CALL_NAME = 'adk_request_credential'
+ 
+-_RESULT_KEY = 'result'
+-"""Key used to wrap non-dict values in a FunctionResponse dict."""
+-
+ 
+ def create_request_input_event(request_input: RequestInput) -> Event:
+   """Creates a RequestInput event from a RequestInput object."""
+diff --git a/tests/unittests/flows/llm_flows/test_base_llm_flow.py b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+index 1ca40e93..764dcd4d 100644
+--- a/tests/unittests/flows/llm_flows/test_base_llm_flow.py
++++ b/tests/unittests/flows/llm_flows/test_base_llm_flow.py
+@@ -3442,7 +3442,7 @@ async def test_get_llm_reads_an_agent_that_has_only_the_sync_properties():
+       agent=agent
+   )
+ 
+-  llm = await BaseLlmFlow()._BaseLlmFlow__get_llm(invocation_context)
++  llm = await BaseLlmFlow()._get_llm(invocation_context)
+ 
+   assert llm.model == 'gemini-2.5-flash'
+ 
+@@ -3455,4 +3455,4 @@ async def test_get_llm_rejects_an_agent_with_no_model_at_all():
+   )
+ 
+   with pytest.raises(TypeError, match='canonical_model'):
+-    await BaseLlmFlow()._BaseLlmFlow__get_llm(invocation_context)
++    await BaseLlmFlow()._get_llm(invocation_context)

@@ -1,0 +1,243 @@
+diff --git a/src/google/adk/workflow/_errors.py b/src/google/adk/workflow/_errors.py
+index de2deaac..47468755 100644
+--- a/src/google/adk/workflow/_errors.py
++++ b/src/google/adk/workflow/_errors.py
+@@ -14,6 +14,8 @@
+ 
+ from __future__ import annotations
+ 
++from typing import Any
++
+ """Errors raised by the workflow framework."""
+ 
+ 
+@@ -56,4 +58,17 @@ class DynamicNodeFailError(Exception):
+   ) -> None:
+     self.error = error
+     self.error_node_path = error_node_path
++    # Surface the wrapped error's HTTP status/details so they aren't lost as the
++    # error propagates up the execution stack. genai's client exposes `code`;
++    # other libraries use `status_code`.
++    self.status_code: Any | None = getattr(
++        error, "status_code", getattr(error, "code", None)
++    )
++    details = getattr(error, "details", None)
++    if details is None:
++      # Raw httpx-style errors keep the body on the response instead.
++      response = getattr(error, "response", None)
++      if response is not None:
++        details = getattr(response, "text", None)
++    self.details: Any | None = details
+     super().__init__(message)
+diff --git a/src/google/adk/workflow/_node_runner.py b/src/google/adk/workflow/_node_runner.py
+index 4e9d8fe6..d61223b4 100644
+--- a/src/google/adk/workflow/_node_runner.py
++++ b/src/google/adk/workflow/_node_runner.py
+@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
+ 
+ from ..events._branch_path import _BranchPath
+ from ..telemetry import node_tracing
++from ._errors import DynamicNodeFailError
+ 
+ if TYPE_CHECKING:
+   from ..agents.context import Context
+@@ -138,8 +139,6 @@ class NodeRunner:
+           logger.debug("node %s end.", ctx.node_path)
+           return ctx
+       except Exception as e:
+-        from ._errors import DynamicNodeFailError
+-
+         if isinstance(e, DynamicNodeFailError):
+           # TODO: consider to retry upon dynamic node failures later. This may
+           # require thorough design to consider a workflow dynamic node and a
+@@ -152,8 +151,13 @@ class NodeRunner:
+         from ..events.event import Event
+ 
+         logger.exception("Node execution failed with exception")
++        # Prefer the API's own canonical status (e.g. "PERMISSION_DENIED") over
++        # the Python class name so structured error codes reach clients. The
++        # isinstance guard matters: aiohttp's `.status`, for one, is an int
++        # while Event.error_code is Optional[str].
++        status = getattr(e, "status", None)
+         error_event = Event(
+-            error_code=type(e).__name__,
++            error_code=status if isinstance(status, str) else type(e).__name__,
+             error_message=str(e),
+         )
+         await self._enqueue_event(error_event, ctx)
+diff --git a/tests/unittests/flows/llm_flows/test_plugin_model_callbacks.py b/tests/unittests/flows/llm_flows/test_plugin_model_callbacks.py
+index 26af3d71..0c37c016 100644
+--- a/tests/unittests/flows/llm_flows/test_plugin_model_callbacks.py
++++ b/tests/unittests/flows/llm_flows/test_plugin_model_callbacks.py
+@@ -199,7 +199,9 @@ def test_on_model_error_callback_fallback_to_runner(mock_plugin):
+ 
+   error_events = [e for e in events if e.error_code]
+   assert len(error_events) == 1
+-  assert error_events[0].error_code == 'ClientError'
++  # The error code is the API's canonical status when the exception carries one
++  # (here the genai ClientError's `.status`), falling back to the class name.
++  assert error_events[0].error_code == 'RESOURCE_EXHAUSTED'
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/tests/unittests/workflow/test_node_runner_failure.py b/tests/unittests/workflow/test_node_runner_failure.py
+index 6876383e..27a1e401 100644
+--- a/tests/unittests/workflow/test_node_runner_failure.py
++++ b/tests/unittests/workflow/test_node_runner_failure.py
+@@ -21,17 +21,22 @@ from typing import AsyncGenerator
+ from unittest import mock
+ 
+ from google.adk import platform as adk_platform
++from google.adk.agents.base_agent import BaseAgent
+ from google.adk.agents.context import Context
++from google.adk.agents.invocation_context import InvocationContext
+ from google.adk.events.event import Event
+ from google.adk.runners import Runner
+ from google.adk.sessions.in_memory_session_service import InMemorySessionService
++from google.adk.sessions.session import Session
+ from google.adk.workflow import BaseNode
+ from google.adk.workflow import Edge
+ from google.adk.workflow import START
++from google.adk.workflow._errors import DynamicNodeFailError
+ from google.adk.workflow._errors import NodeTimeoutError
+ from google.adk.workflow._graph import Graph
+ from google.adk.workflow._node import Node
+ from google.adk.workflow._node import node
++from google.adk.workflow._node_runner import NodeRunner
+ from google.adk.workflow._node_status import NodeStatus
+ from google.adk.workflow._retry_config import RetryConfig
+ from google.adk.workflow._workflow import Workflow
+@@ -42,7 +47,6 @@ import pytest
+ from typing_extensions import override
+ 
+ from .workflow_testing_utils import _FlakyNode
+-from .workflow_testing_utils import create_parent_invocation_context
+ from .workflow_testing_utils import CustomNonRetryableError
+ from .workflow_testing_utils import CustomRetryableError
+ from .workflow_testing_utils import simplify_events_with_node
+@@ -1123,3 +1127,125 @@ async def test_node_runner_timeout_warning(caplog):
+       'timeout 0.10 seconds is ignored because Python version is < 3.11'
+       in caplog.text
+   )
++
++
++@pytest.mark.asyncio
++async def test_node_runner_prefers_api_status_for_error_code():
++  """NodeRunner uses the exception's canonical `.status` string as the error code.
++
++  A genai/Gatekeeper failure carries `.status` (e.g. "PERMISSION_DENIED") and
++  the human-readable message in `str(e)`; both should reach the emitted event.
++  """
++
++  class ClientError(Exception):
++
++    def __init__(self):
++      self.status = 'PERMISSION_DENIED'
++      self.code = 403
++      super().__init__(
++          '403 PERMISSION_DENIED. Egress request is not authorized'
++      )
++
++  async def failing_route(ctx, node_input):
++    raise ClientError()
++
++  err_node = TestingNode(name='ErrNode', route=failing_route)
++  enqueued: list[Event] = []
++
++  async def _capture(event):
++    enqueued.append(event)
++
++  ic = InvocationContext(
++      invocation_id='status_inv',
++      agent=mock.MagicMock(spec=BaseAgent),
++      session=Session(
++          id='test_session', app_name='test_app', user_id='test_user'
++      ),
++      session_service=InMemorySessionService(),
++  )
++  object.__setattr__(ic, '_enqueue_event', mock.AsyncMock(side_effect=_capture))
++  parent_ctx = Context(invocation_context=ic, node_path='')
++
++  ctx = await NodeRunner(node=err_node, parent_ctx=parent_ctx).run()
++
++  assert isinstance(ctx.error, ClientError)
++  error_events = [e for e in enqueued if e.error_code]
++  assert error_events, 'expected an error event to be enqueued'
++  assert error_events[0].error_code == 'PERMISSION_DENIED'
++  assert 'Egress request is not authorized' in error_events[0].error_message
++
++
++@pytest.mark.asyncio
++async def test_node_runner_falls_back_to_class_name_without_status():
++  """Without a string `.status`, the error code is the exception class name."""
++
++  async def failing_route(ctx, node_input):
++    raise ValueError('boom')
++
++  err_node = TestingNode(name='ErrNode', route=failing_route)
++  enqueued: list[Event] = []
++
++  async def _capture(event):
++    enqueued.append(event)
++
++  ic = InvocationContext(
++      invocation_id='fallback_inv',
++      agent=mock.MagicMock(spec=BaseAgent),
++      session=Session(
++          id='test_session', app_name='test_app', user_id='test_user'
++      ),
++      session_service=InMemorySessionService(),
++  )
++  object.__setattr__(ic, '_enqueue_event', mock.AsyncMock(side_effect=_capture))
++  parent_ctx = Context(invocation_context=ic, node_path='')
++
++  await NodeRunner(node=err_node, parent_ctx=parent_ctx).run()
++
++  error_events = [e for e in enqueued if e.error_code]
++  assert error_events, 'expected an error event to be enqueued'
++  assert error_events[0].error_code == 'ValueError'
++
++
++def test_dynamic_node_fail_error_surfaces_wrapped_error_attrs():
++  """DynamicNodeFailError reads status/details off the wrapped error generically."""
++
++  # genai client exposes `.code` (not `.status_code`) and `.details`.
++  class GenaiClientError(Exception):
++
++    def __init__(self):
++      self.code = 403
++      self.details = 'Egress request is not authorized'
++      super().__init__('403 PERMISSION_DENIED')
++
++  genai_err = GenaiClientError()
++  dynamic_err = DynamicNodeFailError(
++      message='Dynamic node ChildNode failed',
++      error=genai_err,
++      error_node_path='parent/ChildNode',
++  )
++  assert dynamic_err.status_code == 403  # via `.code` fallback
++  assert dynamic_err.details == 'Egress request is not authorized'
++  assert dynamic_err.error is genai_err
++  # `.cause` was removed; Python's own `__cause__` chaining covers it.
++  assert not hasattr(dynamic_err, 'cause')
++
++  # Raw httpx-style error: body lives on `.response.text`.
++  class HttpxError(Exception):
++
++    def __init__(self):
++      self.status_code = 403
++
++      class _Resp:
++        text = 'forbidden body'
++
++      self.response = _Resp()
++      super().__init__('403 Forbidden')
++
++  httpx_err = HttpxError()
++  dynamic_err2 = DynamicNodeFailError(
++      message='x', error=httpx_err, error_node_path='p'
++  )
++  assert dynamic_err2.status_code == 403
++  assert (
++      dynamic_err2.details == 'forbidden body'
++  )  # via `.response.text` fallback

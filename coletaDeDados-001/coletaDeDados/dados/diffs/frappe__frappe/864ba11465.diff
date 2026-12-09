@@ -1,0 +1,112 @@
+diff --git a/frappe/core/doctype/background_task/background_task.py b/frappe/core/doctype/background_task/background_task.py
+index e9b99aab5e..a4cfd0a215 100644
+--- a/frappe/core/doctype/background_task/background_task.py
++++ b/frappe/core/doctype/background_task/background_task.py
+@@ -193,11 +193,14 @@ def stop_task(task_id: str):
+ 	if task.status not in ("Queued", "Running"):
+ 		raise frappe.InvalidStatusError(frappe._("Task is not queued or running"))
+ 
++	# special handling for MapReduce Job
+ 	if frappe.db.get_value("Background Task", task_name, "is_mapreduce"):
+ 		ref_docname = frappe.db.get_value("Background Task", task_name, "ref_docname")
+ 		if frappe.db.get_value("MapReduce Job", ref_docname, "docstatus") == 1:
+ 			frappe.get_doc("MapReduce Job", ref_docname).cancel()
+ 	else:
++		handle_internal_doctypes(task)
++
+ 		from rq.command import send_stop_job_command
+ 		from rq.job import Job, JobStatus
+ 
+@@ -278,3 +281,10 @@ def retry_task(task_id: str):
+ 		message={"task_id": task.task_id, "status": "Queued", "task_name": task.task_name},
+ 		user=task.user,
+ 	)
++
++
++def handle_internal_doctypes(task):
++	if task.ref_doctype == "Prepared Report":
++		from frappe.core.doctype.prepared_report.prepared_report import stop_prepared_report
++
++		stop_prepared_report(task.ref_docname)
+diff --git a/frappe/core/doctype/prepared_report/prepared_report.json b/frappe/core/doctype/prepared_report/prepared_report.json
+index 44880b70d5..851eb7cc9d 100644
+--- a/frappe/core/doctype/prepared_report/prepared_report.json
++++ b/frappe/core/doctype/prepared_report/prepared_report.json
+@@ -114,7 +114,7 @@
+  ],
+  "in_create": 1,
+  "links": [],
+- "modified": "2026-09-28 18:14:44.789765",
++ "modified": "2026-09-29 11:21:27.045634",
+  "modified_by": "Administrator",
+  "module": "Core",
+  "name": "Prepared Report",
+diff --git a/frappe/core/doctype/prepared_report/prepared_report.py b/frappe/core/doctype/prepared_report/prepared_report.py
+index 193bcdc34f..b7c68bb699 100644
+--- a/frappe/core/doctype/prepared_report/prepared_report.py
++++ b/frappe/core/doctype/prepared_report/prepared_report.py
+@@ -40,8 +40,6 @@ class PreparedReport(Document):
+ 		filters: DF.SmallText | None
+ 		job_id: DF.Data | None
+ 		peak_memory_usage: DF.Int
+-		queued_at: DF.Datetime | None
+-		queued_by: DF.Data | None
+ 		report_end_time: DF.Datetime | None
+ 		report_name: DF.Data
+ 		status: DF.Literal["Error", "Queued", "Completed", "Started", "Cancelled"]
+@@ -157,7 +155,9 @@ def generate_report(prepared_report):
+ 		# we need to ensure that error gets stored
+ 		_save_error(instance, error=frappe.get_traceback(with_context=True))
+ 		notify_report_status(instance)
+-		return
++		# reraise so 'Background Task' can capture
++		frappe.db.commit()
++		raise
+ 
+ 	instance.reload()
+ 	instance.status = "Completed"
+@@ -247,6 +247,8 @@ def make_prepared_report(report_name: str, filters: dict[str, Any] | str | list
+ @frappe.whitelist()
+ def stop_prepared_report(report_name: str):
+ 	"""Stop a running Prepared Report job."""
++	from rq.job import Job, JobStatus
++
+ 	prepared_report = frappe.get_doc("Prepared Report", report_name)
+ 	prepared_report.check_permission("write")
+ 
+@@ -254,16 +256,25 @@ def stop_prepared_report(report_name: str):
+ 	if not job_id.startswith(frappe.local.site):
+ 		frappe.throw(f"Invalid job_id: must start with {frappe.local.site}")
+ 
+-	try:
+-		send_stop_job_command(connection=get_redis_conn(), job_id=job_id)
+-		frappe.db.set_value(
+-			"Prepared Report",
+-			prepared_report.name,
+-			{"status": "Cancelled"},
+-		)
+-		frappe.msgprint(_("Job stopped successfully"), alert=True, indicator="green")
+-	except InvalidJobOperation:
+-		frappe.msgprint(_("Job is not running."), title=_("Invalid Operation"))
++	conn = get_redis_conn()
++	job = Job.fetch(job_id, connection=conn)
++	if job.get_status(refresh=True) == JobStatus.STARTED:
++		send_stop_job_command(connection=conn, job_id=job_id)
++	frappe.db.set_value(
++		"Prepared Report",
++		prepared_report.name,
++		{"status": "Cancelled"},
++	)
++	if tasks := frappe.db.get_all(
++		"Background Task",
++		{
++			"ref_doctype": "Prepared Report",
++			"ref_docname": report_name,
++			"status": ["in", ["Queued", "Running"]],
++		},
++		pluck="name",
++	):
++		frappe.db.set_value("Background Task", {"name": ["in", tasks]}, "status", "Cancelled")
+ 
+ 
+ def process_filters_for_prepared_report(filters: dict[str, Any] | str) -> str:
